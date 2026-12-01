@@ -348,6 +348,193 @@ export function clockSourceObservationMs(raw){
   return Math.max(0,...candidates.map(value=>valid(Number(value))?Number(value):0));
 }
 
+// RC5.3: conflicts are durable requirements, not an absorbing lifecycle state.
+// A catalogue ambiguity needs new exact identity evidence; a response/status/
+// start disagreement needs new matched sporting proof. Keeping these causes
+// separate prevents both permanent blockade and recovery by a historical hint.
+function conflictKind(reason){
+  if(reason==='event_metadata_identity_conflict')return 'event_metadata_identity_conflict';
+  if(reason==='ambiguous_atomic_milestone')return 'exact_identity_ambiguity';
+  if(reason==='provider_milestone_changed')return 'provider_identity_changed';
+  if(['official_live_data_milestone_mismatch','official_game_stats_milestone_mismatch'].includes(reason))return 'provider_milestone_mismatch';
+  if(['conflicting_official_actual_starts','actual_start_conflicts_with_status_bounds'].includes(reason))return 'actual_start_conflict';
+  if(['sibling_occurrence_mismatch','fallback_occurrence_moved_future'].includes(reason))return 'event_occurrence_conflict';
+  if(['official_live_data_conflict','official_pregame_after_confirmed_start'].includes(reason))return 'sporting_status_conflict';
+  return null;
+}
+const IDENTITY_CONFLICT_KINDS=new Set(['exact_identity_ambiguity','provider_identity_changed','event_occurrence_conflict','event_metadata_identity_conflict']);
+const CONFLICT_KINDS=new Set([...IDENTITY_CONFLICT_KINDS,'provider_milestone_mismatch','actual_start_conflict','sporting_status_conflict']);
+function clockConflict(raw){
+  if(raw?.phase!=='CONFLICT'&&raw?.identityConflictUnresolved!==true)return null;
+  const known=conflictKind(String(raw?.conflictReason||raw?.reason||''));
+  const kinds=[...new Set([...(Array.isArray(raw?.clockConflict?.kinds)?raw.clockConflict.kinds:[]),known]
+    .filter(k=>CONFLICT_KINDS.has(k)))].sort();
+  // RC5.2 wrongly stamped identityConflictUnresolved onto every old conflict.
+  // Its original conflictReason identifies ordinary provider/status conflicts.
+  if(!kinds.length)kinds.push(raw?.identityConflictUnresolved===true?'exact_identity_ambiguity':'sporting_status_conflict');
+  const ids=[...new Set([...(Array.isArray(raw?.clockConflict?.milestoneIds)?raw.clockConflict.milestoneIds:[]),
+    raw?.milestoneId,raw?.evidence?.expectedMilestoneId,raw?.evidence?.receivedMilestoneId,
+    raw?.expectedMilestoneId,raw?.statsIdentity].filter(Boolean).map(String))].sort().slice(0,16);
+  const source=clockSourceObservationMs(raw),storedAt=Number(raw?.clockConflict?.evidenceAtMs||0);
+  const validAt=n=>Number.isSafeInteger(n)&&n>=946684800000&&n<=Number(raw?.lastCheckedAtMs||0)+2000;
+  const evidenceAtMs=Math.max(source,validAt(storedAt)?storedAt:0);
+  const requested=Number(raw?.clockConflict?.requestedAtMs||0);
+  return {version:1,kinds,requiresExactIdentity:kinds.some(k=>IDENTITY_CONFLICT_KINDS.has(k)),
+    evidenceAtMs,requestedAtMs:validAt(requested)&&requested<=evidenceAtMs
+      &&(!storedAt||storedAt===source)?requested:null,milestoneIds:ids,
+    metadataTickers:[...new Set((Array.isArray(raw?.clockConflict?.metadataTickers)
+      ?raw.clockConflict.metadataTickers:[]).filter(Boolean).map(String))].sort()};
+}
+function requestAfter(record,fence){
+  const requested=Number(record?.requestedAtMs||0),observed=Number(record?.observedAtMs||0);
+  return Number.isSafeInteger(requested)&&Number.isSafeInteger(observed)
+    &&requested>Number(fence||0)&&observed>=requested;
+}
+function currentIdentityProof(selection,event,id,fence,now){
+  const proof=selection?.identityProof;
+  return Boolean(selection?.milestone&&!selection.identityHint&&proof?.complete===true
+    &&proof.unique===true&&proof.eventTicker===String(event)&&proof.milestoneId===String(id)
+    &&requestAfter(proof,fence)&&Number(now)>=proof.observedAtMs
+    &&Number(now)-proof.observedAtMs<=GAME_CLOCK_AUTHORITY.seriesMilestoneCacheMs);
+}
+function currentMarketIdentityProofs(conflict,quotes,event,fence,now){
+  if(!conflict?.kinds.includes('event_metadata_identity_conflict'))return [];
+  if(!conflict.metadataTickers?.length)return null;
+  const proofs=[];
+  for(const ticker of conflict.metadataTickers){
+    const proof=quotes.find(q=>String(q?.ticker||'')===ticker)?.discoveryIdentityResolution;
+    if(!proof||proof.ticker!==ticker||proof.eventTicker!==String(event)||proof.complete!==true
+      ||!Array.isArray(proof.sources)||!proof.sources.includes('open_markets')
+      ||(!proof.sources.includes('live_sports')&&!proof.sources.includes('exact_event'))
+      ||!requestAfter(proof,fence)
+      ||Number(now)<Number(proof.observedAtMs)
+      ||Number(now)-Number(proof.observedAtMs)>GAME_CLOCK_AUTHORITY.seriesMilestoneCacheMs)return null;
+    proofs.push(proof);
+  }
+  return proofs;
+}
+function bindingReceiptWinner(receipts,ticker,fence){
+  const valid=(receipts||[]).filter(p=>p?.ticker===ticker&&typeof p.eventTicker==='string'&&p.eventTicker
+    &&p.complete===true&&Array.isArray(p.sources)&&p.sources.includes('open_markets')
+    &&(p.sources.includes('live_sports')||p.sources.includes('exact_event'))&&requestAfter(p,fence));
+  if(!valid.length)return null;
+  const generation=Math.max(...valid.map(p=>Number(p.requestedAtMs)));
+  const current=valid.filter(p=>Number(p.requestedAtMs)===generation);
+  if(new Set(current.map(p=>p.eventTicker)).size!==1)return null;
+  return current.sort((a,b)=>Number(b.observedAtMs)-Number(a.observedAtMs))[0];
+}
+export const metadataBindingForTicker=bindingReceiptWinner;
+export function metadataBindingReceipts(state){
+  return [...(Array.isArray(state?.metadataIdentityResolutions)?state.metadataIdentityResolutions:[]),
+    ...(Array.isArray(state?.conflictResolution?.marketIdentity)?state.conflictResolution.marketIdentity:[])];
+}
+function metadataRetirementResolves(state,conflicted){
+  const conflict=clockConflict(conflicted);
+  if(!conflict||conflict.kinds.some(k=>k!=='event_metadata_identity_conflict')||!conflict.metadataTickers.length)return false;
+  const receipts=metadataBindingReceipts(state);
+  return conflict.metadataTickers.every(t=>Boolean(bindingReceiptWinner(receipts,t,conflict.evidenceAtMs)))
+    &&clockSourceObservationMs(state)>=Math.max(...conflict.metadataTickers.map(t=>bindingReceiptWinner(receipts,t,conflict.evidenceAtMs).observedAtMs));
+}
+// Binding reassignment is a receipt about one ticker, not another event's
+// sporting clock. It can retire that metadata-only denial under the old event,
+// yielding neutral knowledge that still needs its own fresh sporting evidence.
+export function applyMetadataBindingResolutions(raw,event,receipts=[]){
+  const state=normalizeGameClockState(raw,event),conflict=clockConflict(state);
+  if(!state||!conflict?.kinds.includes('event_metadata_identity_conflict'))return state;
+  const accepted=conflict.metadataTickers.map(t=>bindingReceiptWinner(receipts,t,conflict.evidenceAtMs)).filter(Boolean);
+  if(!accepted.length)return state;
+  const pending=conflict.metadataTickers.filter(t=>!accepted.some(p=>p.ticker===t));
+  const kinds=pending.length?conflict.kinds:conflict.kinds.filter(k=>k!=='event_metadata_identity_conflict');
+  const all=[...metadataBindingReceipts(state),...accepted];
+  const metadataIdentityResolutions=[...new Set(all.map(p=>p.ticker))].sort().map(t=>bindingReceiptWinner(all,t,0)).filter(Boolean);
+  const observed=Math.max(clockSourceObservationMs(state),...accepted.map(p=>p.observedAtMs));
+  if(kinds.length)return {...state,conflictReason:'remaining_sporting_conflict',reason:'metadata_binding_resolved_other_conflict_retained',
+    clockConflict:{...conflict,kinds,metadataTickers:pending},metadataIdentityResolutions,
+    identityConflictUnresolved:kinds.some(k=>IDENTITY_CONFLICT_KINDS.has(k)),entryAuthorized:false,
+    evidenceObservedAtMs:null,authorizationReason:null,authorizationSource:null};
+  return normalizeGameClockState({...stateBase(event,Math.max(Number(state.lastCheckedAtMs||0),observed)),
+    ...(state.persistenceKind?{persistenceKind:state.persistenceKind}:{}),
+    phase:'LIVE_START_UNKNOWN',sourceObservationAtMs:observed,metadataIdentityResolutions,
+    actualStartMs:null,actualStartConfidence:'unknown',actualStartLastVerifiedMs:null,
+    conflictResolution:null,clockConflict:null,identityConflictUnresolved:false,
+    reason:'metadata_binding_resolved_fresh_sporting_proof_required'},event);
+}
+export function metadataClockConflictForEvent(event,raw,ticker,now=Date.now()){
+  const conflict=clockConflict(raw);
+  if(!conflict?.kinds.includes('event_metadata_identity_conflict')||!conflict.metadataTickers.includes(String(ticker)))return null;
+  return makeConflict(event,now,null,'event_metadata_identity_conflict',{
+    sourceObservationAtMs:conflict.evidenceAtMs,evidenceRequestedAtMs:conflict.requestedAtMs,
+    metadataConflictTickers:[String(ticker)],evidence:{metadataConflictOriginalEvent:String(raw.eventTicker||'')}});
+}
+function recordCurrentBindingReceipts(state,quotes,event,now){
+  if(!state)return state;
+  const current=(quotes||[]).filter(q=>!q?.discoveryIdentityConflict).map(q=>{
+    const proof=metadataBindingForTicker([q?.discoveryIdentityResolution],String(q?.ticker||''),0);
+    return proof?.eventTicker===event&&now>=proof.observedAtMs
+      &&now-proof.observedAtMs<=GAME_CLOCK_AUTHORITY.seriesMilestoneCacheMs?proof:null;
+  }).filter(Boolean);
+  if(!current.length)return state;
+  const all=[...metadataBindingReceipts(state),...current];
+  const receipts=[...new Set(all.map(p=>p.ticker))].sort().map(t=>metadataBindingForTicker(all,t,0)).filter(Boolean);
+  // Exact market binding is independent of whether the event is pregame,
+  // unavailable, LIVE or FINAL. It retires only that identity cause; it never
+  // manufactures sporting time, status, or entry permission.
+  return applyMetadataBindingResolutions({...state,metadataIdentityResolutions:receipts},event,receipts);
+}
+function conflictResolution(prior,event,milestone,selection,liveRecord,liveClass,actualRecord=null,actualStartMs=null,marketIdentity=[]){
+  if(prior?.phase!=='CONFLICT')return null;
+  const conflict=clockConflict(prior),fence=conflict.evidenceAtMs;
+  return {version:1,eventTicker:String(event),milestoneId:String(milestone.id),
+    conflictSourceAtMs:fence,kinds:conflict.kinds,
+    identity:conflict.requiresExactIdentity?selection?.identityProof||null:null,
+    marketIdentity,
+    status:{milestoneId:String(milestone.id),classification:liveClass.classification,
+      requestedAtMs:Number(liveRecord.requestedAtMs),observedAtMs:Number(liveRecord.observedAtMs),wholeGame:true},
+    actualStart:actualRecord?{milestoneId:String(milestone.id),actualStartMs:Number(actualStartMs),
+      requestedAtMs:Number(actualRecord.requestedAtMs),observedAtMs:Number(actualRecord.observedAtMs)}:null};
+}
+function explicitProofResolvesConflict(state,conflicted){
+  const conflict=clockConflict(conflicted),receiptFence=Math.max(clockSourceObservationMs(conflicted),conflict?.evidenceAtMs||0);
+  const fence=Number(conflict?.requestedAtMs||receiptFence);
+  if(state?.phase!=='CONFIRMED'||state.confirmed!==true||state.actualStartConfidence!=='proven'
+    ||clockSourceObservationMs(state)<=fence||Number(state.actualStartLastVerifiedMs||0)<=fence)return false;
+  const liveRequested=Number(state.liveStatusRequestedAtMs||0),actualRequested=Number(state.actualStartRequestedAtMs||0);
+  if(state.liveStatusRequestedAtMs!=null||state.actualStartRequestedAtMs!=null){
+    if(!Number.isSafeInteger(liveRequested)||!Number.isSafeInteger(actualRequested)
+      ||liveRequested<=fence||actualRequested<=fence
+      ||liveRequested>Number(state.liveStatusObservedAtMs||0)
+      ||actualRequested>Number(state.actualStartLastVerifiedMs||0))return false;
+  }else if(clockSourceObservationMs(state)<=receiptFence
+    ||Number(state.actualStartLastVerifiedMs||0)<=receiptFence)return false;
+  // Legacy non-identity conflicts retain the inherited explicit-proof contract.
+  // Identity ambiguity additionally needs the actual resolution certificate.
+  if(!conflict?.requiresExactIdentity)return true;
+  const proof=state.conflictResolution,id=String(state.milestoneId||'');
+  if(!proof||proof.version!==1||proof.eventTicker!==state.eventTicker||proof.milestoneId!==id
+    ||Number(proof.conflictSourceAtMs)<fence||!requestAfter(proof.status,fence)
+    ||proof.status?.milestoneId!==id||proof.status?.classification!=='live'||proof.status?.wholeGame!==true
+    ||proof.status.observedAtMs-proof.status.requestedAtMs>GAME_CLOCK_AUTHORITY.boundedProviderRequestMaximumMs
+    ||!requestAfter(proof.actualStart,fence)||proof.actualStart?.milestoneId!==id
+    ||Number(proof.actualStart.actualStartMs)!==Number(state.actualStartMs))return false;
+  if(conflict.kinds.includes('event_metadata_identity_conflict')
+    &&!currentMarketIdentityProofs(conflict,(proof.marketIdentity||[]).map(p=>({ticker:p.ticker,discoveryIdentityResolution:p})),
+      state.eventTicker,fence,proof.status.observedAtMs))return false;
+  return currentIdentityProof({milestone:{id},identityProof:proof.identity},state.eventTicker,id,fence,proof.status.observedAtMs);
+}
+function certificateSupersedesPositive(state,older,reason){
+  const certificate=state?.conflictResolution;
+  if(!certificate||certificate.milestoneId!==String(state.milestoneId||'')
+    ||certificate.actualStart?.actualStartMs!==Number(state.actualStartMs))return false;
+  // A later LIVE refresh of an old kickoff does not make that kickoff new.
+  // Compare the actual contradictory proof's acquisition/receipt generation.
+  const evidenceAtMs=Number(older.actualStartLastVerifiedMs||clockSourceObservationMs(older));
+  const conflict={...older,phase:'CONFLICT',confirmed:false,conflictReason:reason,
+    sourceObservationAtMs:evidenceAtMs,clockConflict:{version:1,kinds:[conflictKind(reason)],
+      evidenceAtMs,requestedAtMs:Number(older.actualStartRequestedAtMs||0)||null,
+      milestoneIds:[String(older.milestoneId||'')]}};
+  return explicitProofResolvesConflict(state,conflict);
+}
+
 // Old releases persisted individual contract closure as event-wide FINAL.
 // Only explicit provenance from that path, or an exclusively provisional
 // schedule conflict, is eligible for recovery. Never turn a repaired row into
@@ -436,6 +623,7 @@ export function normalizeGameClockState(raw, eventTicker = '') {
     &&Number(raw.boundedStartLowerMs||0)===0&&Number(raw.boundedStartUpperMs||0)===0;
   const durable=raw.persistenceKind==='durable_clock_proof';
   const evidenceObservedAtMs = durable?null:(Number(raw.evidenceObservedAtMs || 0) || null);
+  const conflict=clockConflict(raw);
   return {
     ...stateBase(raw.eventTicker || eventTicker, Number(raw.lastCheckedAtMs || Date.now())),
     ...raw,
@@ -444,6 +632,8 @@ export function normalizeGameClockState(raw, eventTicker = '') {
     eventTicker: String(raw.eventTicker || eventTicker || ''),
     phase: (phase==='BOUNDED'&&!bounded)||(phase==='SCHEDULE_LIVE'&&!scheduleLive)?'LIVE_START_UNKNOWN':phase,
     confirmed,
+    clockConflict:phase==='CONFLICT'?conflict:null,
+    identityConflictUnresolved:phase==='CONFLICT'&&conflict?.requiresExactIdentity===true,
     startTimeMs: Number.isFinite(start) && start > 0 && confirmed ? start : null,
     boundedStartLowerMs: bounded ? lower : null,
     boundedStartUpperMs: bounded ? upper : null,
@@ -481,17 +671,66 @@ export function normalizeGameClockState(raw, eventTicker = '') {
 export function latestSameEventClockState(event,...values){
   const key=String(event||'');let selected=null;
   for(const raw of values){
-    const state=normalizeGameClockState(raw,key);
+    let state=normalizeGameClockState(raw,key);
     if(!state||state.eventTicker!==key)continue;
     if(!selected){selected=state;continue;}
+    const bindingReceipts=[...metadataBindingReceipts(selected),...metadataBindingReceipts(state)];
+    if(bindingReceipts.length){
+      selected=applyMetadataBindingResolutions(selected,key,bindingReceipts);
+      state=applyMetadataBindingResolutions(state,key,bindingReceipts);
+    }
     if(selected.phase==='FINAL'&&state.phase!=='FINAL')continue;
     if(state.phase==='FINAL'&&selected.phase!=='FINAL'){selected=state;continue;}
+    if(selected.confirmed&&state.confirmed
+      &&(String(selected.milestoneId||'')!==String(state.milestoneId||'')
+        ||Math.abs(Number(selected.actualStartMs)-Number(state.actualStartMs))>1000)){
+      const reason=String(selected.milestoneId||'')!==String(state.milestoneId||'')
+        ?'provider_milestone_changed':'conflicting_official_actual_starts';
+      if(certificateSupersedesPositive(selected,state,reason))continue;
+      if(certificateSupersedesPositive(state,selected,reason)){selected=state;continue;}
+      // Serial resolution already denies these contradictions. Concurrent
+      // workers and SQL arbitration must apply the identical contract.
+      const order=s=>[Number(s.actualStartRequestedAtMs||s.actualStartLastVerifiedMs||0),
+        Number(s.actualStartLastVerifiedMs||0),String(s.milestoneId||''),Number(s.actualStartMs||0)];
+      const a=order(selected),b=order(state);let newer=false;
+      for(let i=0;i<a.length;i++){if(a[i]!==b[i]){newer=b[i]>a[i];break;}}
+      const recent=newer?state:selected,older=newer?selected:state;
+      selected=makeConflict(key,Math.max(Number(state.lastCheckedAtMs||0),Number(selected.lastCheckedAtMs||0)),older,reason,{
+        milestoneId:recent.milestoneId,milestoneType:recent.milestoneType,
+        milestoneStartMs:recent.milestoneStartMs,milestoneDiscoverySource:recent.milestoneDiscoverySource,
+        sourceObservationAtMs:Math.max(Number(state.actualStartLastVerifiedMs||0),Number(selected.actualStartLastVerifiedMs||0)),
+        evidenceRequestedAtMs:Math.max(Number(state.actualStartRequestedAtMs||state.actualStartLastVerifiedMs||0),
+          Number(selected.actualStartRequestedAtMs||selected.actualStartLastVerifiedMs||0)),
+        evidence:{expectedMilestoneId:older.milestoneId,receivedMilestoneId:recent.milestoneId,
+          conflictingActualStarts:[Number(older.actualStartMs),Number(recent.actualStartMs)]}});
+      continue;
+    }
     const selectedSource=clockSourceObservationMs(selected),nextSource=clockSourceObservationMs(state);
+    if(selected.phase==='CONFLICT'&&state.phase==='CONFLICT'){
+      // Independent workers can discover different unresolved causes. Selecting
+      // only the newer row must not erase a still-unresolved identity ambiguity.
+      const a=clockConflict(selected),b=clockConflict(state);
+      const chosen=(Number(b.requestedAtMs||nextSource)>Number(a.requestedAtMs||selectedSource)
+        ||(Number(b.requestedAtMs||nextSource)===Number(a.requestedAtMs||selectedSource)
+          &&Number(state.lastCheckedAtMs||0)>=Number(selected.lastCheckedAtMs||0)))?state:selected;
+      const kinds=[...new Set([...a.kinds,...b.kinds])].sort(),sourceObservationAtMs=Math.max(selectedSource,nextSource);
+      selected={...chosen,sourceObservationAtMs,lastCheckedAtMs:Math.max(Number(selected.lastCheckedAtMs||0),Number(state.lastCheckedAtMs||0)),
+        entryAuthorized:false,evidenceObservedAtMs:null,authorizationReason:null,authorizationSource:null,
+        identityConflictUnresolved:kinds.some(k=>IDENTITY_CONFLICT_KINDS.has(k)),
+        clockConflict:{version:1,kinds,requiresExactIdentity:kinds.some(k=>IDENTITY_CONFLICT_KINDS.has(k)),
+          evidenceAtMs:sourceObservationAtMs,requestedAtMs:Math.max(Number(a.requestedAtMs||selectedSource),Number(b.requestedAtMs||nextSource)),
+          milestoneIds:[...new Set([...a.milestoneIds,...b.milestoneIds])].sort().slice(0,16),
+          metadataTickers:[...new Set([...a.metadataTickers,...b.metadataTickers])].sort()}};
+      continue;
+    }
     if(state.phase==='CONFLICT'&&selected.phase!=='CONFLICT'){
-      const cleared=selected.phase==='CONFIRMED'&&selected.confirmed===true
-        &&selected.actualStartConfidence==='proven'&&selectedSource>nextSource
-        &&Number(selected.actualStartLastVerifiedMs||0)>nextSource;
-      if(!cleared){selected=state;continue;}
+      const cleared=metadataRetirementResolves(selected,state)||explicitProofResolvesConflict(selected,state);
+      if(!cleared)selected=state;
+      continue;
+    }
+    if(selected.phase==='CONFLICT'&&state.phase!=='CONFLICT'){
+      if(metadataRetirementResolves(state,selected)||explicitProofResolvesConflict(state,selected))selected=state;
+      continue;
     }
     if(nextSource<selectedSource)continue;
     // A cached positive from before a historical repair may not reauthorize
@@ -500,14 +739,10 @@ export function latestSameEventClockState(event,...values){
     if(selected.r48RecoveryPending&&!state.r48RecoveryPending&&state.phase!=='CONFLICT'&&nextSource<=selectedSource)continue;
     if(state.r48RecoveryPending&&!selected.r48RecoveryPending&&nextSource===selectedSource&&selected.phase!=='CONFLICT'){selected=state;continue;}
     if(nextSource===selectedSource){
+      if(state.reason==='metadata_binding_resolved_fresh_sporting_proof_required'
+        &&['CONFIRMED','BOUNDED','SCHEDULE_LIVE'].includes(selected.phase))continue;
       if(selected.sportingStatus==='pregame'&&state.sportingStatus==='live')continue;
       if(state.sportingStatus==='pregame'&&selected.sportingStatus==='live'){selected=state;continue;}
-    }
-    if(selected.phase==='CONFLICT'&&state.phase!=='CONFLICT'){
-      const newExplicitProof=state.phase==='CONFIRMED'&&state.confirmed===true
-        &&state.actualStartConfidence==='proven'&&nextSource>selectedSource
-        &&Number(state.actualStartLastVerifiedMs||0)>selectedSource;
-      if(!newExplicitProof)continue;
     }
     if(nextSource===selectedSource){
       if(state.phase==='CONFLICT'&&selected.phase!=='CONFLICT'){selected=state;continue;}
@@ -861,10 +1096,16 @@ function makeTerminal(eventTicker, now, prior, reason, extra = {}) {
 }
 
 function makeConflict(eventTicker, now, prior, reason, extra = {}) {
-  return {
+  const previous=clockConflict(prior),kind=conflictKind(reason);
+  const state={
     ...stateBase(eventTicker, now),
     ...extra,
     phase: 'CONFLICT',
+    conflictResolution:null,
+    clockConflict:{version:1,kinds:[...(previous?.kinds||[]),...(kind?[kind]:[])],
+      requestedAtMs:Math.max(Number(previous?.requestedAtMs||0),Number(extra.evidenceRequestedAtMs||0))||null,
+      milestoneIds:[...(previous?.milestoneIds||[]),...(extra.conflictMilestoneIds||[])],
+      metadataTickers:[...(previous?.metadataTickers||[]),...(extra.metadataConflictTickers||[])]},
     conflictReason:prior?.phase==='CONFLICT'?(prior.conflictReason||prior.reason):reason,
     sportingStatus:'conflict',
     sourceObservationAtMs:Math.max(clockSourceObservationMs(prior),
@@ -893,6 +1134,8 @@ function makeConflict(eventTicker, now, prior, reason, extra = {}) {
     authorizationSource: null,
     reason,
   };
+  const conflict=clockConflict(state);
+  return {...state,clockConflict:conflict,identityConflictUnresolved:conflict.requiresExactIdentity};
 }
 
 async function concurrentMap(items, limit, fn) {
@@ -928,6 +1171,23 @@ export class GameClockAuthority {
   }
 
   setBoundedCache(cache, key, record) {
+    // RC5.1-05: an older asynchronous negative or ambiguous result must not
+    // overwrite a newer verified positive. The returned record is the accepted
+    // value; callers must return that, never the rejected input.
+    const prior=cache.get(key);
+    const generation=value=>Number(value?.value?.identityProof?.requestedAtMs
+      ??value?.requestedAtMs??value?.atMs??value?.observedAtMs??0);
+    // Completion order is not provider acquisition order. Preserve the request
+    // generation through every cache; a slow old result cannot replace a new
+    // conflict or resolution merely because it finished later.
+    if(prior&&generation(record)<generation(prior))return prior;
+    if (cache === this.milestoneCache) {
+      const priorPositive = Boolean(prior?.value?.milestone);
+      const nextPositive = Boolean(record?.value?.milestone);
+      const priorAt = generation(prior);
+      const nextAt = generation(record);
+      if (prior && priorPositive && !nextPositive && nextAt <= priorAt) return prior;
+    }
     if (cache.has(key)) cache.delete(key);
     cache.set(key, record);
     while (cache.size > this.maximumCacheEntries) cache.delete(cache.keys().next().value);
@@ -978,8 +1238,7 @@ export class GameClockAuthority {
       const observedAtMs = Number(this.now());
       const record = { value, error, requestedAtMs:checkAtMs, observedAtMs, fromCache: false,entryQuality:forceFresh===true };
       annotateRecord?.(record,hit,key);
-      this.setBoundedCache(cache, key, record);
-      return record;
+      return this.setBoundedCache(cache, key, record);
     })().finally(() => {detach();inFlight?.delete(key);});
     promise.clockPriority=signal;
     if (inFlight) inFlight.set(key, promise);
@@ -1000,9 +1259,8 @@ export class GameClockAuthority {
       let error = null;
       try { rows = await this.kalshi.getMilestonesForSeries(series,200,{entryIntent,clockPriority:signal}) || []; }
       catch (e) { error = cleanString(e?.message || e, 240); }
-      const record = { rows, error, observedAtMs: Number(this.now()) };
-      this.setBoundedCache(this.seriesMilestoneCache, series, record);
-      return record;
+      const record = { rows, error, requestedAtMs:now, observedAtMs: Number(this.now()) };
+      return this.setBoundedCache(this.seriesMilestoneCache, series, record);
     })().finally(() => {detach();this.seriesMilestonePromises.delete(series);});
     promise.clockPriority=signal;
     this.seriesMilestonePromises.set(series, promise);
@@ -1040,22 +1298,47 @@ export class GameClockAuthority {
     return at+GAME_CLOCK_AUTHORITY.milestoneForceRefreshMinIntervalMs;
   }
 
-  async milestoneForEvent(eventTicker, { seriesTicker = '', forceFresh = false, refreshSchedule=false, directOnSeriesMiss = false, clockPriority=null } = {}) {
+  async milestoneForEvent(eventTicker, { seriesTicker = '', forceFresh = false, refreshSchedule=false, directOnSeriesMiss = false, clockPriority=null, afterObservationMs=0 } = {}) {
     const event = String(eventTicker || '');
     const series = String(seriesTicker || '');
     const cacheKey = `${event}|${series}`;
     const now = Number(this.now());
+    const complete=rows=>Array.isArray(rows)&&rows.complete!==false&&rows.truncated!==true
+      &&rows.httpFailure!==true&&rows.malformed!==true&&rows.repeatedCursor!==true;
+    const identitySelection=(selection,record,source,rows)=>({...selection,
+      identityProof:{eventTicker:event,milestoneId:selection.milestone?String(selection.milestone.id):null,
+        source,requestedAtMs:Number(record?.requestedAtMs||0),observedAtMs:Number(record?.observedAtMs||0),
+        complete:!record?.error&&complete(rows),unique:Boolean(selection.milestone&&selection.reason==='selected')}});
     const scanOnlyMiss=value=>Boolean(value&&!value.milestone
       &&value.discoverySource==='series_events_with_milestones'
       &&value.directReason==null&&value.reason==='no_atomic_event_milestone');
     const hit = this.milestoneCache.get(cacheKey);
     const entryEscalation=forceFresh&&scanOnlyMiss(hit?.value);
-    if (hit) {
+    // RC5-01: a newer verified exact positive series match supersedes an older
+    // negative event cache immediately. Do not wait for the negative TTL.
+    if (hit && !hit.value?.milestone && series) {
+      const seriesRecord = this.seriesMilestoneCache.get(series);
+      const seriesAge = now - Number(seriesRecord?.observedAtMs || 0);
+      if (seriesRecord && !seriesRecord.error && Number.isFinite(seriesAge)
+        && seriesAge >= 0 && seriesAge <= GAME_CLOCK_AUTHORITY.seriesMilestoneCacheMs
+        && Number(seriesRecord.observedAtMs) > Number(hit.atMs || 0)) {
+        const seriesSelection = selectEventMilestone(seriesRecord.rows || [], event);
+        if (seriesSelection.milestone) {
+          this.milestoneCache.delete(cacheKey);
+        }
+      }
+    }
+    const hitAfterSupersede = this.milestoneCache.get(cacheKey);
+    if (hitAfterSupersede) {
+      const hit = hitAfterSupersede;
       let ttl = GAME_CLOCK_AUTHORITY.missingMilestoneCacheMs;
       if (hit.value?.milestone) ttl = GAME_CLOCK_AUTHORITY.milestoneCacheMs;
       else if (hit.value?.reason === 'ambiguous_atomic_milestone') ttl = GAME_CLOCK_AUTHORITY.ambiguousMilestoneCacheMs;
       else if (hit.value?.reason === 'milestone_lookup_failed') ttl = GAME_CLOCK_AUTHORITY.milestoneFailureBackoffMs;
       const age = now - Number(hit.atMs || 0);
+      const identityRenewal=afterObservationMs>0
+        &&!currentIdentityProof(hit.value,event,hit.value?.milestone?.id,afterObservationMs,now)
+        &&age>=GAME_CLOCK_AUTHORITY.milestoneForceRefreshMinIntervalMs;
       // Entry-boundary freshness applies to live status and exact trades, not to
       // immutable milestone identity metadata. A force-fresh entry may retry a
       // negative selection after a short bounded interval, but it may never
@@ -1070,7 +1353,7 @@ export class GameClockAuthority {
         &&hit.value?.directReason==null
         &&hit.value?.reason!=='ambiguous_atomic_milestone'
         &&age>=GAME_CLOCK_AUTHORITY.milestoneForceRefreshMinIntervalMs);
-      if (age <= ttl && !eligibleScoutEscalation && !entryEscalation
+      if (age <= ttl && !eligibleScoutEscalation && !entryEscalation && !identityRenewal
         &&(!forceFresh || (hit.value?.milestone&&!refreshSchedule) || age < GAME_CLOCK_AUTHORITY.milestoneForceRefreshMinIntervalMs))
         return hit.value;
       this.milestoneCache.delete(cacheKey);
@@ -1079,7 +1362,7 @@ export class GameClockAuthority {
       const shared=await joinClockWork(this.milestonePromises.get(cacheKey),clockPriority,forceFresh);
       // A scan-only result did not perform the exact-event lookup. Promote
       // once after joining that weaker request, never bypass an ambiguity.
-      if(forceFresh&&scanOnlyMiss(shared))return this.milestoneForEvent(event,{seriesTicker:series,forceFresh,refreshSchedule,directOnSeriesMiss,clockPriority});
+      if(forceFresh&&scanOnlyMiss(shared))return this.milestoneForEvent(event,{seriesTicker:series,forceFresh,refreshSchedule,directOnSeriesMiss,clockPriority,afterObservationMs});
       return shared;
     }
 
@@ -1087,24 +1370,25 @@ export class GameClockAuthority {
     const promise = (async () => {
       let seriesRows = [];
       let seriesError = null;
+      let seriesRecord = null;
       if (series && typeof this.kalshi?.getMilestonesForSeries === 'function') {
-        const seriesRecord = await this.seriesMilestonesForSeries(series, { forceFresh:forceFresh&&!entryEscalation, entryIntent:forceFresh,clockPriority:signal });
+        seriesRecord = await this.seriesMilestonesForSeries(series, { forceFresh:(forceFresh&&!entryEscalation)||afterObservationMs>0, entryIntent:forceFresh,clockPriority:signal });
         seriesRows = seriesRecord.rows || [];
         seriesError = seriesRecord.error || null;
-        const seriesSelection = selectEventMilestone(seriesRows, event);
+        const seriesSelection = identitySelection(selectEventMilestone(seriesRows, event),seriesRecord,'series_events_with_milestones',seriesRows);
         // A multi-milestone identity is a real safety conflict. A narrower
         // second provider query must not silently pick a winner or overwrite
         // the ambiguous evidence, even under a force-fresh entry request.
         if(seriesSelection.reason==='ambiguous_atomic_milestone'){
           const value={...seriesSelection,discoverySource:'series_events_with_milestones',
             directReason:null,directError:null,seriesError};
-          this.setBoundedCache(this.milestoneCache,cacheKey,{atMs:Number(this.now()),value});
-          return value;
+          const stored=this.setBoundedCache(this.milestoneCache,cacheKey,{atMs:Number(this.now()),value});
+          return stored?.value??value;
         }
         if (seriesSelection.milestone) {
           const value = { ...seriesSelection, discoverySource:'series_events_with_milestones', directReason:null, directError:null, seriesError };
-          this.setBoundedCache(this.milestoneCache, cacheKey, { atMs:Number(this.now()), value });
-          return value;
+          const stored=this.setBoundedCache(this.milestoneCache, cacheKey, { atMs:Number(this.now()), value });
+          return stored?.value??value;
         }
         // Scan-time authority resolves whole batches. If the reusable complete
         // series page has no exact atomic milestone, stop here; the mandatory
@@ -1112,32 +1396,39 @@ export class GameClockAuthority {
         // lookup after the negative-cache interval.
         if (!forceFresh && !seriesError && !directOnSeriesMiss) {
           const value = { ...seriesSelection, discoverySource:'series_events_with_milestones', directReason:null, directError:null, seriesError:null };
-          this.setBoundedCache(this.milestoneCache, cacheKey, { atMs:Number(this.now()), value });
-          return value;
+          const stored=this.setBoundedCache(this.milestoneCache, cacheKey, { atMs:Number(this.now()), value });
+          return stored?.value??value;
         }
       }
 
       let direct = [];
       let directError = null;
+      const directRequestedAtMs=Number(this.now());
       try { direct = await this.kalshi?.getMilestonesForEvent?.(event,500,{entryIntent:forceFresh,clockPriority:signal}) || []; }
       catch (e) { directError = cleanString(e?.message || e, 240); }
-      const directSelection = selectEventMilestone(direct, event);
+      const directRecord={requestedAtMs:directRequestedAtMs,observedAtMs:Number(this.now()),error:directError};
+      const directSelection = identitySelection(selectEventMilestone(direct, event),directRecord,'related_event_ticker',direct);
       if (directSelection.milestone) {
         const value = { ...directSelection, discoverySource:'related_event_ticker', directError, seriesError };
-        this.setBoundedCache(this.milestoneCache, cacheKey, { atMs:Number(this.now()), value });
-        return value;
+        const stored=this.setBoundedCache(this.milestoneCache, cacheKey, { atMs:Number(this.now()), value });
+        return stored?.value??value;
       }
 
       // Backward-compatible fallback for mocked/older clients that do not expose
       // the new reusable series primitive.
       let viaSeries = seriesRows;
       if (!viaSeries.length && typeof this.kalshi?.getMilestonesForSeries !== 'function' && typeof this.kalshi?.getMilestonesForSeriesEvent === 'function') {
+        const requestedAtMs=Number(this.now());
         try { viaSeries = await this.kalshi.getMilestonesForSeriesEvent(event, series) || []; }
         catch (e) { seriesError = cleanString(e?.message || e, 240); }
+        seriesRecord={requestedAtMs,observedAtMs:Number(this.now()),error:seriesError};
       }
       const merged = new Map();
       for (const m of [...direct, ...viaSeries]) if (m?.id) merged.set(String(m.id), m);
-      const combinedSelection = selectEventMilestone([...merged.values()], event);
+      const combined=selectEventMilestone([...merged.values()], event);
+      const fromSeries=Boolean(combined.milestone&&viaSeries.some(m=>String(m?.id||'')===String(combined.milestone.id)));
+      const combinedSelection = identitySelection(combined,fromSeries?seriesRecord:directRecord,
+        fromSeries?'series_events_with_milestones':'related_event_ticker',fromSeries?viaSeries:direct);
       let value = {
         ...combinedSelection,
         discoverySource: combinedSelection.milestone && viaSeries.some((m) => String(m?.id || '') === String(combinedSelection.milestone.id))
@@ -1150,8 +1441,8 @@ export class GameClockAuthority {
       if (!combinedSelection.milestone && directError && (!viaSeries.length || seriesError)) {
         value = { ...value, reason:'milestone_lookup_failed', error:`related=${directError}${seriesError ? `; series=${seriesError}` : ''}` };
       }
-      this.setBoundedCache(this.milestoneCache, cacheKey, { atMs:Number(this.now()), value });
-      return value;
+      const stored=this.setBoundedCache(this.milestoneCache, cacheKey, { atMs:Number(this.now()), value });
+      return stored?.value??value;
     })().finally(() => {detach();this.milestonePromises.delete(cacheKey);});
     promise.clockPriority=signal;
     this.milestonePromises.set(cacheKey, promise);
@@ -1245,7 +1536,8 @@ export class GameClockAuthority {
     }
     // Optional stats, lookup queues and later work may consume the original
     // freshness budget. Resolve permissions at completion, not request start.
-    return expireGameClockAuthorization(state?{...state,lastCheckedAtMs:now}:state,event,now);
+    state=recordCurrentBindingReceipts(state?{...state,lastCheckedAtMs:now}:state,options.quotes,event,now);
+    return expireGameClockAuthorization(state,event,now);
   }
 
   async resolveEventEvidence({
@@ -1273,6 +1565,8 @@ export class GameClockAuthority {
     const directOnSeriesMiss=quotes.some(q=>q?.clockProbeOnly===true);
     const normalizedPrior = normalizeGameClockState(priorState, event);
     const prior=normalizedPrior?.eventTicker===event?normalizedPrior:null;
+    const priorConflict=clockConflict(prior);
+    const conflictFence=priorConflict?.evidenceAtMs||0;
     const occurrence = coherentOccurrence(quotes);
     const occurrenceTimeMs = occurrence.value || null;
     const decisionNow = () => Math.max(Number(now) || 0, Number(this.now()) || 0);
@@ -1295,6 +1589,22 @@ export class GameClockAuthority {
       };
     }
 
+    const metadataConflicts=quotes.map(q=>({q,conflict:q?.discoveryIdentityConflict}))
+      .filter(({q,conflict})=>conflict?.kind==='event_metadata_identity_conflict'
+        &&String(conflict.ticker||'')===String(q?.ticker||''));
+    if(metadataConflicts.length){
+      const observed=Math.max(0,...metadataConflicts.map(({conflict})=>Number(conflict.observedAtMs)||0));
+      return makeConflict(event,decisionNow(),prior,'event_metadata_identity_conflict',{
+        sourceObservationAtMs:observed<=decisionNow()+2000?observed:0,
+        evidenceRequestedAtMs:Math.max(0,...metadataConflicts.map(({conflict})=>Number(conflict.requestedAtMs)||0)),
+        metadataConflictTickers:metadataConflicts.map(({q})=>String(q.ticker)),
+        evidence:{marketIdentityConflicts:metadataConflicts.map(({conflict})=>conflict)}});
+    }
+    const marketIdentity=currentMarketIdentityProofs(priorConflict,quotes,event,conflictFence,decisionNow());
+    if(marketIdentity===null)return {...prior,entryAuthorized:false,evidenceObservedAtMs:null,
+      authorizationReason:null,authorizationSource:null,lastCheckedAtMs:decisionNow(),
+      reason:'persisted_market_identity_conflict_retained'};
+
     let milestoneSelection = null;
     let milestone = null;
     let liveClass = null;
@@ -1303,10 +1613,46 @@ export class GameClockAuthority {
     let pbpCount = 0;
     let statsError = null;
     try {
-      milestoneSelection = await this.milestoneForEvent(event, { seriesTicker, forceFresh, refreshSchedule:!prior?.confirmed&&prior?.phase!=='BOUNDED', directOnSeriesMiss,clockPriority });
+      milestoneSelection = await this.milestoneForEvent(event, { seriesTicker, forceFresh, refreshSchedule:!prior?.confirmed&&prior?.phase!=='BOUNDED', directOnSeriesMiss,clockPriority,
+        afterObservationMs:priorConflict?.requiresExactIdentity?conflictFence:0 });
       milestone = milestoneSelection?.milestone || null;
     } catch {
       milestoneSelection = { milestone: null, reason: 'milestone_lookup_failed', candidates: 0 };
+    }
+    const selectionReason = String(milestoneSelection?.reason || '');
+    if (selectionReason === 'ambiguous_atomic_milestone') {
+      return makeConflict(event, decisionNow(), prior, 'ambiguous_atomic_milestone', {
+        milestoneCandidates: Number(milestoneSelection?.candidates || 0),
+        conflictMilestoneIds:milestoneSelection?.candidateIds||[],
+        evidenceRequestedAtMs:Number(milestoneSelection?.identityProof?.requestedAtMs||0),
+        sourceObservationAtMs:Number(milestoneSelection?.identityProof?.observedAtMs||0),
+      });
+    }
+    // Missing or historical identity cannot choose a winner. A new complete
+    // unique exact-event catalogue can reopen proof acquisition, but cannot
+    // itself authorize a trade or erase the conflict.
+    if(priorConflict?.requiresExactIdentity
+      &&!currentIdentityProof(milestoneSelection,event,milestone?.id,conflictFence,decisionNow())){
+      return {...prior,entryAuthorized:false,evidenceObservedAtMs:null,
+        authorizationReason:null,authorizationSource:null,lastCheckedAtMs:decisionNow(),
+        reason:'persisted_identity_conflict_retained'};
+    }
+    // RC5.1-01: historical identity is a lookup hint ONLY for temporary
+    // discovery unavailability. Explicit ambiguity, identity conflict, or a
+    // changed membership must never be overridden by prior state.
+    const temporaryUnavailable = !milestone && (
+      selectionReason === '' || selectionReason === 'no_atomic_event_milestone' || selectionReason === 'milestone_lookup_failed'
+    ) && selectionReason !== 'ambiguous_atomic_milestone' && selectionReason !== 'provider_milestone_changed';
+    if (temporaryUnavailable && prior?.milestoneId && prior?.phase !== 'CONFLICT' && prior?.identityConflictUnresolved !== true
+      && (prior.confirmed === true || prior.phase === 'BOUNDED' || prior.phase === 'SCHEDULE_LIVE')) {
+      milestone = { id: String(prior.milestoneId), type: prior.milestoneType || '', start_date: null };
+      milestoneSelection = {
+        milestone,
+        reason: 'prior_verified_identity_hint',
+        discoverySource: 'restart_identity_continuity',
+        identityHint: true,
+        candidates: 1,
+      };
     }
 
     const milestoneMeta = milestone ? {
@@ -1316,6 +1662,9 @@ export class GameClockAuthority {
       milestoneStartMs: ms(milestone.start_date) || null,
       milestoneEndMs: ms(milestone.end_date) || null,
       milestoneDiscoverySource: milestoneSelection?.discoverySource || null,
+      metadataIdentityResolutions:prior?.metadataIdentityResolutions||[],
+      conflictResolution:prior?.phase!=='CONFLICT'&&String(prior?.milestoneId||'')===String(milestone.id)
+        ?prior?.conflictResolution||null:null,
     } : { milestoneDiscoverySource: milestoneSelection?.discoverySource || null };
 
     // Preserve a previously verified pregame bound through evidence gaps.
@@ -1335,7 +1684,10 @@ export class GameClockAuthority {
       if((prior?.confirmed||prior?.phase==='BOUNDED'||prior?.phase==='SCHEDULE_LIVE'||prior?.r48RecoveryPending)&&prior?.milestoneId
         &&String(prior.milestoneId)!==String(milestone.id))
         return makeConflict(event,decisionNow(),prior,'provider_milestone_changed',{
-          ...milestoneMeta,occurrenceTimeMs,entryAuthorized:false});
+          ...milestoneMeta,occurrenceTimeMs,entryAuthorized:false,
+          evidenceRequestedAtMs:Number(milestoneSelection?.identityProof?.requestedAtMs||0),
+          sourceObservationAtMs:Number(milestoneSelection?.identityProof?.observedAtMs||0),
+          evidence:{expectedMilestoneId:String(prior.milestoneId),receivedMilestoneId:String(milestone.id)}});
       const liveRecord = await this.liveForMilestone(milestone.id, { forceFresh,clockPriority });
       liveError = liveRecord.error || null;
       const rawLive = liveRecord.value;
@@ -1354,6 +1706,7 @@ export class GameClockAuthority {
         return makeConflict(event, decisionNow(), prior, 'official_live_data_milestone_mismatch', {
           ...milestoneMeta,
           occurrenceTimeMs,
+          evidenceRequestedAtMs:Number(liveRecord.requestedAtMs||0),
           evidenceObservedAtMs: liveObservedAtMs,
           evidence: {
             liveData: liveClass,
@@ -1368,9 +1721,16 @@ export class GameClockAuthority {
       const liveIdentityValid = liveClass.milestoneId === expectedMilestoneId;
 
       if (liveIdentityValid && liveClass.classification === 'final') {
+        if(priorConflict&&(!requestAfter(liveRecord,conflictFence)
+          ||!boundedObservation(liveRecord,liveClass,'final',decisionNow())))
+          return {...prior,entryAuthorized:false,evidenceObservedAtMs:null,
+            authorizationReason:null,authorizationSource:null,lastCheckedAtMs:decisionNow(),
+            reason:'persisted_conflict_requires_verified_terminal'};
         return makeTerminal(event, decisionNow(), prior, 'official_live_data_final', {
           ...milestoneMeta,
+          conflictResolution:conflictResolution(prior,event,milestone,milestoneSelection,liveRecord,liveClass,null,null,marketIdentity),
           occurrenceTimeMs,
+          evidenceRequestedAtMs:Number(liveRecord.requestedAtMs||0),
           evidenceObservedAtMs: liveObservedAtMs,
           evidence: { liveData: liveClass },
         });
@@ -1380,12 +1740,14 @@ export class GameClockAuthority {
         if(prior?.phase==='CONFLICT')return makeConflict(event,decisionNow(),prior,
           'persisted_conflict_requires_proven_start',{
             ...milestoneMeta,occurrenceTimeMs,
+            evidenceRequestedAtMs:pregameAt?Number(liveRecord.requestedAtMs||0):null,
             evidenceObservedAtMs:pregameAt?liveObservedAtMs:null,
             evidence:{liveData:liveClass}});
         if ((prior?.confirmed||prior?.phase==='BOUNDED')&&pregameAt) {
           return makeConflict(event, decisionNow(), prior, 'official_pregame_after_confirmed_start', {
             ...milestoneMeta,
             occurrenceTimeMs,
+            evidenceRequestedAtMs:Number(liveRecord.requestedAtMs||0),
             evidenceObservedAtMs: liveObservedAtMs,
             evidence: { liveData: liveClass },
           });
@@ -1413,6 +1775,7 @@ export class GameClockAuthority {
         return makeConflict(event, decisionNow(), prior, 'official_live_data_conflict', {
           ...milestoneMeta,
           occurrenceTimeMs,
+          evidenceRequestedAtMs:Number(liveRecord.requestedAtMs||0),
           evidenceObservedAtMs: liveObservedAtMs,
           evidence: { liveData: liveClass },
         });
@@ -1420,7 +1783,10 @@ export class GameClockAuthority {
       if (liveIdentityValid && liveClass.classification === 'live') {
         const decisionAtMs=decisionNow();
         const liveFresh=Boolean(boundedObservation(liveRecord,liveClass,'live',decisionAtMs));
+        const recoveryLive=Boolean(liveFresh&&requestAfter(liveRecord,conflictFence));
         const liveInfo={liveStatus:'live',liveDataDelayed:Boolean(liveClass.delayed),
+          liveStatusRequestedAtMs:Number(liveRecord.requestedAtMs||0),
+          evidenceRequestedAtMs:Number(liveRecord.requestedAtMs||0),
           liveStatusObservedAtMs:liveObservedAtMs,observedAtMs:liveObservedAtMs,
           sourceObservationAtMs:liveObservedAtMs,sportingStatus:'live',
           evidenceObservedAtMs:liveObservedAtMs,entryAuthorized:liveFresh};
@@ -1436,13 +1802,14 @@ export class GameClockAuthority {
               actualStartMs:prior.actualStartMs,actualStartConfidence:'proven',
               actualStartEvidenceSource:prior.actualStartEvidenceSource,
               actualStartLastVerifiedMs:prior.actualStartLastVerifiedMs,
+              actualStartRequestedAtMs:prior.actualStartRequestedAtMs??null,
               scheduledStartMs:direct.scheduledStartMs||prior.scheduledStartMs,
               reason:liveFresh?'persisted_proven_start_plus_fresh_live':'persisted_start_live_status_stale',
             });
         }
         if(direct.actualStartMs && direct.actualStartConfidence==='proven'
           && direct.actualStartMs<=decisionAtMs+2000
-          &&(prior?.phase!=='CONFLICT'||liveObservedAtMs>clockSourceObservationMs(prior))){
+          &&(!priorConflict||recoveryLive)){
           if(prior?.phase==='BOUNDED'&&
             (direct.actualStartMs<Number(prior.boundedStartLowerMs)
               ||direct.actualStartMs>Number(prior.boundedStartUpperMs)))
@@ -1450,8 +1817,11 @@ export class GameClockAuthority {
               ...milestoneMeta,occurrenceTimeMs,...liveInfo,entryAuthorized:false});
           return makeConfirmed(event,decisionAtMs,direct.actualStartMs,direct.actualStartEvidenceSource,{
             ...milestoneMeta,occurrenceTimeMs,...liveInfo,
+            conflictResolution:conflictResolution(prior,event,milestone,milestoneSelection,liveRecord,liveClass,liveRecord,direct.actualStartMs,marketIdentity)
+              ||milestoneMeta.conflictResolution,
             actualStartMs:direct.actualStartMs,actualStartConfidence:'proven',
             actualStartEvidenceSource:direct.actualStartEvidenceSource,
+            actualStartRequestedAtMs:Number(liveRecord.requestedAtMs||0),
             actualStartLastVerifiedMs:liveObservedAtMs,
             scheduledStartMs:direct.scheduledStartMs,firstActionAtMs:direct.firstActionAtMs,
             lateGame:direct.lateGame,remainingMs:direct.remainingMs,
@@ -1462,16 +1832,19 @@ export class GameClockAuthority {
         if(statsRecord&&liveFresh
           &&decisionNow()-liveObservedAtMs>GAME_CLOCK_AUTHORITY.entryAuthorizationMaxAgeMs)
           onOptionalStatsExpiry?.();
-        const proof=extractOfficialSportingEvidence(liveRecord?.value,statsRecord?.value,milestone);
+        // A stale direct field cannot borrow the timestamp of a later stats
+        // request. During recovery the stats endpoint must supply its own proof.
+        const proof=extractOfficialSportingEvidence(priorConflict?null:liveRecord?.value,statsRecord?.value,milestone);
         const statsIdentity=String(statsRecord?.value?.milestone_id||statsRecord?.value?.game_stats?.milestone_id||'');
         if(statsIdentity && statsIdentity!==expectedMilestoneId)
           return makeConflict(event,decisionAtMs,prior,'official_game_stats_milestone_mismatch',{
             ...milestoneMeta,occurrenceTimeMs,expectedMilestoneId,statsIdentity,
-            ...liveInfo,entryAuthorized:false});
+            ...liveInfo,evidenceRequestedAtMs:Number(statsRecord?.requestedAtMs||0),
+            sourceObservationAtMs:Math.max(liveObservedAtMs,Number(statsRecord?.observedAtMs||0)),entryAuthorized:false});
         if(!statsError && proof.actualStartMs && proof.actualStartConfidence==='proven'
           && proof.actualStartMs<=decisionAtMs+2000
-          &&(prior?.phase!=='CONFLICT'
-            ||Number(statsRecord?.observedAtMs||0)>clockSourceObservationMs(prior))){
+          &&(!priorConflict||(recoveryLive&&statsIdentity===expectedMilestoneId
+            &&requestAfter(statsRecord,conflictFence)))){
           if(prior?.phase==='BOUNDED'&&
             (proof.actualStartMs<Number(prior.boundedStartLowerMs)
               ||proof.actualStartMs>Number(prior.boundedStartUpperMs)))
@@ -1479,8 +1852,11 @@ export class GameClockAuthority {
               ...milestoneMeta,occurrenceTimeMs,...liveInfo,entryAuthorized:false});
           return makeConfirmed(event,decisionAtMs,proof.actualStartMs,proof.actualStartEvidenceSource,{
             ...milestoneMeta,occurrenceTimeMs,...liveInfo,
+            conflictResolution:conflictResolution(prior,event,milestone,milestoneSelection,liveRecord,liveClass,statsRecord,proof.actualStartMs,marketIdentity)
+              ||milestoneMeta.conflictResolution,
             actualStartMs:proof.actualStartMs,actualStartConfidence:'proven',
             actualStartEvidenceSource:proof.actualStartEvidenceSource,
+            actualStartRequestedAtMs:Number(statsRecord.requestedAtMs||0),
             actualStartLastVerifiedMs:Number(statsRecord.observedAtMs||0)||null,
             sourceObservationAtMs:Math.max(liveObservedAtMs,Number(statsRecord.observedAtMs||0)),
             scheduledStartMs:proof.scheduledStartMs,firstActionAtMs:proof.firstActionAtMs,

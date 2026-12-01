@@ -41,6 +41,49 @@ function milestoneDiscoveryPage(data,label,{optionalMilestones=false}={}){
   return {rows:omitted?[]:data.milestones,cursor:data.cursor||''};
 }
 
+// RC5.3: discovery arrays/maps retain their original public shape. Coverage
+// is explicit, and the scanner consumes the continuation instead of repeatedly
+// reading the same prefix. A numerical budget alone never proves truncation.
+function discoveryCoverage(result, state) {
+  const {cursor,terminal,pagesConsumed,pageBudget,httpFailure,malformed,repeatedCursor,
+    pendingRows=0,marketLimitReached=false,startedFromBeginning=true}=state;
+  const cursorRemaining=Boolean(cursor);
+  const pageLimitReached=pagesConsumed>=pageBudget;
+  const pageLimitTruncated=pageLimitReached&&!terminal&&!httpFailure&&!malformed&&!repeatedCursor;
+  const marketCapTruncated=marketLimitReached&&(cursorRemaining||pendingRows>0);
+  const complete=terminal&&pendingRows===0&&!httpFailure&&!malformed&&!repeatedCursor;
+  const reasons=[];
+  if(httpFailure)reasons.push('http_failure');
+  if(malformed)reasons.push('malformed_response');
+  if(repeatedCursor)reasons.push('repeated_cursor');
+  if(pageLimitTruncated)reasons.push('page_limit_with_remaining_inventory');
+  if(marketCapTruncated)reasons.push('market_cap_with_remaining_inventory');
+  if(!complete&&!reasons.length)reasons.push('coverage_unverified');
+  const coverage={version:'R50-DISCOVERY-COVERAGE-1',complete,truncated:!complete,
+    startedFromBeginning,cursorExhausted:terminal,cursorRemaining,nextCursor:cursor,
+    pagesConsumed,pageLimitReached,pageLimitTruncated,marketLimitReached,marketCapTruncated,
+    pendingRows,httpFailure,malformed,repeatedCursor,reasons,
+    observedAtMs:state.observedAtMs,queryMinTs:state.queryMinTs??null,queryMaxTs:state.queryMaxTs??null};
+  Object.assign(result,coverage,{coverage});
+  return result;
+}
+const discoveryBudget=value=>Number.isFinite(Number(value))?Math.max(0,Math.trunc(Number(value))):0;
+const discoveryRow=value=>Boolean(value)&&typeof value==='object'&&!Array.isArray(value);
+// Brent's cursor-cycle detector needs constant history across bounded calls.
+// Per-call sets still catch a short repeated cursor immediately; this catches
+// longer provider cycles without growing a lifetime cursor catalogue.
+function discoveryCursorCycle(previous){
+  return previous&&typeof previous.anchor==='string'&&Number.isSafeInteger(previous.power)
+    &&previous.power>0&&Number.isSafeInteger(previous.length)&&previous.length>=0
+    ?{...previous}:{anchor:'',power:1,length:0};
+}
+function repeatedDiscoveryCursor(cycle,next){
+  cycle.length++;
+  if(next===cycle.anchor)return true;
+  if(cycle.length===cycle.power){cycle.anchor=next;cycle.power*=2;cycle.length=0;}
+  return false;
+}
+
 const fp = (v) => Number.parseFloat(String(v ?? 0)) || 0;
 const dollarCentsExact = (v) => fp(v) * 100;
 // Quotes and executions use the same YES price scale, including hundredths
@@ -877,43 +920,109 @@ export class KalshiClient {
     throw new Error(`${label}_page_limit_exceeded`);
   }
 
-  async getOpenMarkets(maxPages = 6, maxMarkets = 3000) {
+  async getOpenMarkets(maxPages = 6, maxMarkets = 3000, continuation = null) {
     const out = [];
-    let cursor = '';
-    for (let p = 0; p < maxPages && out.length < maxMarkets; p += 1) {
-      const r = await this.request('GET', `/markets?status=open&limit=500&mve_filter=exclude${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`);
-      if (!r.ok) break;
-      for (const m of r.data.markets || []) out.push(parseMarket(m));
-      cursor = r.data.cursor || '';
-      if (!cursor) break;
+    const pageBudget=discoveryBudget(maxPages),marketBudget=discoveryBudget(maxMarkets);
+    let cursor = typeof continuation?.cursor==='string'?continuation.cursor:'';
+    const startedFromBeginning=!cursor&&!continuation?.pendingMarkets?.length;
+    const observedAtMs=Date.now();
+    let pendingMarkets=Array.isArray(continuation?.pendingMarkets)?[...continuation.pendingMarkets]:[];
+    let terminal=continuation?.terminal===true&&cursor==='';
+    let pagesConsumed = 0;
+    let httpFailure = false;
+    let malformed = false;
+    let repeatedCursor = false;
+    const seen = new Set(),cursorCycle=discoveryCursorCycle(continuation?.cursorCycle);
+    if(cursor)seen.add(cursor);
+    // A provider can return more rows than requested. Carry every parsed
+    // overflow row, with its ORIGINAL quote time, before advancing its cursor.
+    while(pendingMarkets.length&&out.length<marketBudget)out.push(pendingMarkets.shift());
+    for (let page = 0; !terminal&&!pendingMarkets.length&&page < pageBudget && out.length < marketBudget; page += 1) {
+      pagesConsumed += 1;
+      let r;
+      const limit=Math.min(500,marketBudget-out.length);
+      try { r = await this.request('GET', `/markets?status=open&limit=${limit}&mve_filter=exclude${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`); }
+      catch { httpFailure = true; break; }
+      if (!r || r.ok !== true) { httpFailure = true; break; }
+      if (!discoveryRow(r.data) || !Array.isArray(r.data.markets) || typeof r.data.cursor!=='string') { malformed = true; break; }
+      // The public endpoint's documented maximum is 1,000 rows. Keep a
+      // protocol-violating envelope out of both parsing and retained carry.
+      if(r.data.markets.length>1000){malformed=true;break;}
+      const next = r.data.cursor;
+      if(next&&(seen.has(next)||repeatedDiscoveryCursor(cursorCycle,next))){repeatedCursor=true;cursor=next;break;}
+      for (const m of r.data.markets) {
+        if(!discoveryRow(m)||typeof m.ticker!=='string'||!m.ticker.trim()){malformed=true;continue;}
+        const q=parseMarket(m);
+        q.metadataRequestedAtMs=observedAtMs;q.metadataObservedAtMs=Date.now();
+        if(out.length<marketBudget)out.push(q);else pendingMarkets.push(q);
+      }
+      if (!next) { cursor = ''; terminal=true; break; }
+      seen.add(next);
+      cursor = next;
+      if(malformed)break;
     }
-    return out.slice(0, maxMarkets);
+    const result=discoveryCoverage(out,{cursor,terminal,pagesConsumed,pageBudget,httpFailure,
+      malformed,repeatedCursor,pendingRows:pendingMarkets.length,marketLimitReached:out.length>=marketBudget,
+      startedFromBeginning,observedAtMs});
+    result.continuation=!malformed&&!repeatedCursor&&(cursor||pendingMarkets.length)
+      ?{cursor,terminal,pendingMarkets,cursorCycle}:null;
+    return result;
   }
 
-  async getRecentTrades(minutes = 5, pages = 5) {
-    const minTs = Math.floor((Date.now() - minutes * 60000) / 1000);
+  async getRecentTrades(minutes = 5, pages = 5, continuation = null) {
+    const observedAtMs=Number(continuation?.observedAtMs)>0?Number(continuation.observedAtMs):Date.now();
+    const minTs=Number.isSafeInteger(continuation?.minTs)?continuation.minTs:Math.floor((observedAtMs-minutes*60000)/1000);
+    const maxTs=Number.isSafeInteger(continuation?.maxTs)?continuation.maxTs:Math.floor(observedAtMs/1000);
+    const pageBudget=discoveryBudget(pages);
     const map = new Map();
-    let cursor = '';
-    for (let p = 0; p < pages; p += 1) {
-      const r = await this.request('GET', `/markets/trades?min_ts=${minTs}&limit=1000${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`);
-      if (!r.ok) break;
-      for (const t of r.data.trades || []) {
+    let cursor = typeof continuation?.cursor==='string'?continuation.cursor:'';
+    const startedFromBeginning=!cursor;
+    let terminal=false;
+    let pagesConsumed = 0;
+    let httpFailure = false;
+    let malformed = false;
+    let repeatedCursor = false;
+    const seen = new Set(),cursorCycle=discoveryCursorCycle(continuation?.cursorCycle);
+    const tradeIds=new Set(continuation?.tradeIds||[]);
+    if(cursor)seen.add(cursor);
+    for (let page = 0; page < pageBudget; page += 1) {
+      pagesConsumed += 1;
+      let r;
+      try { r = await this.request('GET', `/markets/trades?min_ts=${minTs}&max_ts=${maxTs}&limit=1000${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`); }
+      catch { httpFailure = true; break; }
+      if (!r || r.ok !== true) { httpFailure = true; break; }
+      if (!discoveryRow(r.data) || !Array.isArray(r.data.trades) || typeof r.data.cursor!=='string') { malformed = true; break; }
+      if(r.data.trades.length>1000){malformed=true;break;}
+      const next = r.data.cursor;
+      if(next&&(seen.has(next)||repeatedDiscoveryCursor(cursorCycle,next))){repeatedCursor=true;cursor=next;break;}
+      for (const t of r.data.trades) {
+        if(!discoveryRow(t)){malformed=true;continue;}
         const ticker = t.ticker || t.market_ticker;
-        if (!ticker) continue;
+        if (typeof ticker!=='string'||!ticker.trim()){malformed=true;continue;}
+        // Only a broker trade identity is safe to deduplicate. Equal price,
+        // size and timestamp can be different legitimate trades.
+        const tradeId=t.trade_id==null?null:JSON.stringify([ticker,String(t.trade_id)]);
+        if(tradeId&&tradeIds.has(tradeId))continue;
+        if(tradeId)tradeIds.add(tradeId);
         const old = map.get(ticker);
         const price = marketCents(t.yes_price_dollars ?? t.price_dollars, t.yes_price ?? t.price);
-        const ts = Number(t.ts_ms) || (t.created_time ? Date.parse(t.created_time) : Date.now());
+        const ts = Number(t.ts_ms) || (t.created_time ? Date.parse(t.created_time) : observedAtMs);
         if (!old) map.set(ticker, { count: 1, lastPriceCents: price, latestMs: ts });
         else {
           old.count += 1;
           if (ts > old.latestMs) { old.latestMs = ts; old.lastPriceCents = price; }
         }
       }
-      cursor = r.data.cursor || '';
-      if (!cursor) break;
+      if (!next) { cursor = ''; terminal=true; break; }
+      seen.add(next);
+      cursor = next;
+      if(malformed)break;
     }
-    const observedAtMs = Date.now();
     for (const v of map.values()) v.observedAtMs = observedAtMs;
+    discoveryCoverage(map,{cursor,terminal,pagesConsumed,pageBudget,httpFailure,malformed,repeatedCursor,
+      startedFromBeginning,observedAtMs,queryMinTs:minTs,queryMaxTs:maxTs});
+    map.continuation=!malformed&&!repeatedCursor&&cursor
+      ?{cursor,minTs,maxTs,observedAtMs,cursorCycle,tradeIds:[...tradeIds].slice(-1000)}:null;
     return map;
   }
 
@@ -1125,15 +1234,23 @@ export class KalshiClient {
     const activeSet = new Set(active);
     const events = [...new Set(active.map(extractEventTickerFromMarket))];
     const out = [];
+    let failedEvents=0,malformedEvents=0;
     for (let i = 0; i < events.length; i += 10) {
-      const rows = await Promise.all(events.slice(i, i + 10).map((e) => this.getEvent(e).catch(() => null)));
-      for (const event of rows) {
-        if (!event) continue;
+      const batch=events.slice(i,i+10);
+      const requestedAtMs=Date.now();
+      const rows = await Promise.all(batch.map((e) => this.getEvent(e).catch(() => null)));
+      for (let index=0;index<rows.length;index++) {
+        const event=rows[index];
+        if (!event){failedEvents++;continue;}
+        if(event.event_ticker!==batch[index]||!Array.isArray(event.markets)){malformedEvents++;continue;}
         const cat = String(event.category || '').toLowerCase();
         if (cat === 'politics' || cat === 'elections') continue;
         for (const raw of event.markets || []) {
+          if(!discoveryRow(raw)||typeof raw.ticker!=='string'){malformedEvents++;continue;}
+          if(raw.event_ticker&&raw.event_ticker!==event.event_ticker){malformedEvents++;continue;}
           if (!activeSet.has(raw.ticker) || raw.mve_collection_ticker) continue;
           const q = parseMarket({ ...raw, event_ticker: event.event_ticker || raw.event_ticker, series_ticker: event.series_ticker || raw.series_ticker, category: cat || 'sports' });
+          q.metadataRequestedAtMs=requestedAtMs;q.metadataObservedAtMs=Date.now();
           if (!q.canCloseEarly || q.closeTimeMs <= Date.now() || !isMatchDecisionMarket(q)) continue;
           q.recentTrades = tradeData.get(q.ticker)?.count || 0;
           q.recentTradesObservedAtMs = Number(tradeData.get(q.ticker)?.observedAtMs || 0);
@@ -1141,6 +1258,8 @@ export class KalshiClient {
         }
       }
     }
+    out.coverage={version:'R50-DISCOVERY-ENRICHMENT-1',complete:failedEvents===0&&malformedEvents===0,
+      requestedEvents:events.length,failedEvents,malformedEvents,httpFailure:failedEvents>0,malformed:malformedEvents>0};
     return out;
   }
 

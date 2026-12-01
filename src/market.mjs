@@ -6,7 +6,7 @@ import { isMatchDecisionMarket, MAX_HISTORY } from './doctrine.mjs';
 import { parseMarket, signKalshi } from './kalshi.mjs';
 import {BackgroundBookRecovery} from './backgroundBookRecovery.mjs';
 import {R17_FEED_POLICY,stableR17WatchWindow,r17WatchQuoteNeedsRefresh} from './goldenSaintFeedPolicy.mjs';
-import {researchSeriesForMarket} from './gameClock.mjs';
+import {researchSeriesForMarket,GAME_CLOCK_AUTHORITY,latestSameEventClockState,isEntryAuthorizedGameClockState} from './gameClock.mjs';
 
 export const MARKET_TRUTH_REVISION = 'R67-MHF5-VERIFIED-SNAPSHOT-ISOLATION-2026-09-06';
 // R40: only capital-entry consumers opt into incomplete-evidence recovery.
@@ -83,6 +83,39 @@ const finiteInt = (v) => ((typeof v==='number'&&Number.isSafeInteger(v))
   ||(typeof v==='string'&&/^\d+$/.test(v)&&Number.isSafeInteger(Number(v))))&&Number(v)>=0?Number(v):null;
 const sidOf = (data, msg) => finiteInt(data?.sid ?? msg?.sid);
 const seqOf = (data, msg) => finiteInt(data?.seq ?? msg?.seq);
+
+const DISCOVERY_FAIR_RETENTION_MS=6*60*60_000;
+// Six hours at the existing five-minute full-scan cadence. An additional scan
+// count bound prevents accelerated/repeated calls retaining unlimited departed
+// identities. Currently eligible groups are never removed by this cleanup.
+const DISCOVERY_FAIR_RETENTION_SCANS=DISCOVERY_FAIR_RETENTION_MS/(5*60_000);
+const discoveryRetentionMs=ownerMax=>Math.min(DISCOVERY_FAIR_RETENTION_MS,Math.max(90*60_000,
+  (Number.isFinite(Number(ownerMax))&&Number(ownerMax)>0?Number(ownerMax):180)*60_000+10*60_000));
+const discoveryCoverageOf=value=>value?.coverage||{
+  version:'R50-DISCOVERY-COVERAGE-1',complete:false,truncated:true,
+  cursorExhausted:false,cursorRemaining:false,pagesConsumed:0,
+  httpFailure:false,malformed:false,repeatedCursor:false,reasons:['coverage_unreported']};
+function failedDiscoveryResult(error,asMap=false){
+  const result=asMap?new Map():[];
+  result.coverage={...discoveryCoverageOf(null),httpFailure:true,reasons:['http_failure']};
+  return result;
+}
+// Current head + bounded progressing tail. A completed suffix is not a full
+// current snapshot when intervening pages were observed on earlier scans.
+function combinedDiscoveryCoverage(head,tail,{continued=false}={}){
+  const h=discoveryCoverageOf(head),t=tail?discoveryCoverageOf(tail):null;
+  const complete=h.complete===true||(!continued&&t?.complete===true&&!h.httpFailure&&!h.malformed&&!h.repeatedCursor);
+  const reasons=[...new Set([...(h.reasons||[]),...(t?.reasons||[])])]
+    .filter(x=>!complete||!['page_limit_with_remaining_inventory','market_cap_with_remaining_inventory'].includes(x));
+  if(continued&&!complete)reasons.push('progressive_inventory_snapshot');
+  return {version:'R50-DISCOVERY-COVERAGE-1',complete,truncated:!complete,
+    sweepComplete:h.complete===true||t?.complete===true,
+    continued,pagesConsumed:Number(h.pagesConsumed||0)+Number(t?.pagesConsumed||0),
+    httpFailure:h.httpFailure===true||t?.httpFailure===true,
+    malformed:h.malformed===true||t?.malformed===true,
+    repeatedCursor:h.repeatedCursor===true||t?.repeatedCursor===true,
+    reasons,head:h,tail:t};
+}
 
 function parseLevels(arr = []) {
   if(!Array.isArray(arr))return null;
@@ -486,14 +519,302 @@ export class MarketHub {
   }
 
   async discover(priorityTickers = []) {
-    const requestRevision=this.quoteRevision;
-    const tradeData = await this.kalshi.getRecentTrades(5, 5);
-    const [open, tradeMarkets] = await Promise.all([
-      this.kalshi.getOpenMarkets(6, 3000).catch(() => []),
-      this.kalshi.getLiveSportsViaTrades(tradeData).catch(() => []),
+    // Concurrent full-scan callers share one page traversal and one scheduler
+    // turn. Merge required identities before the synchronous membership commit.
+    if(!(this.discoveryPriorityDemand instanceof Set))this.discoveryPriorityDemand=new Set();
+    for(const ticker of priorityTickers||[])if(ticker)this.discoveryPriorityDemand.add(ticker);
+    if(this.discoveryInFlight)return this.discoveryInFlight;
+    const task=this.discoverOnce();this.discoveryInFlight=task;
+    try{return await task;}finally{
+      if(this.discoveryInFlight===task){this.discoveryInFlight=null;this.discoveryPriorityDemand.clear();}
+    }
+  }
+
+  async discoveryInventory() {
+    // The existing six market/five trade page budgets include a fresh head
+    // every scan. Remaining pages advance the tail, so neither the head nor
+    // the provider's low-activity inventory is permanently skipped.
+    const [openHead,tradeHead]=await Promise.all([
+      this.kalshi.getOpenMarkets(1,500).catch(error=>failedDiscoveryResult(error)),
+      this.kalshi.getRecentTrades(5,1).catch(error=>failedDiscoveryResult(error,true)),
     ]);
+    const openPrevious=this.openDiscoveryContinuation||null;
+    const storedTrade=this.tradeDiscoveryContinuation||null;
+    const maximumTradeContinuationAgeMs=discoveryRetentionMs(this.clockScoutOwnerMaxGameMinutes);
+    const tradeContinuationExpired=Boolean(storedTrade&&
+      (Date.now()-Number(storedTrade.observedAtMs)>maximumTradeContinuationAgeMs
+        ||Date.now()-Number(storedTrade.observedAtMs)<-2000));
+    // Historical pages discover identities, never renew trade freshness. Once
+    // outside the existing owner-derived observation retention horizon, start
+    // a current fixed window and report that the old sweep expired.
+    const tradePrevious=tradeContinuationExpired?null:storedTrade;
+    const openResume=discoveryCoverageOf(openHead).complete?null:openPrevious||openHead.continuation;
+    const tradeResume=discoveryCoverageOf(tradeHead).complete?null:tradePrevious||tradeHead.continuation;
+    const [openTail,tradeTail]=await Promise.all([
+      openResume?this.kalshi.getOpenMarkets(5,2500,openResume).catch(error=>failedDiscoveryResult(error)):null,
+      tradeResume?this.kalshi.getRecentTrades(5,4,tradeResume).catch(error=>failedDiscoveryResult(error,true)):null,
+    ]);
+    const openCoverage=combinedDiscoveryCoverage(openHead,openTail,{continued:Boolean(openPrevious&&openResume)});
+    const tradeCoverage=combinedDiscoveryCoverage(tradeHead,tradeTail,{continued:Boolean(tradePrevious&&tradeResume)});
+    tradeCoverage.continuationExpired=tradeContinuationExpired;
+    tradeCoverage.maximumContinuationAgeMs=maximumTradeContinuationAgeMs;
+    if(tradeContinuationExpired)tradeCoverage.reasons.push('historical_trade_window_expired');
+    // HTTP refusal retries the last safe cursor; a malformed/repeated cursor
+    // restarts traversal. Neither case clears retained current observations.
+    this.openDiscoveryContinuation=openTail
+      ?openTail.continuation||(discoveryCoverageOf(openTail).httpFailure?openResume:null)
+      :openResume||null;
+    this.tradeDiscoveryContinuation=tradeTail
+      ?tradeTail.continuation||(discoveryCoverageOf(tradeTail).httpFailure?tradeResume:null)
+      :tradeResume||null;
+    const tradeData=new Map([...tradeHead].map(([ticker,value])=>[ticker,{...value}]));
+    const sameWindow=tradeTail&&Number(tradeHead.queryMinTs)===Number(tradeTail.queryMinTs)
+      &&Number(tradeHead.queryMaxTs)===Number(tradeTail.queryMaxTs);
+    for(const [ticker,value] of tradeTail||[]){
+      const current=tradeData.get(ticker);
+      if(!current){tradeData.set(ticker,{...value});continue;}
+      // The first tail shares the head's trade-ID set and cannot recount it.
+      // A later tail belongs to an older fixed window; current-head activity
+      // wins rather than adding overlapping historical counts or renewing it.
+      if(sameWindow&&!tradePrevious){
+        current.count+=value.count;
+        if(value.latestMs>current.latestMs){current.latestMs=value.latestMs;current.lastPriceCents=value.lastPriceCents;}
+      }
+    }
+    tradeData.coverage=tradeCoverage;
+    const open=[...openHead,...(openTail||[])];open.coverage=openCoverage;
+    return {open,tradeData,coverage:{version:'R50-DISCOVERY-COVERAGE-1',
+      complete:openCoverage.complete&&tradeCoverage.complete,open:openCoverage,trades:tradeCoverage}};
+  }
+
+  // Current exact binding recovery is independent of trade activity. The
+  // scanner (or pre-clock tracker batch after loading durable conflicts) may
+  // invoke this outside financial SQL. Four optional exact-event reads per
+  // batch share the existing discovery recovery budget, with persistent debt.
+  async refreshDiscoveryIdentityBindings(quotes) {
+    if(typeof this.kalshi?.getEvent!=='function')return {attempted:0,resolved:0};
+    const now=Date.now(),attempts=this.discoveryIdentityBindingAttempts||(this.discoveryIdentityBindingAttempts=new Map());
+    const flights=this.discoveryIdentityBindingFlights||(this.discoveryIdentityBindingFlights=new Map());
+    const candidates=[...new Map((quotes||[]).filter(q=>{
+      const conflict=q?.discoveryIdentityConflict,proof=q?.discoveryOpenIdentity;
+      return conflict?.kind==='event_metadata_identity_conflict'&&conflict.ticker===q.ticker
+        &&proof?.complete===true&&proof.ticker===q.ticker&&proof.eventTicker===q.eventTicker
+        &&proof.requestedAtMs>Number(conflict.observedAtMs||0)
+        &&(now>=Number(attempts.get(q.ticker)?.nextAtMs||0)||flights.has(String(q.eventTicker)))
+        &&now-Number(proof.observedAtMs)>-2000&&now-Number(proof.observedAtMs)<=GAME_CLOCK_AUTHORITY.seriesMilestoneCacheMs;
+    }).map(q=>[q.ticker,q])).values()].sort((a,b)=>
+      Number(attempts.get(a.ticker)?.turn||0)-Number(attempts.get(b.ticker)?.turn||0));
+    for(const [ticker,record] of attempts)if(now-record.atMs>DISCOVERY_FAIR_RETENTION_MS)attempts.delete(ticker);
+    const selected=candidates.slice(0,R17_FEED_POLICY.priorityMissingRestBudget);
+    let serial=Number(this.discoveryIdentityBindingSerial||0),resolved=0,providerRequests=0;
+    for(const q of selected){
+      const failures=Number(attempts.get(q.ticker)?.failures||0);
+      attempts.set(q.ticker,{turn:++serial,atMs:now,failures,
+        nextAtMs:now+Math.min(GAME_CLOCK_AUTHORITY.liveRecoveryMaximumDelayMs,
+          GAME_CLOCK_AUTHORITY.liveRecoveryInitialDelayMs*2**Math.min(3,failures))});
+    }
+    this.discoveryIdentityBindingSerial=serial;
+    await Promise.all(selected.map(async q=>{
+      const event=String(q.eventTicker);let flight=flights.get(event);
+      if(flight&&flight.requestedAtMs<=Number(q.discoveryIdentityConflict?.observedAtMs||0))return;
+      if(!flight){
+        if(flights.size>=R17_FEED_POLICY.priorityRestRecoveryConcurrency)return;
+        flight={requestedAtMs:Date.now(),promise:null};
+        const active=flight;
+        flight.promise=Promise.resolve().then(()=>this.kalshi.getEvent(event)).catch(()=>null)
+          .finally(()=>{if(flights.get(event)===active)flights.delete(event);});
+        flights.set(event,flight);providerRequests++;
+      }
+      const requestedAtMs=flight.requestedAtMs,row=await flight.promise,observedAtMs=Date.now();
+      const failed=()=>{const record=attempts.get(q.ticker);if(record&&record.lastFailureRequestedAtMs!==requestedAtMs){
+        record.failures++;record.lastFailureRequestedAtMs=requestedAtMs;}};
+      if(row?.event_ticker!==event||!Array.isArray(row.markets)){failed();return;}
+      const matches=row.markets.filter(m=>m?.ticker===q.ticker);
+      if(matches.length!==1||matches[0].event_ticker!==event){failed();return;}
+      const open=q.discoveryOpenIdentity;
+      const resolution={ticker:q.ticker,eventTicker:event,requestedAtMs:Math.min(open.requestedAtMs,requestedAtMs),
+        observedAtMs:Math.min(open.observedAtMs,observedAtMs),complete:true,sources:['open_markets','exact_event']};
+      if(resolution.requestedAtMs<=Number(q.discoveryIdentityConflict?.observedAtMs||0))return;
+      q.discoveryIdentityConflict=null;q.discoveryIdentityResolution=resolution;resolved++;
+      attempts.delete(q.ticker);
+      const cached=this.quotes.get(q.ticker);
+      if(cached)this.quotes.set(q.ticker,{...cached,discoveryIdentityConflict:null,discoveryIdentityResolution:resolution});
+    }));
+    const stats={attempted:selected.length,providerRequests,resolved,remaining:candidates.length-selected.length};
+    this.discoveryIdentityBindingStats=stats;return stats;
+  }
+
+  // Observation debt belongs to exact event identity, independently of the
+  // pruned quote cache. New events join the tail. Each event receives one lane
+  // before additional siblings; siblings also rotate within their event.
+  fairDiscoveryCandidates(markets,budget,freshVerified,now) {
+    const states=this.discoveryFairState||(this.discoveryFairState=new Map());
+    const scan=Number(this.discoveryFairScan||0)+1;this.discoveryFairScan=scan;
+    let serial=Number(this.discoveryFairSerial||0);
+    const groups=new Map();
+    for(const q of markets){
+      const event=String(q.eventTicker||q.ticker);
+      let group=groups.get(event);
+      if(!group){
+        let state=states.get(event);
+        if(!state){state={turn:++serial,tickers:new Map(),lastSeenAtMs:now,expiresAtMs:0};states.set(event,state);}
+        state.lastSeenAtMs=now;state.lastSeenScan=scan;
+        group={event,state,rows:[]};groups.set(event,group);
+      }
+      group.state.expiresAtMs=Math.max(group.state.expiresAtMs,Number(q.closeTimeMs)||0);
+      if(!group.state.tickers.has(q.ticker))group.state.tickers.set(q.ticker,{turn:++serial,lastSeenScan:scan});
+      else group.state.tickers.get(q.ticker).lastSeenScan=scan;
+      group.rows.push(q);
+    }
+    for(const [event,state] of states){
+      if(!groups.has(event)&&(state.expiresAtMs<=now||now-state.lastSeenAtMs>DISCOVERY_FAIR_RETENTION_MS
+        ||scan-state.lastSeenScan>DISCOVERY_FAIR_RETENTION_SCANS))states.delete(event);
+      else for(const [ticker,t] of state.tickers)
+        if(scan-t.lastSeenScan>DISCOVERY_FAIR_RETENTION_SCANS)state.tickers.delete(ticker);
+    }
+    const ordered=()=>[...groups.values()].sort((a,b)=>a.state.turn-b.state.turn||a.event.localeCompare(b.event));
+    const selected=[],tickers=new Set(),events=new Set();
+    const take=(group,onlyFresh=false)=>{
+      const q=group.rows.filter(q=>!tickers.has(q.ticker)&&(!onlyFresh||freshVerified(q)))
+        .sort((a,b)=>group.state.tickers.get(a.ticker).turn-group.state.tickers.get(b.ticker).turn)[0];
+      if(!q)return false;
+      selected.push(q);tickers.add(q.ticker);events.add(group.event);
+      group.state.turn=++serial;group.state.tickers.get(q.ticker).turn=++serial;return true;
+    };
+    const freshGroups=ordered().filter(group=>group.rows.some(freshVerified));
+    const reserved=Math.min(16,budget,freshGroups.length);
+    // Reserve the fresh EVENT's observation lane, then honor sibling debt.
+    // Selecting only its already-fresh sibling would permanently exclude an
+    // unknown sibling whenever all remaining lanes belong to other events.
+    for(const group of freshGroups.slice(0,reserved))take(group);
+    for(const group of ordered()){
+      if(selected.length>=budget)break;
+      if(!events.has(group.event))take(group);
+    }
+    while(selected.length<budget){
+      let progress=false;
+      for(const group of ordered()){
+        if(selected.length>=budget)break;
+        progress=take(group)||progress;
+      }
+      if(!progress)break;
+    }
+    this.discoveryFairSerial=serial;
+    const generalSlots=budget-reserved;
+    this.discoveryFairStats={version:'R50-SCANNER-FAIR-1',eligibleEvents:groups.size,
+      eligibleTickers:markets.length,selectedEvents:events.size,selectedTickers:selected.length,
+      activeBudget:budget,freshEvents:freshGroups.length,reservedFreshSlots:reserved,
+      generalSlots,eventObservationBoundScans:groups.size<=budget?1:generalSlots>0?Math.ceil(groups.size/generalSlots):null,
+      freshObservationBoundScans:reserved?Math.ceil(freshGroups.length/reserved):null,
+      tickerObservationBoundScans:generalSlots>0
+        ?Math.max(1,Math.ceil(groups.size/generalSlots))*Math.max(1,...[...groups.values()].map(g=>g.rows.length)):null,
+      deferredEvents:Math.max(0,groups.size-events.size),retainedEventQueues:states.size,
+      departedRetentionScans:DISCOVERY_FAIR_RETENTION_SCANS};
+    return selected;
+  }
+
+  async discoverOnce() {
+    const requestRevision=this.quoteRevision;
+    const metadataRequestedAtMs=Date.now();
+    const {open,tradeData,coverage}=await this.discoveryInventory();
+    let enrichmentFailed=false;
+    const tradeMarkets=await this.kalshi.getLiveSportsViaTrades(tradeData).catch(()=>{enrichmentFailed=true;return [];});
+    coverage.enrichment=tradeMarkets.coverage||{complete:!enrichmentFailed,httpFailure:enrichmentFailed};
+    coverage.complete=coverage.complete&&coverage.enrichment.complete===true;
     const merged = new Map();
-    for (const q of [...open, ...tradeMarkets]) if (!merged.has(q.ticker)) merged.set(q.ticker, q);
+    // RC5-03: field-specific reconciliation. Incomplete metadata must not
+    // overwrite a verified event/series identity. Older quotes must not
+    // replace newer prices. Stale active must not reopen a finalized market.
+    const prefer = (incoming, existing) => {
+      if (!existing) return { ...incoming };
+      const out = { ...existing };
+      const inTs = Number(incoming.quoteAtMs || incoming.updatedAtMs || incoming.observedAtMs || 0);
+      const exTs = Number(existing.quoteAtMs || existing.updatedAtMs || existing.observedAtMs || 0);
+      const newer = inTs >= exTs;
+      // RC5.1-04: eventTicker equal to the market ticker is not a verified
+      // event identity. Only a distinct, well-formed event identity may be
+      // adopted, and it must not overwrite a different verified identity.
+      const verifiedEvent = (ticker, event) => {
+        const t = String(ticker || ''), e = String(event || '');
+        return Boolean(e) && e !== t && e.length >= 8 && !e.endsWith('-');
+      };
+      const inEventOk = verifiedEvent(incoming.ticker, incoming.eventTicker);
+      const exEventOk = verifiedEvent(existing.ticker, existing.eventTicker);
+      if (inEventOk && (!exEventOk || incoming.eventTicker === existing.eventTicker))
+        out.eventTicker = incoming.eventTicker;
+      else if (!inEventOk && !exEventOk)
+        out.eventTicker = existing.eventTicker && existing.eventTicker !== existing.ticker ? existing.eventTicker : undefined;
+      const verifiedSeries = s => Boolean(s) && String(s).length >= 3 && String(s) !== String(incoming.ticker);
+      if (verifiedSeries(incoming.seriesTicker) && (!existing.seriesTicker || incoming.seriesTicker === existing.seriesTicker))
+        out.seriesTicker = incoming.seriesTicker;
+      if (newer) {
+        if (Number.isFinite(Number(incoming.yesBid))) out.yesBid = incoming.yesBid;
+        if (Number.isFinite(Number(incoming.yesAsk))) out.yesAsk = incoming.yesAsk;
+        if (incoming.quoteAtMs) out.quoteAtMs = incoming.quoteAtMs;
+        if (incoming.updatedAtMs) out.updatedAtMs = incoming.updatedAtMs;
+      }
+      const inFinal = Boolean(incoming.result) || ['closed','determined','finalized','settled'].includes(String(incoming.status||'').toLowerCase());
+      const exFinal = Boolean(existing.result) || ['closed','determined','finalized','settled'].includes(String(existing.status||'').toLowerCase());
+      if (inFinal || exFinal) {
+        out.status = inFinal ? incoming.status : existing.status;
+        out.result = incoming.result || existing.result;
+      } else if (newer && incoming.status) {
+        out.status = incoming.status;
+      }
+      return out;
+    };
+    const metadataByTicker=new Map();
+    for (const [source,rows] of [['open_markets',open],['live_sports',tradeMarkets]])for(const q of rows) {
+      if (!q?.ticker) continue;
+      const cached=this.quotes.get(q.ticker);
+      merged.set(q.ticker, prefer(q, merged.get(q.ticker)
+        ||(terminalMarketEvidence(cached)?cached:null)));
+      const event=String(q.eventTicker||'');
+      if(!event||event===q.ticker||event.length<8||event.endsWith('-'))continue;
+      let sources=metadataByTicker.get(q.ticker);
+      if(!sources){sources=new Map();metadataByTicker.set(q.ticker,sources);}
+      const requestedAtMs=Number(q.metadataRequestedAtMs)||metadataRequestedAtMs;
+      const observedAtMs=Number(q.metadataObservedAtMs)||metadataRequestedAtMs;
+      const previous=sources.get(source);
+      // Deferred rows retain their old receipt. They cannot contradict or
+      // resolve a newer same-source identity from this scan's current head.
+      if(previous&&previous.requestedAtMs>requestedAtMs)continue;
+      const events=previous&&previous.requestedAtMs===requestedAtMs?previous.events:new Set();
+      events.add(event);sources.set(source,{events,requestedAtMs,observedAtMs});
+    }
+    for(const [ticker,q] of merged){
+      const sources=metadataByTicker.get(ticker)||new Map();
+      const records=[...sources.values()],events=[...new Set(records.flatMap(r=>[...r.events]))].sort();
+      const cached=this.quotes.get(ticker),prior=cached?.discoveryIdentityConflict;
+      const openEvidence=sources.get('open_markets');
+      if(openEvidence?.events.size===1){
+        q.discoveryOpenIdentity={ticker,eventTicker:[...openEvidence.events][0],complete:true,
+          requestedAtMs:openEvidence.requestedAtMs,observedAtMs:openEvidence.observedAtMs};
+      }else q.discoveryOpenIdentity=null;
+      if(events.length>1){
+        q.discoveryIdentityConflict={kind:'event_metadata_identity_conflict',ticker,eventTickers:events,
+          requestedAtMs:Math.max(...records.map(r=>r.requestedAtMs)),observedAtMs:Math.max(...records.map(r=>r.observedAtMs))};
+        q.discoveryIdentityResolution=null;
+      }else if(events.length===1&&sources.has('open_markets')&&sources.has('live_sports')){
+        const resolution={ticker,eventTicker:events[0],requestedAtMs:Math.min(...records.map(r=>r.requestedAtMs)),
+          observedAtMs:Math.min(...records.map(r=>r.observedAtMs)),complete:true,sources:['open_markets','live_sports']};
+        q.discoveryIdentityResolution=resolution;
+        q.discoveryIdentityConflict=prior&&resolution.requestedAtMs<=Number(prior.observedAtMs||0)?prior:null;
+      }else if(prior){
+        q.discoveryIdentityConflict=prior;q.discoveryIdentityResolution=null;
+      }
+    }
+    await this.refreshDiscoveryIdentityBindings([...merged.values()]);
+    let retainedCandidates=0;
+    // An incomplete catalogue is not evidence that an already observed event
+    // disappeared. Retention uses original evidence clocks and never creates
+    // an authoritative quote, activity count or sporting permission.
+    if(!coverage.complete)for(const q of this.quotes.values()){
+      if(!q?.ticker||merged.has(q.ticker)||terminalMarketEvidence(q))continue;
+      merged.set(q.ticker,{...q});retainedCandidates++;
+    }
+    coverage.retainedCandidates=retainedCandidates;
+    this.discoveryCoverage=coverage;
     const now = Date.now();
     const markets = [],pregameClockCandidates=[];
     const scoutCounters={version:'R30-OBSERVATION-ONLY',scans:Number(this.pregameScoutStats?.scans||0)+1,
@@ -505,13 +826,13 @@ export class MarketHub {
       scheduleHintEntries:Number(this.clockScoutScheduleStats?.hints||0),
       selectedMilestoneHintCount:0,continuityRetained:0,uniqueQuietEvents:0,
       uniqueQuietSeries:0,recoveredQuietSeriesCandidates:0,
-      scheduleWarm:{...(this.pregameScoutScheduleWarmStats||{})}};
+      scheduleWarm:{...(this.pregameScoutScheduleWarmStats||{})},coverage};
     for (const q0 of merged.values()) {
       const q = { ...q0,clockProbeOnly:false };
       const t = q.ticker.toUpperCase();
       if (t.startsWith('KXMV') || DERIVATIVE.some((x) => t.includes(x))) continue;
       if (!t.includes('MATCH') && !t.includes('GAME')) continue;
-      if(!isMatchDecisionMarket(q)||!q.canCloseEarly||q.closeTimeMs<=now)continue;
+      if(!isMatchDecisionMarket(q)||!q.canCloseEarly||q.closeTimeMs<=now||terminalMarketEvidence(q))continue;
       scoutCounters.eligibleMatchMarkets++;
       if(!validQuote(q)){
         scoutCounters.quoteInvalid++;
@@ -520,13 +841,21 @@ export class MarketHub {
         continue;
       }
       const td = tradeData.get(q.ticker);
-      q.recentTrades = td?.count || q.recentTrades || 0;
-      q.recentTradesObservedAtMs = Number(td?.observedAtMs || 0);
+      q.recentTrades = td?Number(td.count||0):Number(q.recentTrades||0);
+      q.recentTradesObservedAtMs = Number(td?.observedAtMs || q.recentTradesObservedAtMs || 0);
       if (td?.lastPriceCents) q.lastPrice = td.lastPriceCents;
       const started = q.occurrenceTimeMs > 0 && q.occurrenceTimeMs < now;
       const moved = (q.prevYesBid > 0 && Math.abs(q.yesBid - q.prevYesBid) >= 2)
         || (q.prevYesAsk > 0 && Math.abs(q.yesAsk - q.prevYesAsk) >= 2);
-      if (!q.recentTrades && !started && !moved) {
+      // Current exact sporting proof remains active observation even when
+      // exchange activity is quiet and occurrence metadata says "future".
+      // Use the canonical authority predicate; no inferred kickoff, changed
+      // owner window or additional financial permission is created here.
+      const event=String(q.eventTicker||q.ticker);
+      const otherwiseQuiet=!q.recentTrades&&!started&&!moved;
+      const sportingLive=otherwiseQuiet&&isEntryAuthorizedGameClockState(
+        latestSameEventClockState(event,q.gameClockState,this.getQuote(q.ticker)?.gameClockState),event,now);
+      if (otherwiseQuiet && !sportingLive) {
         scoutCounters.quietCandidates++;
         if(Number(q.occurrenceTimeMs)>now&&Number(q.occurrenceTimeMs)<=now+15*60_000)scoutCounters.quietUpcoming15m++;
         else if(Number(q.occurrenceTimeMs)>now&&Number(q.occurrenceTimeMs)<=now+120*60_000)scoutCounters.quietUpcoming2h++;
@@ -551,7 +880,8 @@ export class MarketHub {
       // The role belongs to THIS discovery scan. A fresher WS quote may
       // legitimately reject the REST seed, but may not retain an older
       // clockProbeOnly=true flag and consume a reserved tracker slot.
-      markets.push({...this.getQuote(q.ticker)||q,clockProbeOnly:false});
+      const current=this.getQuote(q.ticker)||q;
+      if(!terminalMarketEvidence(current))markets.push({...current,clockProbeOnly:false});
     }
     // Keep the existing 80-discovery ceiling and all independent priority
     // subscriptions. At most six quiet, next-scheduled future events can be
@@ -591,8 +921,7 @@ export class MarketHub {
     // This flag cannot authorize a trade: every actual entry still requires
     // a fresh same-milestone status, executable book, funds, and native claim.
     const maxOwnerMinutes=Number(this.clockScoutOwnerMaxGameMinutes||0);
-    const retainMs=Math.min(6*60*60_000,Math.max(90*60_000,
-      (maxOwnerMinutes>0&&Number.isFinite(maxOwnerMinutes)?maxOwnerMinutes:180)*60_000+10*60_000));
+    const retainMs=discoveryRetentionMs(maxOwnerMinutes);
     const observedPregame=q=>{
       const event=String(q.eventTicker||q.ticker);
       const raw=this.getQuote?.(q.ticker)?.gameClockState;
@@ -658,7 +987,26 @@ export class MarketHub {
     scoutCounters.selectedMilestoneHintCount=selectedPregame.filter(q=>Boolean(hintFor(q))).length;
     // Active candidates are never dropped below 74 to make room for scouts.
     markets.sort((a,b)=>Number(b.recentTrades||0)-Number(a.recentTrades||0));
-    const capped=markets.slice(0,Math.max(0,80-selectedPregame.length));
+    // Preserve the existing fresh-evidence share while rotating both that
+    // share and the remaining discovery lanes across exact event identities.
+    const discoveryBudget = Math.max(0, 80 - selectedPregame.length);
+    // RC5.2-03: only FRESH verified sporting authority is reserved.
+    // Stale historical evidence is not observation priority and is not
+    // trading permission. Occurrence proximity is not verified eligibility.
+    const FRESH_MS = 10_000;
+    const freshVerified = q => {
+      const s = q.gameClockState;
+      if (!s || typeof s !== 'object') return false;
+      if(s.eventTicker!==String(q.eventTicker||q.ticker))return false;
+      if (s.phase === 'CONFLICT' || s.phase === 'FINAL') return false;
+      const observed = Number(s.evidenceObservedAtMs || 0);
+      if (!Number.isFinite(observed) || observed <= 0 || now-observed < -2000 || (now - observed) > FRESH_MS) return false;
+      if (s.phase === 'CONFIRMED' && s.confirmed === true && s.entryAuthorized === true) return true;
+      if (s.phase === 'BOUNDED' && Number(s.boundedStartLowerMs) > 0 && Number(s.boundedStartUpperMs) > Number(s.boundedStartLowerMs)) return true;
+      if (s.phase === 'SCHEDULE_LIVE' && s.entryAuthorized === true && Number(s.scheduledStartMs) > 0) return true;
+      return false;
+    };
+    const capped=this.fairDiscoveryCandidates(markets,discoveryBudget,freshVerified,now);
     for(const q of selectedPregame){
       const probe={...q,clockProbeOnly:true};
       this.seed(probe,{requestRevision});
@@ -668,7 +1016,9 @@ export class MarketHub {
     }
     scoutCounters.pregameScoutsSelected=selectedPregame.length;
     scoutCounters.prioritizedActive=markets.length;
+    scoutCounters.fairness=this.discoveryFairStats;
     this.pregameScoutStats=scoutCounters;
+    const priorityTickers=[...(this.discoveryPriorityDemand||[])];
     const proposed=[...new Set([...capped.map(x=>x.ticker),...priorityTickers])];
     const subscribed=this.plannedWanted(proposed);
     // Research/discovery REST is optional. Never fan out dozens of sequential
@@ -1155,8 +1505,40 @@ export class MarketHub {
     watch.push(...this.legacyWatchWindow);
     const maximum=R17_FEED_POLICY.maximumTotalNonFundedTickers;
     const room=Math.max(0,maximum-watch.length);
-    const discovery=[...discoveryWanted].filter(t=>!this.protectionPriority.open.has(t)
-      &&!watch.includes(t)).slice(0,room);
+    const discoveryPool=[...discoveryWanted].filter(t=>!this.protectionPriority.open.has(t)
+      &&!watch.includes(t));
+    const pool=new Set(discoveryPool);
+    const turns=this.discoverySubscriptionTurns||(this.discoverySubscriptionTurns=new Map());
+    let serial=Number(this.discoverySubscriptionSerial||0);
+    let generation=Number(this.discoverySubscriptionGeneration||0);
+    for(const ticker of discoveryPool){
+      if(!turns.has(ticker))turns.set(ticker,{turn:++serial,lastSeenAtMs:now,lastSeenGeneration:generation});
+      else {turns.get(ticker).lastSeenAtMs=now;turns.get(ticker).lastSeenGeneration=generation;}
+    }
+    for(const [ticker,state] of turns)
+      if(!pool.has(ticker)&&(now-state.lastSeenAtMs>DISCOVERY_FAIR_RETENTION_MS
+        ||generation-state.lastSeenGeneration>DISCOVERY_FAIR_RETENTION_SCANS))turns.delete(ticker);
+    const previous=this.discoverySubscriptionWindow||[];
+    const previousPool=this.discoverySubscriptionPool||new Set();
+    const poolChanged=pool.size!==previousPool.size||discoveryPool.some(t=>!previousPool.has(t));
+    const rotate=poolChanged||previous.length!==Math.min(room,discoveryPool.length)
+      ||previous.some(t=>!pool.has(t))||!this.discoverySubscriptionAtMs
+      ||(discoveryPool.length>room&&now-this.discoverySubscriptionAtMs>=R17_FEED_POLICY.rotationIntervalMs);
+    if(rotate){
+      generation++;
+      this.discoverySubscriptionWindow=discoveryPool
+        .sort((a,b)=>turns.get(a).turn-turns.get(b).turn||a.localeCompare(b)).slice(0,room);
+      for(const ticker of this.discoverySubscriptionWindow)turns.get(ticker).turn=++serial;
+      this.discoverySubscriptionPool=pool;this.discoverySubscriptionAtMs=now;
+      for(const ticker of discoveryPool)turns.get(ticker).lastSeenGeneration=generation;
+    }
+    this.discoverySubscriptionSerial=serial;
+    this.discoverySubscriptionGeneration=generation;
+    const discovery=this.discoverySubscriptionWindow||[];
+    this.discoverySubscriptionStats={eligible:discoveryPool.length,slots:room,selected:discovery.length,
+      observationBoundWindows:room?Math.ceil(discoveryPool.length/room):null,
+      windowMs:R17_FEED_POLICY.rotationIntervalMs,capacityBlocked:room===0&&discoveryPool.length>0};
+    if(this.pregameScoutStats)this.pregameScoutStats.subscriptionFairness=this.discoverySubscriptionStats;
     this.r17FeedStats.eligibleWatchTickers=r17.length;
     this.r17FeedStats.coveredWatchTickers=watch.filter(t=>this.r17WatchTickers.has(t)).length;
     this.r17FeedStats.subscriptionWindowAtMs=this.r17WatchWindowAtMs;

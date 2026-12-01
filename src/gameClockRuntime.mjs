@@ -13,6 +13,16 @@ const persistentReason=s=>s?.phase==='FINAL'?(s.terminalReason||s.reason)
   :s?.phase==='CONFLICT'?(s.conflictReason||s.reason):null;
 const sportingStatus=s=>s?.sportingStatus||(['FINAL','CONFLICT'].includes(s?.phase)
   ?String(s.phase).toLowerCase():s?.pregameObservationAccepted&&s?.phase==='UNKNOWN'?'pregame':null);
+const conflictFingerprint=c=>c?[c.version,c.kinds,c.requiresExactIdentity,c.evidenceAtMs,c.requestedAtMs,c.milestoneIds,c.metadataTickers]:null;
+const bindingFingerprint=p=>(p||[]).map(m=>[m.ticker,m.eventTicker,m.requestedAtMs,m.observedAtMs,m.complete,m.sources]);
+const resolutionFingerprint=p=>p?[p.version,p.eventTicker,p.milestoneId,p.conflictSourceAtMs,p.kinds,
+  p.identity?[p.identity.eventTicker,p.identity.milestoneId,p.identity.source,p.identity.requestedAtMs,
+    p.identity.observedAtMs,p.identity.complete,p.identity.unique]:null,
+  p.status?[p.status.milestoneId,p.status.classification,p.status.requestedAtMs,
+    p.status.observedAtMs,p.status.wholeGame]:null,
+  p.actualStart?[p.actualStart.milestoneId,p.actualStart.actualStartMs,
+    p.actualStart.requestedAtMs,p.actualStart.observedAtMs]:null,
+  bindingFingerprint(p.marketIdentity)]:null;
 
 export function durableGameClockState(raw,event=raw?.eventTicker||''){
   const state=normalizeGameClockState(raw,event);
@@ -30,14 +40,20 @@ export function clockAuthorityFingerprint(raw){
   const s=normalizeGameClockState(raw,raw?.eventTicker||'');
   if(!s)return 'null';
   return JSON.stringify([s.version,s.eventTicker,s.phase,s.confirmed,s.actualStartMs,
-    s.actualStartConfidence,s.actualStartEvidenceSource,s.startTimeMs,s.milestoneId,
+    s.actualStartConfidence,s.actualStartEvidenceSource,s.actualStartRequestedAtMs,s.startTimeMs,s.milestoneId,
     s.source,s.occurrenceConflict,s.pregameObservationAccepted,
     s.pregameObservedAtMs,s.pregameMilestoneId,s.pregameProofObservedAtMs,
     s.boundedStartLowerMs,s.boundedStartUpperMs,s.boundedStartEvidenceSource,
     s.boundedProofObservedAtMs,s.scheduledStartMs,s.scheduleReferenceMilestoneId,
     sportingStatus(s),persistentReason(s),s.r48RecoveryPending?.cause||null,
     s.r48RecoveryPending?.sourceObservationAtMs||null,s.r48RecoveryPending?.milestoneId||null,
-    s.r48RecoveryPending?.pregameCorrectionAtMs||null]);
+    s.r48RecoveryPending?.pregameCorrectionAtMs||null,
+    // Conflict requirements and their causal resolution are durable knowledge.
+    // They must participate in CAS/same-proof decisions even if phase, start,
+    // or milestone happens to be unchanged.
+    // PostgreSQL JSONB reorders object properties. Project fixed tuples so a
+    // successful durable write remains the same proof as its live request.
+    conflictFingerprint(s.clockConflict),resolutionFingerprint(s.conflictResolution),bindingFingerprint(s.metadataIdentityResolutions),s.identityConflictUnresolved===true]);
 }
 export function clockStateNeedsPersistence(prior,next,now=Date.now(),persistedAtMs=0){
   if(!prior||clockAuthorityFingerprint(prior)!==clockAuthorityFingerprint(next))return true;

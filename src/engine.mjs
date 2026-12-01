@@ -71,7 +71,8 @@ import { GoldenEye } from './goldenEye.mjs';
 import { FEEDER_SIGNAL_INTELLIGENCE } from './feederSignalIntel.mjs';
 import { PhoenixCosmoEngine } from './phoenix.mjs';
 import { PORTFOLIO_CONCEPTS, ACTIVE_PORTFOLIO_CONCEPTS, RETIRED_PORTFOLIO_CONCEPTS, FEEDER_CONCEPTS, ACTIVE_FEEDER_CONCEPTS, RETIRED_FEEDER_CONCEPTS, SHADOW_ATTACK_CONCEPTS, SHADOW_SAINT_ARCHITECTURE, isShadowSaintConcept, isShadowSaintEntry, SHADOW_SAINT_QUOTE_MAX_AGE_MS, executionMarketFamilyExclusion, MARKET_FAMILY_EXECUTION_EXCLUSION, EXECUTION_ATTACK_DISPLAY, GALACTIC_EXPLOSION, CI1_WALL_CLONE, COSMO_ROUTING, LIGHTNING_PLASMA, PHOENIX_COSMO, ATHENA_EXCLAMATION, SCARLET_NEEDLE, CRYSTAL_WALL, GEMINI_UNIVERSE, ANOTHER_DIMENSION, SAGITTARIUS_JUSTICE_ARROW, AURORA_EXECUTION, kalshiGeneralTakerFeeEstimateCents, computeLiveStatus, MOMENTUM, RECOVERY, ULTIMATE_STOP_GUARD, STOP_LOSS_WATCHDOG, STOP_GUARD_RECOVERY_LEARNING, ULTIMATE_PROFIT_GUARD, APEX_PROFIT_GUARD, PROTECTED_RUNNER_INTELLIGENCE, PROFIT_LEARNING_INTELLIGENCE, ATHENA_EXIT_INTELLIGENCE, GOLDEN_EYE, ATOMIC_THUNDER, ATOMIC_THUNDER_BOLT, ATOMIC_THUNDER_PATTERN_GUARDIAN, COSMO_SHADOW_TRADING, ATHENA_COMMANDER, ARAYASHIKI, INFINITY_BREAK, POST_EXIT_RESEARCH } from './doctrine.mjs';
-import { GameClockAuthority, GAME_CLOCK_AUTHORITY, isConfirmedGameClockState, isEntryAuthorizedGameClockState, normalizeGameClockState } from './gameClock.mjs';
+import { GameClockAuthority, GAME_CLOCK_AUTHORITY, isConfirmedGameClockState, isEntryAuthorizedGameClockState, normalizeGameClockState,
+  metadataBindingReceipts,metadataBindingForTicker,applyMetadataBindingResolutions,metadataClockConflictForEvent,researchSeriesForMarket } from './gameClock.mjs';
 import {EventClockRuntime,latestSameEventClockState,expireGameClockAuthorization} from './gameClockRuntime.mjs';
 import {TradingFunnel} from './tradingFunnel.mjs';
 import { AtomicThunderBoltEngine } from './opportunity.mjs';
@@ -6788,7 +6789,21 @@ export class SagittariusEngine {
     if (this.settings.geminiEnabled) bands.push([this.settings.geminiMinPriceCents ?? MOMENTUM.minEntryCents, this.settings.geminiMaxPriceCents ?? MOMENTUM.maxEntryCents]);
     if (this.settings.recoveryHunterEnabled) bands.push([this.settings.recoveryMinEntryCents ?? RECOVERY.minEntryCents, this.settings.recoveryMaxEntryCents ?? RECOVERY.maxEntryCents]);
     if (this.settings.crashRecoveryHunterEnabled) bands.push([this.settings.crashRecoveryMinEntryCents, this.settings.crashRecoveryMaxEntryCents]);
-    const inBand = (ask) => bands.some(([min,max]) => ask >= min && ask <= max);
+    // RC5.1-02: active Athena band is a ranking priority, not merely another
+    // legacy band. Athena-band candidates outrank legacy-only midpoint
+    // matches so the enabled capital card cannot be starved. Side-aware:
+    // NO-side uses noAsk (or 100-yesBid), YES uses yesAsk.
+    const aMin = Number(this.settings.athenaExclamationMinEntryCents);
+    const aMax = Number(this.settings.athenaExclamationMaxEntryCents);
+    const athenaOn = this.settings.athenaExclamationEnabled !== false
+      && Number.isFinite(aMin) && Number.isFinite(aMax) && aMax >= aMin;
+    const sideAsk = q => {
+      if (String(q?.side || 'YES').toUpperCase() === 'NO')
+        return Number(q?.noAsk ?? (100 - Number(q?.yesBid || 0)));
+      return Number(q?.yesAsk);
+    };
+    const inAthena = q => athenaOn && Number.isFinite(sideAsk(q)) && sideAsk(q) >= aMin && sideAsk(q) <= aMax;
+    const inBand = (ask) => bands.some(([min,max]) => Number.isFinite(Number(ask)) && ask >= min && ask <= max);
     const distance = (ask) => bands.length ? Math.min(...bands.map(([min,max]) => Math.abs(ask - ((min + max) / 2)))) : 0;
     const now = Date.now();
     // Open entries are safety-critical and must never fall out of the clock
@@ -6806,10 +6821,13 @@ export class SagittariusEngine {
       const ae = requiredTickers.has(a.ticker) ? 0 : 1;
       const be = requiredTickers.has(b.ticker) ? 0 : 1;
       if (ae !== be) return ae - be;
-      const ab = inBand(a.yesAsk) ? 0 : 1;
-      const bb = inBand(b.yesAsk) ? 0 : 1;
+      const aAth = inAthena(a) ? 0 : 1;
+      const bAth = inAthena(b) ? 0 : 1;
+      if (aAth !== bAth) return aAth - bAth;
+      const ab = inBand(sideAsk(a)) ? 0 : 1;
+      const bb = inBand(sideAsk(b)) ? 0 : 1;
       if (ab !== bb) return ab - bb;
-      return distance(a.yesAsk) - distance(b.yesAsk);
+      return distance(sideAsk(a)) - distance(sideAsk(b));
     });
     const required = ranked.filter((q) => requiredTickers.has(q.ticker));
     // R29: reserve at most six existing tracker slots for near-scheduled
@@ -6818,8 +6836,34 @@ export class SagittariusEngine {
     // Funded/watch priority remains first. This is observation, not entry.
     const clockScouts=ranked.filter(q=>!requiredTickers.has(q.ticker)
       &&q.clockProbeOnly===true).slice(0,Math.min(6,Math.max(0,50-required.length)));
-    const optional = ranked.filter(q=>!requiredTickers.has(q.ticker)
-      &&q.clockProbeOnly!==true).slice(0,Math.max(0,50-required.length-clockScouts.length));
+    // RC5.3: retain per-ticker observation debt across scanner cohorts. A
+    // modulo cursor over each changing eighty-row cohort can alias the fifty
+    // tracker slots (640 candidates previously left 240 permanently unseen).
+    // Current Athena-side priority has a reserved observation share; all
+    // remaining candidates still receive bounded fair service. No trading
+    // eligibility, owner setting or required capital/recovery row is changed.
+    const optionalPool = ranked.filter(q=>!requiredTickers.has(q.ticker) && q.clockProbeOnly!==true);
+    const slots = Math.max(0, 50 - required.length - clockScouts.length);
+    const debt=this.trackerObservationDebt||(this.trackerObservationDebt=new Map());
+    let serial=Number(this.trackerObservationSerial||0);
+    const current=new Set(optionalPool.map(q=>q.ticker));
+    for(const q of optionalPool){
+      if(!debt.has(q.ticker))debt.set(q.ticker,{turn:++serial,lastSeenAtMs:now,closeTimeMs:Number(q.closeTimeMs)||0});
+      else {const d=debt.get(q.ticker);d.lastSeenAtMs=now;d.closeTimeMs=Number(q.closeTimeMs)||d.closeTimeMs;}
+    }
+    for(const [ticker,d] of debt)if(!current.has(ticker)
+      &&(d.closeTimeMs>0&&d.closeTimeMs<=now||now-d.lastSeenAtMs>6*60*60_000))debt.delete(ticker);
+    const ordered=optionalPool.slice().sort((a,b)=>debt.get(a.ticker).turn-debt.get(b.ticker).turn);
+    const active=ordered.filter(inAthena),hasOther=active.length<ordered.length;
+    const reserve=Math.min(16,slots,active.length,Math.max(0,slots-(hasOther?1:0)));
+    const optional=active.slice(0,reserve),picked=new Set(optional.map(q=>q.ticker));
+    for(const q of ordered){if(optional.length>=slots)break;if(!picked.has(q.ticker)){optional.push(q);picked.add(q.ticker);}}
+    for(const q of optional)debt.get(q.ticker).turn=++serial;
+    this.trackerObservationSerial=serial;
+    this.trackerFairStats={version:'R50-TRACKER-FAIR-1',eligible:optionalPool.length,slots,
+      selected:optional.length,required:required.length,clockScouts:clockScouts.length,
+      reservedAthena:reserve,retainedCandidateDebt:debt.size,capacityBlocked:slots===0&&optionalPool.length>0,
+      candidateVisitBound:slots?Math.ceil(optionalPool.length/Math.max(1,slots-reserve)):null};
     const selected = [...required, ...clockScouts, ...optional];
     const keep = new Set([...requiredTickers, ...selected.map((q) => q.ticker)]);
 
@@ -6843,7 +6887,7 @@ export class SagittariusEngine {
         audit: (event, data) => this.db.audit?.('info', event, data) || Promise.resolve(),
       });
     }
-    const eventTickers = [...new Set(selected.map((q) => q.eventTicker || q.ticker).filter(Boolean))];
+    let eventTickers = [...new Set(selected.map((q) => q.eventTicker || q.ticker).filter(Boolean))];
     let priorClockStates = new Map();
     if (typeof this.db.gameClockStates === 'function') {
       priorClockStates = await this.db.gameClockStates(this.settings.systemName, eventTickers);
@@ -6857,6 +6901,13 @@ export class SagittariusEngine {
         }
       }
     }
+    const metadataIdentityKnowledge=await this.prepareMetadataIdentityKnowledge(selected,priorClockStates);
+    const reboundEvents=[...new Set(selected.map(q=>q.eventTicker||q.ticker).filter(Boolean))];
+    const newEvents=reboundEvents.filter(event=>!eventTickers.includes(event));
+    if(newEvents.length&&typeof this.db.gameClockStates==='function'){
+      for(const [event,state] of await this.db.gameClockStates(this.settings.systemName,newEvents))priorClockStates.set(event,state);
+    }
+    eventTickers=reboundEvents;
     // Resolve the authority plane for the full selected observation set so the
     // first official live observation is captured near real game start, not
     // only after a feeder later becomes attractive. Expensive PBP fallback is
@@ -6871,10 +6922,25 @@ export class SagittariusEngine {
     }).map(q=>q.eventTicker||q.ticker));
     const clockRows=await mapLimit(eventTickers,GAME_CLOCK_AUTHORITY.maxConcurrency,async eventTicker=>{
       const state=await this.resolveClockForEvent(eventTicker,selected.filter(q=>(q.eventTicker||q.ticker)===eventTicker),{
-        priorState:priorClockStates.get(eventTicker),allowGameStats:gameStatsEventTickers.has(eventTicker),forceFresh:false});
+        priorState:priorClockStates.get(eventTicker),allowGameStats:gameStatsEventTickers.has(eventTicker),forceFresh:false,metadataIdentityKnowledge});
       return [eventTicker,state||priorClockStates.get(eventTicker)||null];
     });
     const clockStates=new Map(clockRows);
+    // A corrected ticker may now belong to B while its old A event still has
+    // the shared metadata denial. Retire only that cause using B's durable
+    // binding receipt, then obtain A's own sporting proof in this same scan.
+    metadataIdentityKnowledge.push(...clockStates.values());
+    const bindingReceipts=metadataIdentityKnowledge.flatMap(metadataBindingReceipts);
+    const retired=eventTickers.filter(event=>{
+      const state=clockStates.get(event),next=applyMetadataBindingResolutions(state,event,bindingReceipts);
+      return state?.clockConflict?.kinds?.includes('event_metadata_identity_conflict')
+        &&!next?.clockConflict?.kinds?.includes('event_metadata_identity_conflict');
+    });
+    await mapLimit(retired,GAME_CLOCK_AUTHORITY.maxConcurrency,async event=>{
+      const state=await this.resolveClockForEvent(event,selected.filter(q=>(q.eventTicker||q.ticker)===event),{
+        priorState:clockStates.get(event),allowGameStats:true,forceFresh:false,metadataIdentityKnowledge});
+      if(state)clockStates.set(event,state);
+    });
     this.market?.observeClockScoutSchedules?.(this.gameClock?.seriesMilestoneCache,Date.now());
     // Noncritical, strictly bounded (max two series per FIVE-MINUTE full
     // scan) public provider-milestone enrichment for quiet discovery candidates.
@@ -6990,18 +7056,89 @@ export class SagittariusEngine {
     return state;
   }
 
-  async resolveClockForEvent(eventTicker,quotes,{priorState=null,forceFresh=false,allowGameStats=true}={}){
+  async prepareMetadataIdentityKnowledge(quotes,priorStates=new Map()){
+    const tickers=[...new Set([...(quotes||[]).map(q=>q?.ticker),
+      ...[...priorStates.values()].flatMap(s=>s?.clockConflict?.metadataTickers||[])].filter(Boolean).map(String))];
+    const knowledge=typeof this.db?.metadataIdentityKnowledge==='function'
+      ?await this.db.metadataIdentityKnowledge(this.settings.systemName,tickers):[];
+    const receipts=knowledge.flatMap(metadataBindingReceipts);
+    const rebind=(target,receipt)=>{
+      if(!target||String(target.ticker||'')!==receipt.ticker
+        ||String(target.eventTicker||target.ticker)===receipt.eventTicker
+        ||Number(target.discoveryOpenIdentity?.requestedAtMs||0)>Number(receipt.requestedAtMs))return;
+      // This repairs only a stale local ticker binding. Historical sporting
+      // proof from the former event cannot travel with the corrected quote.
+      target.eventTicker=receipt.eventTicker;
+      target.seriesTicker=researchSeriesForMarket({eventTicker:receipt.eventTicker});
+      target.gameClockState=null;target.gameStartTimeMs=null;
+      target.metadataIdentityPriorState=null;target.discoveryIdentityConflict=null;
+      target.discoveryOpenIdentity=null;target.discoveryIdentityResolution=receipt;
+    };
+    for(const q of quotes||[]){
+      let event=String(q.eventTicker||q.ticker);const ticker=String(q.ticker||'');
+      q.metadataIdentityPriorState=null;
+      const receipt=metadataBindingForTicker([...receipts,q.discoveryIdentityResolution].filter(Boolean),ticker,0);
+      if(receipt&&receipt.eventTicker!==event
+        &&Number(q.discoveryOpenIdentity?.requestedAtMs||0)<=Number(receipt.requestedAtMs)){
+        rebind(q,receipt);rebind(this.market?.getQuote?.(ticker),receipt);
+        for(const old of this.lastScanMarkets||[])if(old?.ticker===ticker)rebind(old,receipt);
+        event=String(q.eventTicker||q.ticker);
+      }
+      if(receipt&&receipt.eventTicker===event&&q.discoveryIdentityConflict
+        &&metadataBindingForTicker(receipts,ticker,Number(q.discoveryIdentityConflict.observedAtMs||0))){
+        q.discoveryIdentityConflict=null;
+      }
+      for(const row of knowledge){
+        const remaining=applyMetadataBindingResolutions(row,row.eventTicker,receipts);
+        const denial=metadataClockConflictForEvent(event,remaining,ticker,Date.now());
+        if(!denial)continue;
+        q.metadataIdentityPriorState=latestSameEventClockState(event,q.metadataIdentityPriorState,denial);
+        const conflict=denial.clockConflict;
+        const freshBinding=metadataBindingForTicker([q.discoveryIdentityResolution],ticker,conflict.evidenceAtMs);
+        if(freshBinding?.eventTicker===event&&Date.now()-freshBinding.observedAtMs>=0
+          &&Date.now()-freshBinding.observedAtMs<=GAME_CLOCK_AUTHORITY.seriesMilestoneCacheMs){
+          if(Number(q.discoveryIdentityConflict?.observedAtMs||0)<freshBinding.requestedAtMs)q.discoveryIdentityConflict=null;
+        }else if(!q.discoveryIdentityConflict||Number(q.discoveryIdentityConflict.observedAtMs||0)<conflict.evidenceAtMs)
+          q.discoveryIdentityConflict={kind:'event_metadata_identity_conflict',ticker,
+            eventTickers:[...new Set([event,String(row.eventTicker||'')])],
+            requestedAtMs:conflict.requestedAtMs||conflict.evidenceAtMs,observedAtMs:conflict.evidenceAtMs};
+      }
+      if(receipt&&receipt.eventTicker!==event&&q.discoveryOpenIdentity?.complete===true
+        &&Number(q.discoveryOpenIdentity.requestedAtMs)>Number(receipt.requestedAtMs)){
+        const open=q.discoveryOpenIdentity;
+        q.discoveryIdentityConflict={kind:'event_metadata_identity_conflict',ticker,eventTickers:[receipt.eventTicker,event],
+          requestedAtMs:open.requestedAtMs,observedAtMs:open.observedAtMs};
+      }
+    }
+    await this.market?.refreshDiscoveryIdentityBindings?.(quotes||[]);
+    return knowledge;
+  }
+
+  async resolveClockForEvent(eventTicker,quotes,{priorState=null,forceFresh=false,allowGameStats=true,metadataIdentityKnowledge=null}={}){
     const runtime=this.clockRuntime(),systemName=this.settings.systemName,generation=runtime.generation;
+    if(metadataIdentityKnowledge==null){
+      let known=latestSameEventClockState(eventTicker,priorState,runtime.current(eventTicker),...(quotes||[]).map(q=>q.gameClockState));
+      if(!known&&typeof this.db?.gameClockStates==='function'){
+        const rows=await this.db.gameClockStates(systemName,[eventTicker]);
+        priorState=known=rows.get(eventTicker)||null;
+      }
+      metadataIdentityKnowledge=await this.prepareMetadataIdentityKnowledge(quotes,new Map([[String(eventTicker),known]]));
+    }
+    const hadQuotes=Boolean(quotes?.length);
+    quotes=(quotes||[]).filter(q=>String(q?.eventTicker||q?.ticker||'')===String(eventTicker));
+    if(hadQuotes&&!quotes.length)return null;
+    const bindingReceipts=metadataIdentityKnowledge.flatMap(metadataBindingReceipts);
     const currentScope=()=>{runtime.useScope(this.settings);return generation===runtime.generation;};
     const exact=raw=>{const state=normalizeGameClockState(raw,eventTicker);return state?.eventTicker===String(eventTicker)?state:null;};
     let state=await runtime.resolve(eventTicker,{forceFresh,allowGameStats},async (memory,clockPriority)=>{
       let prior=latestSameEventClockState(eventTicker,memory,priorState,
-        ...(quotes||[]).map(q=>q?.gameClockState));
+        ...(quotes||[]).flatMap(q=>[q?.gameClockState,q?.metadataIdentityPriorState]));
       if(!prior&&typeof this.db?.gameClockStates==='function'){
         const rows=await this.db.gameClockStates(systemName,[eventTicker]);
         if(!currentScope())return null;
         prior=exact(rows.get(eventTicker));
       }
+      prior=applyMetadataBindingResolutions(prior,eventTicker,bindingReceipts);
       const next=exact(await this.gameClock.resolveEvent({eventTicker,quotes,priorState:prior,
         now:Date.now(),allowGameStats:allowGameStats||prior?.phase==='CONFLICT',forceFresh,clockPriority,allowObservedActivityClock:false,
         minimumElapsedMs:Math.max(0,Number(this.settings.minGameMinutes||0))*60000}));
@@ -7058,7 +7195,9 @@ export class SagittariusEngine {
     const state=await this.resolveClockForEvent(eventTicker,siblings,{forceFresh,allowGameStats:true,
       priorState:candidate.gameClockState||null});
     runtime.useScope(this.settings);
-    if(!state||generation!==runtime.generation)return null;
+    if(!state||generation!==runtime.generation
+      ||String(candidate.eventTicker||candidate.ticker)!==eventTicker
+      ||String(current.eventTicker||current.ticker)!==eventTicker)return null;
     const published=this.publishGameClockState(eventTicker,state,[candidate,current]);
     return {gameClockState:published,gameStartTimeMs:candidate.gameStartTimeMs,liveStatus:candidate.liveStatus,
       nextMilestoneDiscoveryAtMs:this.gameClock.nextMilestoneDiscoveryAtMs?.(eventTicker,{quotes:siblings,now:Date.now()})||0,

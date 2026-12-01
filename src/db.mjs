@@ -6821,13 +6821,26 @@ export class Database {
     const r=await this.pool.query('select event_ticker,state,last_updated_ms from sag_game_clock_authority where system_name=$1 and event_ticker = any($2::text[])',[systemName,events]);
     return new Map(r.rows.map(x=>[x.event_ticker,restoreGameClockState(x.state,x.event_ticker)]));
   }
+  async metadataIdentityKnowledge(systemName,tickers=[]){
+    const exact=[...new Set((tickers||[]).map(String).filter(Boolean))];
+    if(!exact.length)return [];
+    // One scoped batch for the selected observation set. Receipts under a new
+    // event retire the old ticker binding denial without copying sporting proof.
+    const result=await this.pool.query(`select event_ticker,state from sag_game_clock_authority
+      where system_name=$1 and (
+        (state->>'phase'='CONFLICT' and coalesce(state->'clockConflict'->'metadataTickers','[]'::jsonb) ?| $2::text[])
+        or exists(select 1 from jsonb_array_elements(case when jsonb_typeof(state->'conflictResolution'->'marketIdentity')='array' then state->'conflictResolution'->'marketIdentity' else '[]'::jsonb end) p where p->>'ticker'=any($2::text[]))
+        or exists(select 1 from jsonb_array_elements(case when jsonb_typeof(state->'metadataIdentityResolutions')='array' then state->'metadataIdentityResolutions' else '[]'::jsonb end) p where p->>'ticker'=any($2::text[])))
+      order by last_updated_ms desc,event_ticker`,[String(systemName),exact]);
+    return result.rows.map(row=>restoreGameClockState(row.state,row.event_ticker)).filter(Boolean);
+  }
   async upsertGameClockState(systemName,eventTicker,state){
     if(!eventTicker)return {written:false,state:null};
     state=durableGameClockState(state,eventTicker);
     const checkedAtMs=Number(state?.lastCheckedAtMs||0);
     if(String(state?.eventTicker||'')!==String(eventTicker)||!Number.isSafeInteger(checkedAtMs)||checkedAtMs<=0)
       throw new Error('game_clock_persistence_invalid_state');
-    const incoming=canonicalJson(state);
+    let incoming=canonicalJson(state);
     // Use the same structural/provenance normalization as runtime authority.
     // A raw legacy pregame flag or malformed interval must not create a higher
     // SQL source version than the runtime recognizes. Optimistic equality
@@ -6836,7 +6849,16 @@ export class Database {
       const read=await this.pool.query('select state from sag_game_clock_authority where system_name=$1 and event_ticker=$2',[systemName,eventTicker]);
       const raw=read.rows[0]?.state??null,prior=restoreGameClockState(raw,eventTicker);
       const selected=latestSameEventClockState(eventTicker,prior,state);
-      if(prior&&canonicalJson(selected)!==incoming)return {written:false,state:prior};
+      if(prior&&canonicalJson(selected)!==incoming){
+        // Independent clock workers may observe different unresolved causes.
+        // The canonical union is new denial knowledge, not a rejected input.
+        // Persist that union with the same optimistic row fence so neither
+        // worker can erase an unresolved exact-identity requirement.
+        if(selected?.phase==='CONFLICT'
+          &&canonicalJson(selected)!==canonicalJson(prior)){
+          state=durableGameClockState(selected,eventTicker);incoming=canonicalJson(state);
+        }else return {written:false,state:prior};
+      }
       const result=await this.pool.query(`insert into sag_game_clock_authority(system_name,event_ticker,state,last_updated_ms)
         values($1,$2,$3,$4) on conflict(system_name,event_ticker) do update
         set state=excluded.state,last_updated_ms=excluded.last_updated_ms
@@ -6866,8 +6888,13 @@ export class Database {
           const locked=await client.query('select state from sag_game_clock_authority where system_name=$1 and event_ticker=$2 for update',[systemName,eventTicker]);
           const prior=restoreGameClockState(locked.rows[0]?.state,eventTicker);
           const selected=latestSameEventClockState(eventTicker,prior,state);
-          if(prior&&canonicalJson(selected)!==incoming)result={written:false,state:prior};
-          else{
+          if(prior&&canonicalJson(selected)!==incoming){
+            if(selected?.phase==='CONFLICT'
+              &&canonicalJson(selected)!==canonicalJson(prior)){
+              state=durableGameClockState(selected,eventTicker);incoming=canonicalJson(state);
+            }else result={written:false,state:prior};
+          }
+          if(!result){
             const written=await client.query('update sag_game_clock_authority set state=$3,last_updated_ms=$4 where system_name=$1 and event_ticker=$2 returning state',
               [systemName,eventTicker,state,Date.now()]);
             if(written.rowCount!==1)throw new Error('game_clock_negative_persistence_row_missing');
