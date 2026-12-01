@@ -487,6 +487,12 @@ export function latestSameEventClockState(event,...values){
     if(selected.phase==='FINAL'&&state.phase!=='FINAL')continue;
     if(state.phase==='FINAL'&&selected.phase!=='FINAL'){selected=state;continue;}
     const selectedSource=clockSourceObservationMs(selected),nextSource=clockSourceObservationMs(state);
+    if(state.phase==='CONFLICT'&&selected.phase!=='CONFLICT'){
+      const cleared=selected.phase==='CONFIRMED'&&selected.confirmed===true
+        &&selected.actualStartConfidence==='proven'&&selectedSource>nextSource
+        &&Number(selected.actualStartLastVerifiedMs||0)>nextSource;
+      if(!cleared){selected=state;continue;}
+    }
     if(nextSource<selectedSource)continue;
     // A cached positive from before a historical repair may not reauthorize
     // the event at the same source timestamp. Likewise a late legacy poison
@@ -1207,13 +1213,16 @@ export class GameClockAuthority {
     );
   }
 
-  async statsForMilestone(id, { forceFresh = false,clockPriority=null } = {}) {
+  async statsForMilestone(id, { forceFresh = false,clockPriority=null,afterObservationMs=0 } = {}) {
+    const cached=this.statsCache.get(String(id));
+    const predatesConflict=forceFresh&&afterObservationMs>0&&Number(cached?.observedAtMs||0)<=afterObservationMs;
     return this.cached(
       this.statsCache,
       String(id),
       GAME_CLOCK_AUTHORITY.gameStatsCacheMs,
       async signal => this.kalshi?.getGameStats?.(id,{entryIntent:forceFresh,clockPriority:signal}),
-      { forceFresh, inFlight: this.statsPromises,clockPriority },
+      { forceFresh, inFlight: this.statsPromises,clockPriority,
+        forceRefreshMinAgeMs:predatesConflict?GAME_CLOCK_AUTHORITY.liveRecoveryInitialDelayMs:GAME_CLOCK_AUTHORITY.gameStatsCacheMs },
     );
   }
 
@@ -1448,7 +1457,7 @@ export class GameClockAuthority {
             lateGame:direct.lateGame,remainingMs:direct.remainingMs,
           });
         }
-        const statsRecord=allowGameStats?await this.statsForMilestone(milestone.id,{forceFresh,clockPriority}):null;
+        const statsRecord=(allowGameStats||prior?.phase==='CONFLICT')?await this.statsForMilestone(milestone.id,{forceFresh,clockPriority,afterObservationMs:prior?.phase==='CONFLICT'?clockSourceObservationMs(prior):0}):null;
         statsError=statsRecord?.error||null;
         if(statsRecord&&liveFresh
           &&decisionNow()-liveObservedAtMs>GAME_CLOCK_AUTHORITY.entryAuthorizationMaxAgeMs)

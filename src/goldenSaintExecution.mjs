@@ -36,10 +36,10 @@ export function regularWindowDecision(quote, settings, now=Date.now()){
   const event=String(quote?.eventTicker||quote?.ticker||'');
   const state=normalizeGameClockState(quote?.gameClockState,event);
   if(state?.phase==='FINAL')return {action:'BLOCK',reason:'game_final'};
-  if(state?.phase==='CONFLICT')return {action:'BLOCK',reason:'game_clock_conflict'};
   const status=String(quote?.status||'').toLowerCase();
   if(quote?.result||['closed','determined','disputed','settled','finalized','amended','canceled','cancelled'].includes(status))
     return {action:'BLOCK',reason:'game_market_terminal'};
+  if(state?.phase==='CONFLICT')return {action:'BLOCK',reason:'game_clock_conflict'};
   const proven=state?.phase==='CONFIRMED'&&state.confirmed===true
     &&state.actualStartConfidence==='proven'&&Number(state.actualStartMs)>0;
   const bounded=state?.phase==='BOUNDED'&&state.confirmed===false
@@ -75,7 +75,7 @@ export function regularWindowDecision(quote, settings, now=Date.now()){
     actualKickoffProven:proven,scheduledStartIsEstimate:scheduled};
 }
 
-const needsClockRefresh=decision=>['live_start_unknown','sporting_evidence_stale_or_unverified'].includes(decision?.reason)
+const needsClockRefresh=decision=>['live_start_unknown','sporting_evidence_stale_or_unverified','game_clock_conflict'].includes(decision?.reason)
   ||decision?.revisableSchedule===true;
 const quotedNow=(quote)=>Number(quote?.quoteAtMs||quote?.updatedAtMs||quote?.quoteObservation?.observedAtMs||0);
 function deny(reason){return {ok:false,reason};}
@@ -300,10 +300,11 @@ export class GoldenSaintRuntime {
       return decision;
     };
     let decision=applyCurrent();
+    const event=String(quote?.eventTicker||quote?.ticker||'');
+    if(decision.action!=='ALLOW'&&event)this.sampleClockWait(event,quote,decision.reason);
     if(decision.action==='ALLOW'||!this.engine?.refreshGameClockForQuote
       ||!needsClockRefresh(decision))
       return {decision,quote};
-    const event=String(quote?.eventTicker||quote?.ticker||'');
     const key=JSON.stringify([scopeKey,event]);
     // Join an already running sibling lookup before applying retry pacing.
     // Pacing never suppresses a fresh result that became available meanwhile.
@@ -332,7 +333,8 @@ export class GoldenSaintRuntime {
     }
     decision=applyCurrent();
     let retryMs=decision.action==='ALLOW'?0:
-      decision.revisableSchedule?GAME_CLOCK_AUTHORITY.milestoneForceRefreshMinIntervalMs:decision.reason==='live_start_unknown'?10000:2000;
+      decision.revisableSchedule?GAME_CLOCK_AUTHORITY.milestoneForceRefreshMinIntervalMs:
+        ['live_start_unknown','game_clock_conflict'].includes(decision.reason)?10000:2000;
     const completedAt=Date.now(),nextDiscovery=Number(refreshed?.nextMilestoneDiscoveryAtMs||0);
     // Only the resolver's exact clean-negative cache can extend this retry.
     // Current authority was reapplied above; positive/stale/error paths retain
@@ -623,7 +625,7 @@ export class GoldenSaintRuntime {
     this.sampleClockWait(event,quote,decision.reason);
     const retryable=needsClockRefresh(decision)||decision.reason==='minimum_game_time_wait';
     if(!retryable){
-      // FINAL, conflict and elapsed maximum are not periodic refresh jobs.
+      // FINAL and a proven elapsed maximum are not periodic refresh jobs.
       // A meaningful authority/card/quote change still rechecks this row.
       const prior=this.clockWaits.get(event);
       if(prior&&!prior.running)this.clockWaits.delete(event);

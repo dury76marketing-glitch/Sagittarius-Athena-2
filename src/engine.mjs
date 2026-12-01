@@ -64,7 +64,7 @@ import { MarketHub } from './market.mjs';
 import { LearningEngine, classifyDeterministic } from './learning.mjs';
 import { Athena, ATHENA_BRAIN, ATHENA_B2, AthenaCommander } from './athena.mjs';
 import { StrategyEngine, starlightRecoverySignalState, starlightRecoveryQuoteOrder, stampLiveEpoch, activeCosmoSources, lightningPlasmaFieldSelection, anotherDimensionQualification, crystalWallSignalState, justiceArrowSignalState, independentCi1SignalState, isModelEnabled, recoverySignalState, plasmaSignalState, isProfitableExecutableParent, followUpConfirmationState, lightningPlasmaScaleInDecision, attackMultiplySeats, lightningPlasmaLossMayArmStarlight } from './strategy.mjs';
-import { ci1EpisodeConsumptionKey, ci1EpisodeEntryConsumes } from './strategy.mjs';
+import { ci1EpisodeConsumptionKey, ci1EpisodeEntryConsumes, shadowSportingLifecycleReason } from './strategy.mjs';
 import {captureExecutionAuthority,executionAuthorityCurrent,ci1ScopeSelectors,classifyEntryRetry,ci1StableConsumption} from './r50ExecutionContract.mjs';
 import { ProfitGuard, evaluateShadowWithOriginalGuard } from './profitGuard.mjs';
 import { GoldenEye } from './goldenEye.mjs';
@@ -4752,7 +4752,24 @@ export class SagittariusEngine {
   }
 
   entryChainAdmissionForQuote(q,{lane='ANY'}={}){
-    return entryChainAdmissionDecision({quote:q,stage:['POST_BOLT','POST_ATB2'].includes(lane)?'POST_BOLT':'ATOMIC_GREEN'});
+    const stage=['POST_BOLT','POST_ATB2'].includes(lane)?'POST_BOLT':'ATOMIC_GREEN';
+    if(!q?.ticker)return entryChainAdmissionDecision({quote:q,stage});
+    const current=this.market?.getQuote?.(q.ticker),event=String(q.eventTicker||q.ticker);
+    // This is observation admission only. Use the same causal event state
+    // before ATB and after BOLT; never let a copied historical conflict veto
+    // a newer exact proof. No provider request on this hot path.
+    const clock=this.currentGameClockState?.(event);
+    const related=[q,current,clock?{ticker:q.ticker,eventTicker:event,gameClockState:clock}:null].filter(Boolean);
+    const terminal=related.some(x=>x.result||['closed','determined','disputed','settled','finalized','amended','canceled','cancelled'].includes(String(x.status||'').toLowerCase()));
+    if(terminal)return {action:'BLOCK',reason:'game_market_terminal',stage};
+    const mismatch=related.some(x=>String(x.eventTicker||x.ticker)!==event||(x.gameClockState?.eventTicker&&String(x.gameClockState.eventTicker)!==event));
+    if(mismatch)return {action:'BLOCK',reason:'clock_event_identity_mismatch',stage};
+    if(related.some(x=>['FINAL','CONFLICT'].includes(x.gameClockState?.phase))){
+      const reason=shadowSportingLifecycleReason(...related);
+      if(reason)return {action:'BLOCK',reason,stage};
+      return {action:'ALLOW',reason:'non_capital_signal_observation',authority:'SHADOW_ONLY',stage};
+    }
+    return entryChainAdmissionDecision({quote:q,stage});
   }
 
   async resolveEntryChainAdmission(q,{lane='ANY'}={}){
@@ -6846,7 +6863,12 @@ export class SagittariusEngine {
     // reserved for already-open exposure-chain tickers; normal candidates use
     // the lighter milestone + live-data path. Endpoint calls are cached and
     // bounded in KalshiClient, so optional enrichment cannot dominate a scan.
-    const gameStatsEventTickers = new Set(selected.filter((q) => entered.has(q.ticker) || (q.gameClockState?.phase==='LIVE_START_UNKNOWN')).map((q) => q.eventTicker || q.ticker));
+    const clockRecoveryPhase=state=>['LIVE_START_UNKNOWN','CONFLICT'].includes(state?.phase);
+    const gameStatsEventTickers = new Set(selected.filter(q=>{
+      const event=q.eventTicker||q.ticker;
+      const prior=latestSameEventClockState(event,this.currentGameClockState(event),priorClockStates.get(event),q.gameClockState);
+      return entered.has(q.ticker)||clockRecoveryPhase(prior);
+    }).map(q=>q.eventTicker||q.ticker));
     const clockRows=await mapLimit(eventTickers,GAME_CLOCK_AUTHORITY.maxConcurrency,async eventTicker=>{
       const state=await this.resolveClockForEvent(eventTicker,selected.filter(q=>(q.eventTicker||q.ticker)===eventTicker),{
         priorState:priorClockStates.get(eventTicker),allowGameStats:gameStatsEventTickers.has(eventTicker),forceFresh:false});
@@ -6981,7 +7003,7 @@ export class SagittariusEngine {
         prior=exact(rows.get(eventTicker));
       }
       const next=exact(await this.gameClock.resolveEvent({eventTicker,quotes,priorState:prior,
-        now:Date.now(),allowGameStats,forceFresh,clockPriority,allowObservedActivityClock:false,
+        now:Date.now(),allowGameStats:allowGameStats||prior?.phase==='CONFLICT',forceFresh,clockPriority,allowObservedActivityClock:false,
         minimumElapsedMs:Math.max(0,Number(this.settings.minGameMinutes||0))*60000}));
       if(!currentScope()||!next)return null;
       // A same-event FINAL is sticky; a late older result cannot be persisted

@@ -5225,7 +5225,10 @@ export class Database {
       if(!athenaCapitalSelected(settings)||settings.athenaExclamationEnabled!==true||settings.liveArmed!==true||settings.liveOwnerAuthorized!==true||!executionSettingsHashMatches(entry.entryConfig.executionSettingsHash,settings,entry.conceptName))throw Error('r45_athena_dispatch_authority_changed');
       const r=await c.query(`select * from sag_entries where id=$1 and system_name=$2 and owner_id=$3 and mode='LIVE' and shadow_epoch=$4 and archived=false for update`,[entry.id,scope.systemName,scope.ownerId,scope.resetEpoch]);
       const x=r.rows[0]?rowEntry(r.rows[0]):null;
-      if(!isAthenaCapitalEntry(x)||x.status!=='entry_pending'||x.entryOrderId||x.entryClientOrderId!==entry.entryClientOrderId||x.entryConfig?.entryFillProof?.authoritative===true||x.entryConfig.athenaCapital.dispatchState!=='RESERVED'||authorityHash(x.entryConfig)!==authorityHash(entry.entryConfig)||!isCurrent())throw Error('r45_athena_dispatch_claim_conflict');
+      if(!isAthenaCapitalEntry(x)||x.status!=='entry_pending'||x.entryOrderId||x.entryClientOrderId!==entry.entryClientOrderId||x.entryConfig?.entryFillProof?.authoritative===true||x.entryConfig.athenaCapital.dispatchState!=='RESERVED'||authorityHash(x.entryConfig)!==authorityHash(entry.entryConfig))throw Error('r45_athena_dispatch_claim_conflict');
+      // A validated RESERVED row may still lose its sporting permission.
+      // This distinct pre-COMMIT fence is not an unknown dispatch claim.
+      if(!isCurrent())throw Error('r45_athena_dispatch_precommit_authority_changed');
       const config={...x.entryConfig,athenaCapital:{...x.entryConfig.athenaCapital,dispatchState:'INTENT',dispatchToken:token,dispatchAtMs:Date.now()}};
       const u=await c.query('update sag_entries set entry_config=$2,updated_at_ms=$3 where id=$1',[x.id,config,Date.now()]);
       if(u.rowCount!==1)throw Error('r45_athena_dispatch_claim_missing');

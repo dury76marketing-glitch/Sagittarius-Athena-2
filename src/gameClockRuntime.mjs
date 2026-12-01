@@ -48,7 +48,7 @@ export function clockStateNeedsPersistence(prior,next,now=Date.now(),persistedAt
 
 const freshStats=()=>({resolutions:0,shared:0,writes:0,unchangedWritesSkipped:0,
   persistenceErrors:0,queueRejected:0,queueExpired:0,queueCanceled:0,
-  maximumWaiting:0,maximumActive:0,entryStarted:0,scanStarted:0,scheduledAuthorityEscalations:0});
+  maximumWaiting:0,maximumActive:0,entryStarted:0,scanStarted:0,scheduledAuthorityEscalations:0,conflictAuthorityEscalations:0});
 export class EventClockRuntime{
   constructor({now=()=>Date.now()}={}){
     this.now=now;this.scope=null;this.generation=0;this.states=new Map();
@@ -133,15 +133,20 @@ export class EventClockRuntime{
       // A scheduled reference can be outside the owner's window even though
       // its LIVE evidence is fresh. A stronger entry request must finish its
       // requested provider/statistics resolution instead of inheriting the
-      // weaker scan's estimated schedule. Equal-strength requests still share
-      // one result; FINAL/CONFLICT remain fenced, as do scope and evidence age.
+      // weaker scan's estimated schedule. A CONFLICT remains denied, but
+      // must not suppress a stronger, exact-event proof acquisition request.
+      // Only a FINAL state stops enrichment. Equal-strength requests share.
       const scheduledUpgrade=stronger&&current?.phase==='SCHEDULE_LIVE';
-      if(stronger&&!['FINAL','CONFLICT'].includes(current?.phase)
-        &&(scheduledUpgrade||!isEntryAuthorizedGameClockState(current,key,this.now()))){
+      const conflictUpgrade=stronger&&current?.phase==='CONFLICT';
+      if(stronger&&current?.phase!=='FINAL'
+        &&(scheduledUpgrade||conflictUpgrade||!isEntryAuthorizedGameClockState(current,key,this.now()))){
         // The earlier task's finally may run after this await. Remove only its
         // own completed promise; all siblings join the same stronger refresh.
         if(this.pending.get(key)===existing)this.pending.delete(key);
-        if(scheduledUpgrade&&!this.pending.has(key))this.stats.scheduledAuthorityEscalations++;
+        if(!this.pending.has(key)){
+          if(scheduledUpgrade)this.stats.scheduledAuthorityEscalations++;
+          if(conflictUpgrade)this.stats.conflictAuthorityEscalations++;
+        }
         return this.resolve(key,{forceFresh,allowGameStats,priority},work);
       }
       return expireGameClockAuthorization(current,key,this.now());

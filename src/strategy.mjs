@@ -52,7 +52,7 @@ import {
 } from './doctrine.mjs';
 import { RELEASE } from './config.mjs';
 import {BoundedDiagnosticReporter} from './tradingLiveness.mjs';
-import { authoritativeClockSnapshot, isConfirmedGameClockState, isEntryAuthorizedGameClockState, normalizeGameClockState } from './gameClock.mjs';
+import { authoritativeClockSnapshot, isConfirmedGameClockState, isEntryAuthorizedGameClockState, normalizeGameClockState, latestSameEventClockState } from './gameClock.mjs';
 import { AthenaExclamationEngine, ATHENA_EXCLAMATION, athenaExclamationPrimeReview, isGoldSaintConcept } from './athenaExclamation.mjs';
 import { BUILD_INFO, authorityHash, sealAthenaFireCommand, verifyAthenaFireCommandHash } from './authority.mjs';
 import { phoenixSignalActive, revalidatePhoenixQualification } from './phoenix.mjs';
@@ -1275,15 +1275,20 @@ export function validateJusticeArrowFireCommand(command,{q,settings,now=Date.now
 // R28 preserves known sporting terminal/conflict evidence for shadow activity
 // without consulting regular-capital min/max or requiring a start lookup.
 export function shadowSportingLifecycleReason(...quotes){
-  for(const q of quotes){
-    const raw=q?.gameClockState;
-    const event=String(q?.eventTicker||q?.ticker||'');
-    const normalized=normalizeGameClockState(raw,event);
-    const clock=normalized&&normalized.eventTicker===event?normalized:raw;
-    if(clock?.phase==='FINAL')return 'game_final';
-    if(clock?.phase==='CONFLICT')return 'game_clock_conflict';
+  const candidates=quotes.filter(Boolean);
+  const event=String(candidates[0]?.eventTicker||candidates[0]?.ticker||'');
+  const states=[];
+  for(const q of candidates){
+    if(String(q.eventTicker||q.ticker||'')!==event)return 'clock_event_identity_mismatch';
+    const raw=q.gameClockState,normalized=normalizeGameClockState(raw,event);
+    if(normalized&&normalized.eventTicker!==event)return 'clock_event_identity_mismatch';
+    // Legacy malformed terminal/conflict evidence must not become permission.
+    if(!normalized&&raw?.phase==='FINAL')return 'game_final';
+    if(!normalized&&raw?.phase==='CONFLICT')return 'game_clock_conflict';
+    if(normalized)states.push(normalized);
   }
-  return null;
+  const clock=latestSameEventClockState(event,...states);
+  return clock?.phase==='FINAL'?'game_final':clock?.phase==='CONFLICT'?'game_clock_conflict':null;
 }
 
 export class StrategyEngine {
@@ -2407,7 +2412,7 @@ export class StrategyEngine {
 
   async openShadowSaint({concept,q,plan,settings,stakeCents,sourceFeeder=null,sourceTradeId=null,
     frozenEntryConfig,finalConfirmation,stackIndex=1,simulationMutationToken=null,trace=()=>{},expectedEventTicker=null,shadowAdmissionBatch=null}={}) {
-    const s=settings, now=Date.now();
+    const s=settings;
     if(!isShadowSaintConcept(concept) || !frozenEntryConfig || typeof finalConfirmation!=='function')
       throw new Error('shadow_complete_entry_contract_required');
     if(typeof this.db.captureShadowScope!=='function' || typeof this.db.insertShadowEntry!=='function')
@@ -2417,12 +2422,19 @@ export class StrategyEngine {
     const athenaVirtual=concept==='Athena Exclamation';
     // Recheck the shared current snapshot at preparation and again inside the
     // native admission fence. This does no network or SQL work in a TX.
-    const athenaClockCurrent=()=>!athenaVirtual
-      ||this.athenaCapitalClockDecision?.(q)?.action==='ALLOW';
+    const clockDecision=()=>this.athenaCapitalClockDecision?.(q)||{action:'BLOCK',reason:'r50_athena_clock_contract_unavailable'};
+    const athenaClockCurrent=()=>!athenaVirtual||clockDecision().action==='ALLOW';
+    const structuralCurrent=()=>this.getSettings().engineActive===true&&sameShadowScope(this.getSettings(),s)&&finalConfirmation().ok===true
+      &&(!athenaVirtual||athenaCapitalSelected(this.getSettings())===athenaCapitalSelected(s));
     if(!athenaClockCurrent()){
-      trace('ATHENA_CLOCK','BLOCKED',this.athenaCapitalClockDecision?.(q)?.reason
-        ||'r50_athena_clock_contract_unavailable');return null;
+      let decision=clockDecision();
+      if(structuralCurrent()&&this.athenaCapitalClockPreflight)decision=(await this.athenaCapitalClockPreflight(q))?.decision||decision;
+      if(decision.action!=='ALLOW'||!athenaClockCurrent()){
+        if(decision.action==='ALLOW')decision=clockDecision();
+        trace('ATHENA_CLOCK','BLOCKED',decision.reason||'r50_athena_clock_contract_unavailable',{nextEligibleAtMs:decision.nextEligibleAtMs});return null;
+      }
     }
+    const now=Date.now();
     const feeModel=athenaVirtual ? athenaVirtualFeeModel(s) : s.mode==='LIVE' ? {kind:'KALSHI_TAKER_ESTIMATE'}
       : {kind:'SIM_PER_CONTRACT',simFeeCents:Math.max(0,Number(s.simFeeCents||0))};
     const entryFeeCents=feeModel.kind==='SIM_PER_CONTRACT'?feeModel.simFeeCents*count
@@ -2519,10 +2531,11 @@ export class StrategyEngine {
     }
     try{
       const scope=await this.db.captureShadowScope(s);
-      const isCurrent=()=>sameShadowScope(this.getSettings(),s)&&finalConfirmation().ok===true&&athenaClockCurrent()
-        &&(concept!=='Athena Exclamation'||athenaCapitalSelected(this.getSettings())===athenaCapitalSelected(s));
+      const isCurrent=()=>structuralCurrent()&&athenaClockCurrent();
       if(concept==='Athena Exclamation'&&athenaCapitalSelected(s)){
-        const funded=await executeAthenaCapitalGroup(this,[e],scope,{multiply:1,isCurrent,settings:s});
+        // The capital executor owns its clock guard; keep the structural
+        // callback independent so clock expiry cannot masquerade as capacity.
+        const funded=await executeAthenaCapitalGroup(this,[e],scope,{multiply:1,isCurrent:structuralCurrent,settings:s});
         trace('EXECUTION',funded?.ok?'PASS':'BLOCKED',funded?.reason||'r45_athena_capital_denied',{id:e.id,nextEligibleAtMs:funded?.nextEligibleAtMs??null});
         if(!funded?.ok)return null;
         const opened=funded.entries[0];
@@ -2535,6 +2548,14 @@ export class StrategyEngine {
         }
         return opened||null;
       }
+      if(athenaVirtual&&!athenaClockCurrent()){
+        let decision=clockDecision();
+        if(structuralCurrent()&&this.athenaCapitalClockPreflight)decision=(await this.athenaCapitalClockPreflight(q))?.decision||decision;
+        if(decision.action!=='ALLOW'||!athenaClockCurrent()){
+          if(decision.action==='ALLOW')decision=clockDecision();
+          trace('ATHENA_CLOCK','BLOCKED',decision.reason,{nextEligibleAtMs:decision.nextEligibleAtMs});return null;
+        }
+      }
       const result=await this.db.insertShadowEntry(e,scope,{multiply:attackMultiplySeats(s,concept),isCurrent});
       trace('SHADOW_SAINT',result.ok?'PASS':'BLOCKED',result.reason,{id:e.id});
       if(!result.ok)return null;
@@ -2546,6 +2567,9 @@ export class StrategyEngine {
       const reason=String(error?.message||error);
       if(['shadow_runtime_scope_changed','shadow_runtime_fence_changed','shadow_runtime_changed_before_commit',
         'shadow_runtime_transaction_busy','shadow_entry_evidence_stale_or_future'].includes(reason)){
+        if(athenaVirtual&&!error.rollbackError&&['shadow_runtime_fence_changed','shadow_runtime_changed_before_commit'].includes(reason)&&!athenaClockCurrent()){
+          const decision=clockDecision();trace('ATHENA_CLOCK','BLOCKED',decision.reason,{nextEligibleAtMs:decision.nextEligibleAtMs});return null;
+        }
         trace('SHADOW_SAINT','BLOCKED',reason);await this.audit('shadow_admission_deferred',{concept,ticker:e.ticker,reason});return null;
       }
       throw error;
@@ -2739,7 +2763,9 @@ export class StrategyEngine {
     };
     trace('RECEIVED','PASS',null,{eventTicker:String(q?.eventTicker || exactTicker),sourceFeeder:sourceFeeder || null,galacticExplosionEnabled:s.galacticExplosionEnabled===true,concurrencyLockKey:tickerLockKey});
     const shadowLifecycleReason=nonCapitalShadow?shadowSportingLifecycleReason(q,this.market?.getQuote?.(exactTicker)):null;
-    if(shadowLifecycleReason){trace('SHADOW_LIFECYCLE','BLOCKED',shadowLifecycleReason);return null;}
+    // Athena's shared clock preflight owns recovery of a matched conflict.
+    // This is permission to seek evidence, never permission to admit.
+    if(shadowLifecycleReason&&!(concept==='Athena Exclamation'&&shadowLifecycleReason==='game_clock_conflict')){trace('SHADOW_LIFECYCLE','BLOCKED',shadowLifecycleReason);return null;}
     // EMI1 defense-in-depth: Engine scheduling is the primary mode boundary,
     // but createHunter itself must independently fail closed before any market
     // refresh, capital work, or broker mutation if LIVE is not currently armed.
@@ -3104,7 +3130,7 @@ export class StrategyEngine {
           ||(athenaCapitalSelected(s)&&current.mode==='LIVE'&&!this.getLiveReady(concept))){
           trace('ATHENA_CLOCK','BLOCKED','execution_authority_changed');return null;
         }
-        const gate=await this.athenaCapitalClockPreflight?.({...q});
+        const gate=await this.athenaCapitalClockPreflight?.(q);
         if(gate?.decision?.action!=='ALLOW'){
           trace('ATHENA_CLOCK','BLOCKED',gate?.decision?.reason||'r50_athena_clock_contract_unavailable',
             {nextEligibleAtMs:gate?.decision?.nextEligibleAtMs});return null;
@@ -3372,6 +3398,12 @@ export class StrategyEngine {
       // never be decided concurrently from the same stale ledger
       // view. Serialize only this final commit window; the earlier structural
       // qualification/exposure lock remains concept-scoped when GE is ON.
+      if(concept==='Athena Exclamation'){
+        const gate=await this.athenaCapitalClockPreflight?.(q);
+        if(gate?.decision?.action!=='ALLOW'){
+          trace('FINAL_CLOCK','BLOCKED',gate?.decision?.reason||'r50_athena_clock_contract_unavailable',{nextEligibleAtMs:gate?.decision?.nextEligibleAtMs});return null;
+        }
+      }
       localEntryCommitKey = this.hunterEntryCommitLockKey(concept, exactTicker, s,
         stackIndex, stackSeat,geIntentId);
       if (this.hunterEntryCommitLocks.has(localEntryCommitKey)) {
@@ -3393,7 +3425,15 @@ export class StrategyEngine {
       // The market refresh itself may consume time. Authorization is deliberately
       // short-lived; recheck its freshness at the last executable boundary.
       const finalNow = Date.now();
-      if(strategicClockBypass){
+      if(concept==='Athena Exclamation'){
+        const clock=this.athenaCapitalClockDecision?.(q);
+        if(clock?.action!=='ALLOW'){
+          trace('FINAL_CLOCK','BLOCKED',clock?.reason||'r50_athena_clock_contract_unavailable',{nextEligibleAtMs:clock?.nextEligibleAtMs});return null;
+        }
+        trace('FINAL_CLOCK','PASS',clock.reason);
+        // Athena's source is virtual until the selected native admission.
+        trace('PORTFOLIO_CAPACITY','PASS','commit_recheck',{active:0,maximum:null,blocked:false,virtual:true});
+      }else if(strategicClockBypass){
         trace('FINAL_CLOCK','PASS',nonCapitalShadow?'non_capital_shadow_signal':starlightRecovery===true?'starlight_post_stop_loss_authority_exempt':crystalWallIndependentEntry?'crystal_wall_crash_authority_exempt':justiceArrowIndependentEntry?'justice_arrow_crash_authority_exempt':ci1IndependentEntry?'ci1_wall_clone_crash_authority_exempt':'scarlet_crystal_wall_win_authority_exempt');
         const capacity=(isShadowSaintConcept(concept)&&lightningPlasmaScaleIn!==true&&!starlightRealEarly&&!starlightModelClone&&!independentRecovery)?{active:0,maximum:null,blocked:false,virtual:true}:await this.portfolioCapacityState();
         const event=lightningPlasmaScaleIn===true?'lightning_plasma_scalein_capacity_blocked':starlightRecovery===true?'starlight_recovery_capacity_blocked':crystalWallIndependentEntry?'crystal_wall_v3_capacity_blocked':justiceArrowIndependentEntry?'justice_arrow_v2_capacity_blocked':'ci1_wall_clone_capacity_blocked';
@@ -3425,7 +3465,7 @@ export class StrategyEngine {
       const finalConfirmation=()=>{
         const currentSettings=this.getSettings();
         if(executionAuthority&&!executionAuthorityCurrent(executionAuthority,currentSettings,revision()))return {ok:false,reason:'execution_authority_changed'};
-        const lifecycleReason=nonCapitalShadow?shadowSportingLifecycleReason(q,this.market?.getQuote?.(exactTicker)):null;
+        const lifecycleReason=nonCapitalShadow&&concept!=='Athena Exclamation'?shadowSportingLifecycleReason(q,this.market?.getQuote?.(exactTicker)):null;
         if(lifecycleReason)return {ok:false,reason:lifecycleReason};
         if(!sameShadowScope(currentSettings,s) || currentSettings.engineActive===false || (!isModelEnabled(currentSettings,concept) && !((starlightModelClone===true || independentRecovery===true) && ((concept==='Lightning Plasma' && currentSettings.lightningPlasmaEnabled===true) || (concept==='Sagittarius Arrow Recovery' && currentSettings.sagittariusArrowEnabled===true)))) || ((!isShadowSaintConcept(concept)||lightningPlasmaScaleIn===true||starlightModelClone===true||independentRecovery===true||(concept==='Crash Recovery Hunter'&&starlightRecovery===true&&s.starlightExtinctionRealTradeEnabled===true))&&s.mode==='LIVE'&&!this.getLiveReady(independentRecovery===true||lightningPlasmaScaleIn===true?concept:null)))return {ok:false,reason:'execution_authority_changed'};
         if(cardIdentity(currentSettings)!==submittedCardIdentity)return {ok:false,reason:'execution_settings_changed'};
@@ -4502,7 +4542,7 @@ export class StrategyEngine {
       minUpwardTicks:Number(signal.minUpwardTicks||CI1_WALL_CLONE.minUpwardTicks),
       authorizedAtMs:Number(watch?.authorizedAtMs||decidedAt),firedAtMs:decidedAt,
       sameTicker:true,sameSide:true,fixedStakeCents:stakeCents,
-      ordinaryGameClockBypassed:true,ordinaryCooldownBypassed:true,ordinaryEventEntryCapBypassed:true,
+      ordinaryGameClockBypassed:concept!=='Athena Exclamation',ordinaryCooldownBypassed:true,ordinaryEventEntryCapBypassed:true,
       fullExecutionSafetyRequired:true,oneEntryPerCrashEpisode:true,
     };
     const envelope=hunterEntryEnvelope(s,concept);
@@ -4537,7 +4577,19 @@ export class StrategyEngine {
           &&athenaCapitalSelected(this.getSettings())===athenaCapitalSelected(s);
         // This is exclusively the historical shadow group. A toggle change
         // invalidates isCurrent, never converts a prepared shadow group to capital.
-        const result=await this.db.insertAthenaShadowBatch(batch.entries,scope,{multiply:batch.multiply,isCurrent});
+        const clock=this.athenaCapitalClockDecision?.(q);
+        if(clock?.action!=='ALLOW'){
+          Object.assign(outcome,{reason:clock?.reason||'r50_athena_clock_contract_unavailable',stage:'ATHENA_CLOCK',nextEligibleAtMs:clock?.nextEligibleAtMs??null});return null;
+        }
+        let result;
+        try{result=await this.db.insertAthenaShadowBatch(batch.entries,scope,{multiply:batch.multiply,isCurrent});}
+        catch(error){
+          const currentClock=this.athenaCapitalClockDecision?.(q);
+          if(!error.rollbackError&&['shadow_runtime_fence_changed','shadow_runtime_changed_before_commit'].includes(error.message)&&currentClock?.action!=='ALLOW'){
+            Object.assign(outcome,{reason:currentClock?.reason||'r50_athena_clock_contract_unavailable',stage:'ATHENA_CLOCK',nextEligibleAtMs:currentClock?.nextEligibleAtMs??null});return null;
+          }
+          throw error;
+        }
         if(!result.ok){evidence('SHADOW_GROUP','BLOCKED',result.reason);await this.audit('shadow_athena_group_deferred',{concept,ticker,reason:result.reason},'warning');return null;}
         evidence('SHADOW_GROUP','PASS','shadow_athena_group_committed');
         await this.audit('shadow_athena_group_opened',{concept,ticker,multiply:batch.multiply,ids:result.entries.map(e=>e.id),brokerOrderAuthority:false});
