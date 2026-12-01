@@ -1,6 +1,8 @@
+import {isGoldSaintCapitalEntry} from './liveParentEntryProof.mjs';
 import {brokerDirectionError} from './kalshi.mjs';
 import {brokerReceiptDirection} from './operationalSafety.mjs';
 import {clientCloneTag} from './cloneIdentity.mjs';
+import {settlementOwnerMembership} from './settlementOwnership.mjs';
 /**
  * Financial closure proof for a LIVE market position that has disappeared
  * from the broker inventory. This module grants no trading or SELL authority.
@@ -261,21 +263,27 @@ export function proveExactLiveSellClose(entry,fills,{now=Date.now()}={}){
  */
 export function proveLiveSettlementSeats(entries, settlements, fills, market,
   {now=Date.now(), historicalOrders=[],foreignCloneTags=[],verifiedForeignOrders=[]}={}) {
-  if(!Array.isArray(entries)||!entries.length||entries.length>2000)
+  if(!Array.isArray(entries)||!entries.length)
     return deny('settlement_seat_history_missing_or_oversized');
   const first=entries[0],ticker=String(first?.ticker||''),owner=String(first?.ownerId||'');
   if(!ticker||!owner||!Array.isArray(fills)||!fills.length)
     return deny('settlement_seat_fill_history_missing');
-  const seats=new Map(),orders=new Map();let latestFillAtMs=0;
+  const seats=new Map(),orders=new Map(),sellOrdersBySeat=new Map(),historicalByOrder=new Map();let latestFillAtMs=0;
   const assign=(orderId,id,phase)=>{
     if(!orderId)return false;
     const key=String(orderId),old=orders.get(key);
     if(old&&(old.id!==id||old.phase!==phase))return false;
-    orders.set(key,{id,phase});return true;
+    orders.set(key,{id,phase});
+    if(phase==='sell'){
+      if(!sellOrdersBySeat.has(id))sellOrdersBySeat.set(id,new Set());
+      sellOrdersBySeat.get(id).add(key);
+    }
+    return true;
   };
   for(const e of entries){
     if(!e||e.mode!=='LIVE'||e.ownerId!==owner||e.ticker!==ticker||!e.systemName||!e.id
-      ||seats.has(String(e.id))||e.archived===true
+      ||seats.has(String(e.id))
+      ||(e.archived===true&&(e.status!=='closed'||isBrokerFlatEconomicUnknown(e)))
       ||!(['open','exit_pending','closed'].includes(e.status)||isLegacyFundedQuarantine(e)))return deny('settlement_seat_scope_conflict');
     const quantity=Number(e.count),price=Number(e.entryPriceCents),fee=Number(e.entryFeeCents);
     const p=e.entryConfig?.entryFillProof,shard=e.entryConfig?.brokerRouting?.exchangeIndex;
@@ -299,6 +307,8 @@ export function proveLiveSettlementSeats(entries, settlements, fills, market,
     if(!seat||h.authoritative!==true||!h.clientOrderId||!h.orderId
       ||!['executed','filled','canceled','cancelled','expired','rejected'].includes(h.status)
       ||!assign(h.orderId,String(h.entryId),'sell'))return deny('settlement_historical_order_owner_conflict');
+    if(historicalByOrder.has(String(h.orderId)))return deny('settlement_historical_order_owner_conflict');
+    historicalByOrder.set(String(h.orderId),h);
   }
   const seen=new Set(),accountIds=new Set(),perOrder=new Map();
   const foreignTags=new Set(foreignCloneTags||[]);
@@ -347,9 +357,10 @@ export function proveLiveSettlementSeats(entries, settlements, fills, market,
       latestFillAtMs=Math.max(latestFillAtMs,ts);
       continue;
     }
+    const knownExit=seat.e.exitExecutionState?.r44OwnedExitReceipts?.find?.(r=>String(r.orderId)===String(f.order_id));
     const expectedClient=o.phase==='buy'?seat.e.entryClientOrderId
-      :(String(f.order_id)===String(seat.e.exitOrderId)?(seat.e.exitClientOrderId||seat.e.exitExecutionState?.clientOrderId)
-        :historicalOrders.find(h=>String(h.orderId)===String(f.order_id))?.clientOrderId);
+      :(String(f.order_id)===String(seat.e.exitOrderId)?(seat.e.exitClientOrderId||seat.e.exitExecutionState?.clientOrderId||knownExit?.clientOrderId)
+        :historicalByOrder.get(String(f.order_id))?.clientOrderId);
     if(f.client_order_id!=null&&(!expectedClient||String(f.client_order_id)!==String(expectedClient)))
       return deny('settlement_seat_fill_client_mismatch');
     if(!finiteInteger(f.exchange_index)||Number(f.exchange_index)!==seat.shard)
@@ -401,6 +412,7 @@ export function proveLiveSettlementSeats(entries, settlements, fills, market,
   let residualTotal=0,totalBuyQuantity=0,totalBuyBasis=0,totalSold=0,totalSellProceeds=0,totalFillFees=0;
   let previouslyAllocatedRevenueCents=0;
   const allocations=[];
+  const ownerMembership=settlementOwnerMembership([...seats.keys()]);
   for(const seat of seats.values()){
     const {e}=seat;
     if(seat.shard!==Number(r.exchange_index)||(e.eventTicker&&r.event_ticker!=null&&e.eventTicker!==r.event_ticker)
@@ -418,11 +430,11 @@ export function proveLiveSettlementSeats(entries, settlements, fills, market,
       if(remaining>1e-7)allocations.push({entryId:e.id,payoutCents,quantity:remaining,settledAtMs,outcome,
         brokerFlatHistorical:true,soldCount:seat.sold,soldProceedsCents:seat.proceeds,
         soldFeeCents:seat.sellFee,
-        provenance:{version:'LIVE-BROKER-FLAT-ECONOMIC-REPLAY-V1',ticker,
+        provenance:{version:'LIVE-BROKER-FLAT-ECONOMIC-REPLAY-V2',ticker,
           exchangeIndex:seat.shard,settledAtMs,marketResult:outcome,quantity:remaining,
           soldCount:seat.sold,soldProceedsCents:seat.proceeds,soldFeeCents:seat.sellFee,
           revenueCents:payoutCents*remaining,entryOrderId:e.entryOrderId,
-          entryClientOrderId:e.entryClientOrderId,ownerSeatIds:[...seats.keys()].sort()}});
+          entryClientOrderId:e.entryClientOrderId,ownerSeatProof:ownerMembership(e.id)}});
     }else if(e.status==='closed'){
       const expectedPnl=soldPnl+(payoutCents-seat.price)*remaining-seat.fee*remaining/seat.quantity;
       if(!close(e.remainingCount,0,1e-7)||!close(e.exitFilledCount,seat.quantity,1e-7)
@@ -439,12 +451,12 @@ export function proveLiveSettlementSeats(entries, settlements, fills, market,
         ||!close(e.exitFeeCents||0,seat.sellFee,0.021)||!close(e.pnlCents||0,soldPnl,0.021))
         return deny('settlement_seat_sell_ledger_mismatch');
       if(remaining>1e-7)allocations.push({entryId:e.id,payoutCents,quantity:remaining,settledAtMs,outcome,
-        provenance:{version:'LIVE-MULTISEAT-SETTLEMENT-V2',ticker,exchangeIndex:seat.shard,
+        provenance:{version:'LIVE-MULTISEAT-SETTLEMENT-V3',ticker,exchangeIndex:seat.shard,
           settledAtMs,marketResult:outcome,quantity:remaining,revenueCents:payoutCents*remaining,
           accountQuantity:econ.yesCount,accountRevenueCents:econ.revenueCents,receiptFormat:econ.format,
           entryOrderId:e.entryOrderId,entryClientOrderId:e.entryClientOrderId,
           entryFillCount:seat.buy,entryFillFeeCents:seat.buyFee,verifiedSellCount:seat.sold,
-          verifiedSellFeeCents:seat.sellFee,ownerSeatIds:[...seats.keys()].sort()}});
+          verifiedSellFeeCents:seat.sellFee,verifiedSellProceedsCents:seat.proceeds,ownerSeatProof:ownerMembership(e.id)}});
     }
     residualTotal+=remaining;totalBuyQuantity+=seat.buy;totalBuyBasis+=seat.basis;
     totalSold+=seat.sold;totalSellProceeds+=seat.proceeds;
@@ -532,6 +544,25 @@ export function proveLiveSettlementSeats(entries, settlements, fills, market,
     accountNetRevenueCents:expectedNetRevenueCents,accountGrossRevenueCents:expectedGrossRevenueCents,
     accountPairedReleaseCents:pairedReleaseCents,
     ownedBuyQuantity:totalBuyQuantity,ownedSellQuantity:totalSold});
+  for(const allocation of allocations){
+    const seat=seats.get(String(allocation.entryId));
+    if(!seat||!isGoldSaintCapitalEntry(seat.e))continue;
+    const receipts=[];
+    for(const orderId of sellOrdersBySeat.get(String(seat.e.id))||[]){
+      const h=historicalByOrder.get(orderId);
+      const current=String(seat.e.exitOrderId||'')===orderId;
+      const prior=seat.e.exitExecutionState?.r44OwnedExitReceipts?.find?.(r=>String(r.orderId)===orderId);
+      const client=h?.clientOrderId||(current?(seat.e.exitClientOrderId||seat.e.exitExecutionState?.clientOrderId||prior?.clientOrderId):null);
+      if(typeof client!=='string'||!client)continue;
+      const total=perOrder.get(orderId)||{count:0,notional:0,fee:0};
+      // Settlement has proved the complete ACCOUNT fill history and terminal
+      // allocation. This distinct receipt version is not a synthetic GET order.
+      receipts.push({version:'R46-ACCOUNT-SETTLEMENT-SELL-V1',clientOrderId:client,orderId,
+        appliedFillCount:total.count,appliedFeeCents:total.fee,appliedNotionalCents:total.notional,
+        terminal:true,brokerStatus:'account_settlement',updatedAtMs:now});
+    }
+    allocation.verifiedSellReceipts=receipts;
+  }
   return {ok:true,reason:'verified_multiseat_account_settlement',allocations,settledAtMs,
     quantity:residualTotal,revenueCents:econ.revenueCents,settlementRevenueCents:payoutCents*residualTotal,
     allocatedRevenueCents,previouslyAllocatedRevenueCents,

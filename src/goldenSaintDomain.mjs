@@ -1,3 +1,6 @@
+import {verifyAthenaShadowNetLoss} from './shadowProtocol.mjs';
+import {athenaCapitalLossAuthorization} from './athenaCapital.mjs';
+import {isAthenaCapitalEntry} from './doctrine.mjs';
 /**
  * SAGITTARIUS R17 -- GOLDEN SAINTS EXECUTION DOMAIN CONTRACT
  * Domain model for the new constellation architecture.
@@ -8,9 +11,10 @@
  * and must enforce persistence / ownership / no-send invariants at COMMIT.
  */
 import {createHash} from 'node:crypto';
+import {R44_MAX_ATTEMPT_NO} from './r44CapitalContinuity.mjs';
 import {authorityHash} from './authority.mjs';
 import {starlightRecoverySignalState} from './strategy.mjs';
-import {verifiedLiveCapitalParentEntryFill} from './liveParentEntryProof.mjs';
+import {verifiedLiveCapitalParentEntryFill,verifyLiveSaintExit} from './liveParentEntryProof.mjs';
 import {GOLDEN_SAINTS,GOLDEN_SAINTS_REGULAR,GOLDEN_SAINTS_RECOVERY,
   CARD_FIELDS, goldenSaintTemplate,defaultGoldenSaintCards,validateGoldenSaintCard}
   from './goldenSaintCards.mjs';
@@ -33,6 +37,12 @@ const validString=x=>typeof x==='string'&&x.trim().length>0&&x.length<=256;
 const int=(x,lo=0,hi=Number.MAX_SAFE_INTEGER)=>Number.isSafeInteger(x)&&x>=lo&&x<=hi;
 const scopeFields=['systemName','ownerId','mode','resetEpoch'];
 const cardFields=CARD_FIELDS;
+// R41: this bounded cache replaces only repeated SHA-256 computation of the
+// exact existing serialized card contract. Validation still runs at every
+// caller, and no watch, quote, clock, readiness or ownership decision is cached.
+const CARD_FINGERPRINT_CACHE_MAXIMUM=128;
+const cardFingerprintCache=new Map();
+const cardFingerprintStats={hits:0,misses:0,evictions:0};
 
 export function validateR17Scope(scope={}){
   if(!validString(scope.systemName)||!validString(scope.ownerId)||!allowedModes.has(scope.mode)||!int(scope.resetEpoch))
@@ -44,7 +54,7 @@ export function r17InternalConcept(name){if(!ALL_SAINTS.includes(name))throw new
 export function r17SaintName(concept){const raw=String(concept||'');return ALL_SAINTS.includes(raw)?raw:raw.startsWith('R17:')&&ALL_SAINTS.includes(raw.slice(4))?raw.slice(4):null;}
 export function saintRole(name){return R17_ATTACK_PLAN.find(x=>x.name===r17SaintName(name))||null;}
 export function r17ScopedId(type,scope,parentId,saint,seat=0,generation=0){
-  if(!validateR17Scope(scope).ok||!validString(parentId)||!saintRole(saint)||!int(seat,0,20)||!int(generation,0,64))
+  if(!validateR17Scope(scope).ok||!validString(parentId)||!saintRole(saint)||!int(seat,0,20)||!int(generation,0,R44_MAX_ATTEMPT_NO))
     throw new Error('r17_scoped_identity_invalid');
   if(!['WATCH','ENTRY','NO_SEND_RETRY'].includes(type))throw new Error('r17_id_type_invalid');
   return `R17-${type}-${seal([R17_VERSION,scope.systemName,scope.ownerId,scope.mode,scope.resetEpoch,parentId,saint,seat,generation]).slice(0,40)}`;
@@ -65,8 +75,21 @@ export function r17ProposedCards(settings={}){
 export function r17CardValid(card){return validateGoldenSaintCard(card);}
 export function r17CardFingerprint(card){
   if(!r17CardValid(card).ok)throw new Error('r17_invalid_card_fingerprint');
-  return seal([R17_VERSION,...cardFields.map(k=>card[k])]);
+  const serialized=JSON.stringify([R17_VERSION,...cardFields.map(k=>card[k])]);
+  const cached=cardFingerprintCache.get(serialized);
+  if(cached!==undefined){cardFingerprintStats.hits++;return cached;}
+  const fingerprint=createHash('sha256').update(serialized).digest('hex');
+  cardFingerprintStats.misses++;
+  cardFingerprintCache.set(serialized,fingerprint);
+  if(cardFingerprintCache.size>CARD_FINGERPRINT_CACHE_MAXIMUM){
+    cardFingerprintCache.delete(cardFingerprintCache.keys().next().value);
+    cardFingerprintStats.evictions++;
+  }
+  return fingerprint;
 }
+export function r17CardFingerprintCacheSnapshot(){return {version:'R41-CARD-FINGERPRINT-CACHE-1',
+  ...cardFingerprintStats,entries:cardFingerprintCache.size,maximumEntries:CARD_FINGERPRINT_CACHE_MAXIMUM,
+  scope:'exact serialized card fingerprint only; current validation and all entry gates still run'};}
 
 /** A post-Athena event is authorized only by the already database-verified
  * shadow-store authority object AND its exact scoped, authenticated proof.
@@ -77,22 +100,15 @@ export function validateAthenaStop({authorization,scope,now=Date.now()}={}){
   const p=authorization?.parent,proof=authorization?.proof;
   if(!p||!proof||!validString(authorization?.proofHash)||authorityHash(proof)!==authorization.proofHash)
     return deny('r17_authenticated_athena_proof_required');
+  if(isAthenaCapitalEntry(p)){
+    const exact=athenaCapitalLossAuthorization(p,scope,now);
+    if(!exact||exact.proofHash!==authorization.proofHash)return deny('r45_athena_capital_loss_unverified');
+    return {ok:true,reason:'verified_athena_stop',parentEntryId:p.id,proofHash:exact.proofHash,scope:{...scope},ticker:p.ticker,eventTicker:p.eventTicker,closedAtMs:p.closedAtMs,stopPriceCents:p.exitPriceCents,parentOriginalEntryPriceCents:p.entryPriceCents};
+  }
   if(!strictSameScope({...p,resetEpoch:p.shadowEpoch},scope)||!strictSameScope(proof.scope,scope))
     return deny('r17_athena_scope_mismatch');
-  if(p.conceptName!=='Athena Exclamation'||p.executionClass!=='SHADOW_SAINT'
-    ||p.entryConfig?.executionClass!=='SHADOW_SAINT'||p.archived===true||p.status!=='closed'
-    ||p.closeReason!=='hard_stop_loss'||!(numeric(p.pnlCents)<0)||numeric(p.remainingCount)!==0
-    ||!(numeric(p.count)>0)||numeric(p.exitFilledCount)!==numeric(p.count))return deny('r17_not_verified_athena_loss');
-  if(!compare(proof.parentEntryId,p.id)||!compare(proof.entryHash,p.shadowEntryHash)
-    ||proof.authorization!=='VALID_SHADOW_HARD_STOP'||proof.full!==true
-    ||numeric(proof.pnlCents)!==numeric(p.pnlCents)||numeric(proof.count)!==numeric(p.count)
-    ||numeric(proof.filled)!==numeric(p.count)||numeric(proof.closedAtMs)!==numeric(p.closedAtMs)
-    ||!compare(proof.closeReason,p.closeReason)||proof.brokerOrderAuthority===true)
-    return deny('r17_athena_proof_lineage_mismatch');
-  if(!int(p.closedAtMs,scope.resetEpoch,now)||!validString(p.ticker)||!validString(p.eventTicker)
-    ||!(numeric(p.exitPriceCents)>=0&&numeric(p.exitPriceCents)<100)
-    ||!(numeric(p.entryPriceCents)>0&&numeric(p.entryPriceCents)<100)
-    ||numeric(p.exitPriceCents)!==numeric(proof.exitPriceCents))return deny('r17_athena_time_market_invalid');
+  if(!verifyAthenaShadowNetLoss(p,proof,authorization.proofHash,scope,now))return deny('r17_not_verified_athena_loss');
+  if(!validString(p.ticker)||!validString(p.eventTicker))return deny('r17_athena_time_market_invalid');
   return {ok:true,reason:'verified_athena_stop',parentEntryId:p.id,proofHash:authorization.proofHash,
     scope:{...scope},ticker:p.ticker,eventTicker:p.eventTicker,closedAtMs:p.closedAtMs,
     stopPriceCents:p.exitPriceCents,parentOriginalEntryPriceCents:p.entryPriceCents};
@@ -213,6 +229,30 @@ export function r17SignalUsingOriginalStarlight({watch,quote,card,now=Date.now()
     minimumParentRiseCents:rise}};
 }
 
+/** R47.1: LINK has no trend geometry to preserve. A genuine later quote
+ * may be requalified even if its bid changed while a claim was waiting.
+ * No synthetic timestamps, old revisions, non-LINK shortcuts or price-limit
+ * widening: the caller still owns the original reservation/dispatch limit. */
+export function r17RequalifyLinkedObservation({watch,quote,card,now=Date.now(),liveEpoch=''}={}){
+  const obs=quote?.quoteObservation||{},epoch=String(liveEpoch||'');
+  const at=Number(quote?.quoteAtMs||quote?.updatedAtMs||0),revision=Number(obs.revision),received=Number(obs.receivedAtMs);
+  if(card?.linkEnabled!==true||!watch||!quote||!epoch||String(obs.epoch||'')!==epoch
+    ||!Number.isSafeInteger(revision)||revision<=0||!Number.isSafeInteger(received)||received<=0
+    ||String(quote.status||quote.liveStatus||'').toLowerCase()!=='active')return deny('r17_link_observation_invalid');
+  const sameEpoch=String(watch.lastQuoteEpoch||'')===epoch;
+  const same=sameEpoch&&revision===Number(watch.lastQuoteRevision)
+    &&at===Number(watch.lastQuoteAtMs)&&received===Number(watch.lastQuoteReceivedAtMs)
+    &&Number(quote.yesBid)===Number(watch.lastBidCents)&&Number(quote.yesAsk)===Number(watch.lastAskCents);
+  const newer=sameEpoch?revision>Number(watch.lastQuoteRevision||0):at>Number(watch.lastQuoteAtMs||0);
+  if(!same&&(!newer||at<Number(watch.lastQuoteAtMs||0)||received<Number(watch.lastQuoteReceivedAtMs||0)))
+    return deny('r17_link_observation_not_newer');
+  const decision=r17SignalUsingOriginalStarlight({watch,quote,card,now,advance:!same,liveEpoch:epoch});
+  if(!decision.ok||decision.signal?.qualified!==true)return deny(decision.signal?.reason||decision.reason||'r17_link_observation_unqualified');
+  const next={...decision.signal};
+  const proof=r17QualifiedObservationEvidence({watch:next,card,quote,now});
+  return proof.ok?{ok:true,signal:next,changed:!same}:deny(proof.reason);
+}
+
 /**
  * A persisted strategy observation is not merely a price: it must be proved
  * qualified against the SAME R17 card, price revision, source epoch, receipt
@@ -280,7 +320,11 @@ export function verifyR17CapitalNetLoss({entry,scope,expectedRole,now=Date.now()
   if(stamp?.version!==R17_VERSION||stamp.saint!==saint
     ||stamp.role!==identity.role||!strictSameScope(stamp,scope)
     ||!validString(stamp.parentEntryId)||!validString(stamp.watchAuthorizationId)
-    ||!validString(stamp.regularRootId)||stamp.parentEntryId===entry.id)
+    ||!validString(stamp.regularRootId)||stamp.parentEntryId===entry.id
+    ||entry.sourceTradeId!==stamp.parentEntryId
+    ||stamp.watchAuthorizationId!==r17ScopedId('WATCH',scope,stamp.parentEntryId,saint)
+    ||(identity.role==='REGULAR'&&stamp.regularRootId!==entry.id)
+    ||(identity.role==='RECOVERY_1'&&stamp.regularRootId!==stamp.parentEntryId))
     return deny('r17_capital_entry_stamp_unverified');
   if(entry.archived===true||entry.executionClass!=='CAPITAL'||entry.entryConfig?.executionClass!=='CAPITAL'
     ||entry.status!=='closed'||numeric(entry.remainingCount)!==0)return deny('r17_capital_not_fully_closed');
@@ -298,11 +342,19 @@ export function verifyR17CapitalNetLoss({entry,scope,expectedRole,now=Date.now()
     return deny('r17_not_reconciled_net_loss');
   if(entry.mode==='LIVE'){
     if(!verifiedLiveCapitalParentEntryFill(entry).ok)return deny('r17_live_entry_fill_unverified');
-    if(entry.exitExecutionState?.terminal===false
-      ||(entry.exitClientOrderId&&entry.exitExecutionState?.terminal!==true)
-      ||(!entry.exitOrderId&&!entry.exitExecutionState?.settlementConfirmed))return deny('r17_live_exit_unverified');
+    const exitProof=verifyLiveSaintExit(entry,now);
+    if(!exitProof.ok)return deny(exitProof.reason);
   }else if(entry.entryOrderId||entry.exitOrderId||entry.entryClientOrderId||entry.exitClientOrderId)
     return deny('r17_sim_broker_intent_invalid');
+  // Preserve pre-R43 historical SIM rows, but never accept a conflicting
+  // modeled fill when the prospective R43 economic policy is present.
+  if(entry.mode==='SIMULATION'&&entry.entryConfig?.capitalEconomicPolicy){
+    const f=entry.entryConfig.modeledEntryFill,p=entry.entryConfig.capitalEconomicPolicy;
+    if(f?.feeAuthority!=='MODELED_NOT_BROKER'||f.version!==p.version
+      ||Math.abs(numeric(f.count)-qty)>1e-9||!finite(f.count)||!finite(f.priceCents)||!finite(f.feeCents)
+      ||Math.abs(numeric(f.priceCents)-price)>1e-6||Math.abs(numeric(f.feeCents)-entryFee)>1e-6)
+      return deny('r46_saint_modeled_entry_unverified');
+  }
   if(!entry.entryConfig?.aurora?.frozen)return deny('r17_parent_protection_evidence_missing');
   return {ok:true,reason:'verified_reconciled_net_loss',parentEntryId:entry.id,parentSaint:saint,
     realizedNetCents:pnl,scope:{...scope},ticker:entry.ticker,eventTicker:entry.eventTicker,

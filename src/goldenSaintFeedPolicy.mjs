@@ -22,7 +22,24 @@ export const R17_FEED_POLICY=Object.freeze({
   quoteTapeMaximumTickers:512,
   priorityRestRecoveryTimeoutMs:2500,
   priorityRestRecoveryConcurrency:4,
+  // Reuse the existing shared optional REST concurrency and per-ticker
+  // cooldown; cap additional stale/post-loss recovery starts globally.
+  priorityWatchRefreshBudget:4,
+  priorityWatchRefreshIntervalMs:15_000,
 });
+// This is a scheduling hint, not entry authority. The original signal,
+// executable-book, lifecycle and parent proofs still own qualification.
+export function r17WatchQuoteNeedsRefresh(quote,{armedAtMs=0,liveEpoch='',now=Date.now()}={}){
+  if(!quote)return true;
+  if(quote.result||['closed','determined','disputed','settled','finalized','amended','canceled','cancelled'].includes(String(quote.status||'').toLowerCase()))return false;
+  const at=Number(quote.quoteAtMs||quote.updatedAtMs||0),obs=quote.quoteObservation||{};
+  const received=Number(obs.receivedAtMs||0);
+  return !(at>0&&at<=now+2000&&now-at<=5000&&received>0
+    &&received>=Number(armedAtMs||0)&&received<=now+2000&&now-received<=5000
+    &&received>=at-2000&&received-at<=5000
+    &&Number.isSafeInteger(Number(obs.revision))&&Number(obs.revision)>0
+    &&(!liveEpoch||String(obs.epoch||'')===String(liveEpoch)));
+}
 const nonblank=x=>typeof x==='string'&&x.length>0&&x.length<=256;
 // Only source tags assigned by the authenticated MarketHub REST/WS handlers
 // are considered. An arbitrary strategy, dashboard or model source is never

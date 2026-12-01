@@ -1,15 +1,18 @@
-/** R17 Golden Saints runtime: durable Athena-stop fan-out, isolated ten
+import {verifyLiveRecoveryParentExit} from './liveParentEntryProof.mjs';
+import {r44AttemptIdentity,r44LocalNoSendReceipt,r44PositiveNoSend} from './r44CapitalContinuity.mjs';
+import {simLiquidityObservation} from './simulatedLiquidity.mjs';
+/** R17 Golden Saints runtime: durable Athena-net-loss fan-out, isolated ten
  * Starlight-derived price watches, two loss-recovery stages, broker-fenced
  * execution. Legacy entry routes have NO new-capital insert authority.
  * No network request from a websocket callback or inside a PostgreSQL TX.
  */
 import {REGULAR_SAINTS,ALL_SAINTS,R17_VERSION,r17ScopedId,
-  r17SignalUsingOriginalStarlight,r17CardFingerprint,r17PersistedObservationQuote,saintRole} from './goldenSaintDomain.mjs';
-import {createGoldenSaintCapitalEntry,goldenSaintQuoteRefusal} from './goldenSaintCapital.mjs';
+  r17SignalUsingOriginalStarlight,r17RequalifyLinkedObservation,r17CardFingerprint,r17PersistedObservationQuote,r17QualifiedObservationEvidence,saintRole} from './goldenSaintDomain.mjs';
+import {createGoldenSaintCapitalEntry,goldenSaintQuoteRefusal,GOLDEN_SAINT_QUOTE_SUBREASONS} from './goldenSaintCapital.mjs';
 import {liveEntryDispatchBookConfirmation} from './liveEntryDispatchBook.mjs';
 import {liveRecoveryCollateralRequirement} from './executionEconomics.mjs';
 import {stampLiveEpoch} from './strategy.mjs';
-import {R17_FEED_POLICY,terminalR17MarketEvidence} from './goldenSaintFeedPolicy.mjs';
+import {R17_FEED_POLICY,terminalR17MarketEvidence,r17WatchQuoteNeedsRefresh} from './goldenSaintFeedPolicy.mjs';
 import {GAME_CLOCK_AUTHORITY,isEntryAuthorizedGameClockState,normalizeGameClockState} from './gameClock.mjs';
 import {latestSameEventClockState} from './gameClockRuntime.mjs';
 
@@ -22,6 +25,12 @@ const validScope=(a,b)=>a?.systemName===b?.systemName&&a?.ownerId===b?.ownerId
 // exists. Two original five-second signal windows bound this recovery;
 // transport and SQL retain their existing individual request deadlines.
 const ENTRY_REQUALIFICATION_MAX_ELAPSED_MS=10_000;
+const QUOTE_SUBREASONS=new Set(GOLDEN_SAINT_QUOTE_SUBREASONS);
+const QUOTE_REFUSAL_PHASES=new Set(['before_async_preparation','after_async_preparation','authentic_requalification']);
+const REQUALIFICATION_FAILURES=new Set(['quote_unavailable','stream_epoch_changed',
+  'new_observation_required','original_price_limit_exceeded','fresh_quote_invalid',
+  'same_card_signal_unqualified','authority_changed','deadline_exceeded','second_preparation_expired']);
+const CONTINUITY_LATENCY_BOUNDS_MS=Object.freeze([1,5,10,25,50,100,250,500,1000,2500,5000,10000,30000]);
 
 export function regularWindowDecision(quote, settings, now=Date.now()){
   const event=String(quote?.eventTicker||quote?.ticker||'');
@@ -29,7 +38,7 @@ export function regularWindowDecision(quote, settings, now=Date.now()){
   if(state?.phase==='FINAL')return {action:'BLOCK',reason:'game_final'};
   if(state?.phase==='CONFLICT')return {action:'BLOCK',reason:'game_clock_conflict'};
   const status=String(quote?.status||'').toLowerCase();
-  if(quote?.result||['closed','determined','settled','finalized'].includes(status))
+  if(quote?.result||['closed','determined','disputed','settled','finalized','amended','canceled','cancelled'].includes(status))
     return {action:'BLOCK',reason:'game_market_terminal'};
   const proven=state?.phase==='CONFIRMED'&&state.confirmed===true
     &&state.actualStartConfidence==='proven'&&Number(state.actualStartMs)>0;
@@ -57,17 +66,20 @@ export function regularWindowDecision(quote, settings, now=Date.now()){
   const maxMin=Math.max(0,Number(settings.maxGameMinutes||0));
   if(earliestElapsed+1e-9<minMs)
     return {action:'BLOCK',reason:'minimum_game_time_wait',
-      nextEligibleAtMs:clockReference+minMs};
+      nextEligibleAtMs:clockReference+minMs,...(scheduled?{revisableSchedule:true}:{})};
   if(maxMin>0&&latestElapsed-1e-9>maxMin*60_000)
-    return {action:'BLOCK',reason:'maximum_game_time_exceeded'};
+    return {action:'BLOCK',reason:'maximum_game_time_exceeded',...(scheduled?{revisableSchedule:true}:{})};
   return {action:'ALLOW',
     reason:scheduled?'scheduled_live_reference_entry_window':bounded?'bounded_sporting_start_entry_window':'confirmed_entry_window',
     startEvidence:scheduled?'matched_milestone_schedule_live_reference_estimate':bounded?'bounded_provider_status_transition':'explicit_actual_start',
     actualKickoffProven:proven,scheduledStartIsEstimate:scheduled};
 }
 
+const needsClockRefresh=decision=>['live_start_unknown','sporting_evidence_stale_or_unverified'].includes(decision?.reason)
+  ||decision?.revisableSchedule===true;
 const quotedNow=(quote)=>Number(quote?.quoteAtMs||quote?.updatedAtMs||quote?.quoteObservation?.observedAtMs||0);
 function deny(reason){return {ok:false,reason};}
+const parentRefusal=error=>{const code=String(error?.message||error);return /^r(?:17|45|46|47|50)_[a-z0-9_]{1,94}$/.test(code)?code:'r46_parent_verification_unavailable';};
 
 export class GoldenSaintRuntime {
   constructor(engine){
@@ -86,25 +98,29 @@ export class GoldenSaintRuntime {
     // A full bounded execution queue must not require a NEW market tick to
     // reconsider a still-valid authoritative WATCH after a slot frees.
     this.capacityWaitTickers=new Set();this.lastLiveAdmissionWakeAtMs=0;
+    this.lastObservedAdmissionReady=false;this.lastAdmissionEvidenceAtMs=0;this.lastAdmissionMeasuredAtMs=0;
     this.executionRunning=0;this.executionGeneration=0;
     this.clockRefreshPromises=new Map();this.clockRefreshMemo=new Map();
     // Clock-only work never occupies the two capital workers. Each event
     // owns one bounded retry record, independent of the number of Saints.
     this.clockWaits=new Map();this.clockRefreshRunning=0;
     this.clockWakeTimer=null;this.clockWakeAtMs=0;this.clockEvidenceVersions=new Map();
-    this.clockWaitEvidence=new Map();
+    this.clockWaitEvidence=new Map();this.parentDecisionEvidence=new Map();
     this.scopeKey=JSON.stringify(this.scope());
     this.tickerCohortStart=null;this.tickerCohortNext=null;
+    this.tickerCohortRefreshPhase=0;this.tickerCohortAccepted=false;
     this.tickerCohortAtMs=0;this.tickerCohortDirty=true;this.tickerCardSignature='';
     this.cardRevalidationCursor=null;this.cardRevalidationScope='';this.cardRevalidationComplete=false;
+    this.receiptRepairCursor=null;this.receiptRepairComplete=false;
     // The durable WATCHING record, not a second in-memory synthetic watch,
     // owns a qualified observation across temporary LIVE readiness gaps.
     // Revalidation below always uses the current authenticated MarketHub quote.
     this.pageCursor=null;this.recoveryCursor=null;this.forceFullPage=false;
-    this.lastFullPageAtMs=0;this.recoveryBusy=false;this.terminalProbing=false;
+    this.lastFullPageAtMs=0;this.sweepRetryAtMs=0;this.recoveryBusy=false;this.terminalProbing=false;
     this.terminalProbeAtMs=new Map();this.lastTerminalProbeAtMs=0;
     this.lastTerminalProofs=new Map();this.tickAgain=false;
     this.lastRecoverySweepAtMs=0;this.lastNoSeatSweepAtMs=0;this.lastResult=null;
+    this.lastSaintEvidenceSweepAtMs=0;this.saintEvidenceCursor=null;this.saintEvidenceBusy=false;
     this.stats={sweeps:0,opened:0,armed:0,denied:0,pending:0,
       recoveredAbandonedNoSeatClaims:0,terminalWatchesRetired:0,
       watchesRevalidated:0,watchRevalidationSkipped:0,clockProviderRefreshes:0,clockSharedRefreshes:0,
@@ -112,31 +128,100 @@ export class GoldenSaintRuntime {
       quoteDrivenPages:0,fullPages:0,terminalProbes:0,
       quotesPreserved:0,quoteQueueOverflow:0,executionQueued:0,
       executionCompleted:0,executionErrors:0,executionQueueFull:0,
-      quotePreparationRetries:0,clockNegativeResolutionsDeferred:0,lastError:null};
+      quotePreparationRetries:0,noSendRetriesScheduled:0,actualReservations:0,retriedReservations:0,
+      dispatchIntents:0,recordedBrokerSubmissions:0,ambiguousTransportOutcomes:0,
+      provenLocalNoSends:0,duplicateDispatchAttemptsPrevented:0,wakeCallbacks:0,
+      authenticatedSeatMetadataRepairs:0,receiptConflicts:0,restartProvenUnsentAttempts:0,
+      saintExitEvidenceRepairs:0,saintExitEvidenceRefusals:0,
+      clockNegativeResolutionsDeferred:0,clockUnusableRecoveryScheduled:0,lastError:null};
     // Bounded R17-specific eligibility evidence. The retired R16 entry
     // pipeline cannot establish LIVE/SIM parity for constellation attacks.
     this.decisionEvents=[];this.decisionKeys=new Set();this.decisionCounts={};
+    this.quoteAdmissionCounts={bySubreason:{},byPhase:{},byRequalificationFailure:{}};
+    this.continuityMetrics={};
+  }
+  continuityMetric(saint,mode,metric,{milliseconds=null,reason=null}={}){
+    // Fixed Saint/mode/stage domains bound memory independently of watch count.
+    try{
+      if(!ALL_SAINTS.includes(saint)||!['SIMULATION','LIVE'].includes(mode))return;
+      if(!['quoteToReservation','reservationToDispatchIntent','reservationToTransport',
+        'readinessRestoredToReservation','firstRefusal','localNoSend'].includes(metric))return;
+      const key=saint+':'+mode;
+      const group=this.continuityMetrics[key]??={};
+      if(reason){
+        const counts=group[metric]??={};
+        const label=/^[a-z][a-z0-9_]{1,119}$/.test(String(reason))?String(reason):'other';
+        const bounded=Object.hasOwn(counts,label)||Object.keys(counts).length<63?label:'other';
+        counts[bounded]=Number(counts[bounded]||0)+1;return;
+      }
+      if(!Number.isFinite(milliseconds)||milliseconds<0)return;
+      const h=group[metric]??={count:0,totalMs:0,maximumMs:0,
+        bins:Array(CONTINUITY_LATENCY_BOUNDS_MS.length+1).fill(0)};
+      h.count++;h.totalMs+=milliseconds;h.maximumMs=Math.max(h.maximumMs,milliseconds);
+      let bucket=CONTINUITY_LATENCY_BOUNDS_MS.findIndex(x=>milliseconds<=x);
+      if(bucket<0)bucket=CONTINUITY_LATENCY_BOUNDS_MS.length;
+      h.bins[bucket]++;
+    }catch{/* observation never participates in execution authority */}
   }
   noteDecision(stage,reason,watch,quote=null,details=null){
     // Diagnostic only. Every event is a sampled decision/evaluation, not an
     // independent opportunity or an authenticated broker receipt.
     try{
+      const subreason=QUOTE_SUBREASONS.has(details?.subreason)?details.subreason:null;
+      const refusalPhase=QUOTE_REFUSAL_PHASES.has(details?.refusalPhase)?details.refusalPhase:null;
+      const requalificationFailure=REQUALIFICATION_FAILURES.has(details?.requalificationFailure)?details.requalificationFailure:null;
       const observation=quote?.quoteObservation||{},key=JSON.stringify([
         watch?.authorizationId||'',String(stage||''),String(reason||''),
         String(observation.epoch||''),Number(observation.revision||0),
-        Number(quote?.quoteAtMs||quote?.updatedAtMs||0)]);
+        Number(quote?.quoteAtMs||quote?.updatedAtMs||0),subreason,refusalPhase,requalificationFailure]);
       if(this.decisionKeys.has(key))return;
+      try{if(watch?.parentEntryId){
+        const parentId=String(watch.parentEntryId).slice(0,200),atMs=Date.now();
+        let row=this.parentDecisionEvidence.get(parentId);
+        if(!row){row={parentEntryId:parentId,ticker:String(watch.ticker||'').slice(0,160),eventTicker:String(watch.eventTicker||'').slice(0,160),
+          closedAtMs:Number(watch.armedAtMs)||null,parentEntryCents:Number(watch.parentOriginalEntryPriceCents),
+          parentExitCents:Number(watch.stopPriceCents),firstAtMs:atMs,saints:{}};}
+        const saint=String(watch.saint||'');
+        if(saintRole(saint)){
+          const prior=row.saints[saint];
+          const progress=['strategy_qualified','queued_live_or_sim_execution','seat_reserved'].includes(String(reason));
+          const last=progress?prior?.lastProgress:prior?.lastRefusal;
+          if(!last||last.reason!==String(reason)||last.stage!==String(stage)||atMs-last.atMs>=30000){
+          const card=this.settings().goldenSaints?.[saint],clock=quote?this.regularClockQuote(quote).gameClockState:null;
+          const observationEvidence={atMs,stage:String(stage).slice(0,45),reason:String(reason).slice(0,100),
+            bid:quote?.yesBid??null,ask:quote?.yesAsk??null,marketStatus:quote?.status??null,marketResult:quote?.result??null,
+            bookInvalid:quote?.bookInvalid===true,quoteAtMs:Number(quote?.quoteAtMs||0)||null,
+            receivedAtMs:Number(observation.receivedAtMs)||null,clockPhase:clock?.phase??null,
+            clockReason:clock?.reason?String(clock.reason).slice(0,160):null,clockSourceAtMs:Number(clock?.sourceObservationAtMs)||null,
+            clockActualStartMs:Number(clock?.actualStartMs)||null,clockScheduledStartMs:Number(clock?.scheduledStartMs)||null,
+            clockBoundLowerMs:Number(clock?.boundedStartLowerMs)||null,clockBoundUpperMs:Number(clock?.boundedStartUpperMs)||null,
+            link:card?.linkEnabled===true,parentRiseCents:card?.parentEntryRiseCents??null,
+            minGameMinutes:this.settings().minGameMinutes,maxGameMinutes:this.settings().maxGameMinutes};
+          row.saints[saint]={...prior,first:prior?.first||observationEvidence,
+            ...(progress?{lastProgress:observationEvidence}:{firstRefusal:prior?.firstRefusal||observationEvidence,lastRefusal:observationEvidence})};
+          row.lastAtMs=atMs;this.parentDecisionEvidence.delete(parentId);this.parentDecisionEvidence.set(parentId,row);
+          while(this.parentDecisionEvidence.size>32)this.parentDecisionEvidence.delete(this.parentDecisionEvidence.keys().next().value);
+          }
+        }
+      }
+      }catch{/* bounded parent evidence must not suppress the original decision trace */}
       this.decisionKeys.add(key);
       const progress=['strategy_qualified','queued_live_or_sim_execution','seat_reserved'].includes(String(reason));
       const retryable=/wait|refresh|stale|missing|unavailable|retry|not_ready|busy|unqualified|price_band|rise_unmet|crash_rebound_or_ticks|qualification_expired|book_expired/.test(String(reason));
       this.recordFunnel({candidateId:watch?.authorizationId,parentEntryId:watch?.parentEntryId,
         eventTicker:watch?.eventTicker||quote?.eventTicker,ticker:watch?.ticker||quote?.ticker,
-        stage:'r17_'+String(stage||'stage'),status:progress?'progress':retryable?'wait':'refused',reason});
+        stage:'r17_'+String(stage||'stage'),status:progress?'progress':retryable?'wait':'refused',reason,
+        ...(subreason?{subreason}:{}),...(refusalPhase?{refusalPhase}:{}),
+        ...(requalificationFailure?{requalificationFailure}:{} )});
       if(this.decisionKeys.size>512)
         this.decisionKeys.delete(this.decisionKeys.values().next().value);
       const label=`${String(stage||'stage')}:${String(reason||'unknown')}`.slice(0,120);
       if(Object.keys(this.decisionCounts).length<64||Object.hasOwn(this.decisionCounts,label))
         this.decisionCounts[label]=Number(this.decisionCounts[label]||0)+1;
+      for(const [group,value] of [['bySubreason',subreason],['byPhase',refusalPhase],
+        ['byRequalificationFailure',requalificationFailure]]){
+        if(value)this.quoteAdmissionCounts[group][value]=Number(this.quoteAdmissionCounts[group][value]||0)+1;
+      }
       this.decisionEvents.push({atMs:Date.now(),stage:String(stage||'').slice(0,45),
         reason:String(reason||'').slice(0,100),saint:String(watch?.saint||'').slice(0,32),
         ticker:String(watch?.ticker||'').slice(0,160),
@@ -145,6 +230,8 @@ export class GoldenSaintRuntime {
         quoteAtMs:Number(quote?.quoteAtMs||quote?.updatedAtMs||0)||null,
         quoteEpoch:String(observation.epoch||'').slice(0,80),
         quoteRevision:Number(observation.revision||0),mode:this.scope().mode,
+        ...(subreason?{subreason}:{}),...(refusalPhase?{refusalPhase}:{}),
+        ...(requalificationFailure?{requalificationFailure}:{}),
         ...(details?{details}:{} )});
       if(this.decisionEvents.length>128)this.decisionEvents.shift();
     }catch{/* optional evidence may never block trading or protection */}
@@ -157,7 +244,13 @@ export class GoldenSaintRuntime {
     countingRule:'bounded deduplicated evaluation stages, NOT independent opportunities or fills',
     source:'R17 GoldenSaintRuntime',totalRetained:this.decisionEvents.length,
     byStageReason:{...this.decisionCounts},events:[...this.decisionEvents],
-    limitations:['process_local_since_restart','no_historical_card_at_decision','not_matched_sim_live_tape']};}
+    parentDecisionEvidence:{version:'R48-PARENT-DECISIONS-1',countingRule:'first and sampled last progress/refusal for 32 parents, current process/scope only; not complete history',rows:[...this.parentDecisionEvidence.values()]},
+    quoteAdmission:{version:'R41-QUOTE-ADMISSION-1',
+      countingRule:'bounded deduplicated evaluation stages, NOT independent opportunities or fills',
+      bySubreason:{...this.quoteAdmissionCounts.bySubreason},
+      byPhase:{...this.quoteAdmissionCounts.byPhase},
+      byRequalificationFailure:{...this.quoteAdmissionCounts.byRequalificationFailure}},
+    limitations:['process_local_since_restart','bounded_parent_card_context_not_complete_history','not_matched_sim_live_tape']};}
   settings(){return this.engine.settings;}
   scope(){return scopedSettings(this.settings());}
   // Preserve the strategy's price/revision tape while consulting the current
@@ -184,11 +277,14 @@ export class GoldenSaintRuntime {
       gameClockState:state||quote?.gameClockState,
       gameStartTimeMs:state?.confirmed===true?Number(state.actualStartMs)||null:null};
   }
-  regularClockDecision(quote,settings=this.settings(),now=Date.now()){
+  regularClockAssessment(quote,settings=this.settings(),now=Date.now()){
     const current=this.regularClockQuote(quote);
-    return current.gameClockIdentityMismatch
+    return {quote:current,decision:current.gameClockIdentityMismatch
       ?{action:'BLOCK',reason:'clock_event_identity_mismatch'}
-      :regularWindowDecision(current,settings,now);
+      :regularWindowDecision(current,settings,now)};
+  }
+  regularClockDecision(quote,settings=this.settings(),now=Date.now()){
+    return this.regularClockAssessment(quote,settings,now).decision;
   }
   // Only qualified REGULAR capital entries request official data. All gates
   // consume the same inexpensive snapshot contract; network/SQL work happens
@@ -196,18 +292,16 @@ export class GoldenSaintRuntime {
   async regularClockPreflight(quote){
     const scopeKey=JSON.stringify(this.scope()),generation=this.executionGeneration,now=Date.now();
     const applyCurrent=()=>{
-      const current=this.regularClockQuote(quote);
+      const {quote:current,decision}=this.regularClockAssessment(quote);
       if(current.gameClockState){
         quote.gameClockState=current.gameClockState;
         quote.gameStartTimeMs=current.gameStartTimeMs;
       }
-      return current.gameClockIdentityMismatch
-        ?{action:'BLOCK',reason:'clock_event_identity_mismatch'}
-        :regularWindowDecision(current,this.settings(),Date.now());
+      return decision;
     };
     let decision=applyCurrent();
     if(decision.action==='ALLOW'||!this.engine?.refreshGameClockForQuote
-      ||!['live_start_unknown','sporting_evidence_stale_or_unverified'].includes(decision.reason))
+      ||!needsClockRefresh(decision))
       return {decision,quote};
     const event=String(quote?.eventTicker||quote?.ticker||'');
     const key=JSON.stringify([scopeKey,event]);
@@ -238,7 +332,7 @@ export class GoldenSaintRuntime {
     }
     decision=applyCurrent();
     let retryMs=decision.action==='ALLOW'?0:
-      decision.reason==='live_start_unknown'?10000:2000;
+      decision.revisableSchedule?GAME_CLOCK_AUTHORITY.milestoneForceRefreshMinIntervalMs:decision.reason==='live_start_unknown'?10000:2000;
     const completedAt=Date.now(),nextDiscovery=Number(refreshed?.nextMilestoneDiscoveryAtMs||0);
     // Only the resolver's exact clean-negative cache can extend this retry.
     // Current authority was reapplied above; positive/stale/error paths retain
@@ -248,13 +342,24 @@ export class GoldenSaintRuntime {
       if(nextDiscovery-completedAt>retryMs)this.stats.clockNegativeResolutionsDeferred++;
       retryMs=Math.max(retryMs,nextDiscovery-completedAt);
     }
+    // The authority owns the backoff for an exact non-authorizing slow or
+    // delayed sporting response. Reusing this absolute deadline never renews
+    // provider timestamps or converts a denial into permission to trade.
+    const nextRecovery=Number(refreshed?.nextLiveRecoveryAtMs||0);
+    if(['live_start_unknown','sporting_evidence_stale_or_unverified'].includes(decision.reason)
+      &&Number.isFinite(nextRecovery)&&nextRecovery>0
+      &&nextRecovery<=completedAt+GAME_CLOCK_AUTHORITY.liveRecoveryMaximumDelayMs){
+      const boundedRetry=Math.max(1,nextRecovery-completedAt);
+      if(boundedRetry<retryMs)this.stats.clockUnusableRecoveryScheduled++;
+      retryMs=Math.min(retryMs,boundedRetry);
+    }
     const state=this.clockRefreshMemo.get(event)?.state||null;
     this.clockRefreshMemo.delete(event);
     this.clockRefreshMemo.set(event,{scopeKey,state,nextAtMs:completedAt+retryMs});
     if(this.clockRefreshMemo.size>512)this.clockRefreshMemo.delete(this.clockRefreshMemo.keys().next().value);
     return {decision,quote};
   }
-  async audit(event,fields){try{await this.engine.db.audit('info',`r17_${event}`,fields);}catch{}}
+  async audit(event,fields,level='info'){try{await this.engine.db.audit(level,`r17_${event}`,fields);}catch{}}
   onQuote(tickerOrQuote){
     this.resetScope();
     const quote=tickerOrQuote&&typeof tickerOrQuote==='object'?tickerOrQuote:null;
@@ -329,7 +434,9 @@ export class GoldenSaintRuntime {
   }
   async armAthena(parentId){
     const s=this.settings();if(!s||!parentId)return deny('r17_athena_arm_scope_invalid');
-    const result=await this.store.armAthena(parentId,s);
+    let result;
+    try{result=await this.store.armAthena(parentId,s);}
+    catch(error){this.stats.denied++;this.noteDecision('parent_loss',parentRefusal(error),{authorizationId:parentId,saint:'Athena Exclamation'});throw error;}
     this.recordArmedOutcome('athena',result);
     this.stats.armed+=Number(result?.created||0);
     if(result?.created){this.tickerCohortDirty=true;this.forceFullPage=true;this.requestTick();}
@@ -340,8 +447,11 @@ export class GoldenSaintRuntime {
     const s=this.settings();
     if(entry.systemName!==s.systemName||entry.ownerId!==s.ownerId||entry.mode!==s.mode
        ||Number(entry.shadowEpoch)!==Number(s.resetTimestampMs||0))return deny('r17_loss_scope_changed');
-    const result=await this.store.armCapitalLoss(entry.id,s);
+    let result;
+    try{result=await this.store.armCapitalLoss(entry.id,s);}
+    catch(error){this.stats.denied++;this.noteDecision('parent_loss',parentRefusal(error),{authorizationId:entry.id,saint:saintRole(entry.conceptName)?.name});throw error;}
     this.recordArmedOutcome('recovery',result,entry);
+    this.stats.armed+=Number(result?.created||0);
     if(result?.created){this.tickerCohortDirty=true;this.forceFullPage=true;this.requestTick();}
     return result;
   }
@@ -351,7 +461,7 @@ export class GoldenSaintRuntime {
       ticker:result.ticker||parent?.ticker};
     if(kind==='athena'){
       this.recordFunnel({...identity,candidateId:result.parentEntryId,
-        stage:'athena_stop_verified',status:'progress',reason:'native_shadow_hard_stop_verified'});
+        stage:'athena_stop_verified',status:'progress',reason:result.parentExecutionClass==='CAPITAL'?'native_athena_capital_net_loss_verified':'native_shadow_net_loss_verified'});
       for(const watch of result.watches||[])this.recordFunnel({...identity,
         candidateId:watch.authorizationId,parentEntryId:result.parentEntryId,
         stage:watch.created?'regular_watch_created':'regular_watch_existing',
@@ -399,15 +509,19 @@ export class GoldenSaintRuntime {
     this.quotePageBoundary.clear();
     this.quotePageFailed.clear();this.quoteTapeGap.clear();
     this.executionQueue.clear();this.capacityWaitTickers.clear();this.executionGeneration++;
+    this.lastObservedAdmissionReady=false;this.lastAdmissionEvidenceAtMs=0;this.lastAdmissionMeasuredAtMs=0;
     this.pageCursor=null;this.recoveryCursor=null;this.forceFullPage=true;
-    this.lastFullPageAtMs=0;this.lastRecoverySweepAtMs=0;this.lastNoSeatSweepAtMs=0;
+    this.lastFullPageAtMs=0;this.sweepRetryAtMs=0;this.lastRecoverySweepAtMs=0;this.lastNoSeatSweepAtMs=0;
+    this.lastSaintEvidenceSweepAtMs=0;this.saintEvidenceCursor=null;
     this.clockRefreshPromises.clear();this.clockRefreshMemo.clear();
-    this.clockWaits.clear();this.clockEvidenceVersions.clear();this.clockWaitEvidence.clear();
+    this.clockWaits.clear();this.clockEvidenceVersions.clear();this.clockWaitEvidence.clear();this.parentDecisionEvidence.clear();
     this.tickerCohortStart=null;this.tickerCohortNext=null;
+    this.tickerCohortRefreshPhase=0;this.tickerCohortAccepted=false;
     this.tickerCohortAtMs=0;this.tickerCohortDirty=true;this.tickerCardSignature='';
     this.cardRevalidationCursor=null;this.cardRevalidationScope='';this.cardRevalidationComplete=false;
+    this.receiptRepairCursor=null;this.receiptRepairComplete=false;
     this.terminalProbeAtMs.clear();this.lastTerminalProofs.clear();
-    this.engine.market?.setR17WatchTickers?.([]);
+    this.engine.market?.setR17WatchTickers?.([],{refreshPhase:0});
     if(this.started)this.requestTick();
     return true;
   }
@@ -422,7 +536,7 @@ export class GoldenSaintRuntime {
     if(this.wakeTimer)clearTimeout(this.wakeTimer);
     this.wakeAtMs=dueAt;
     this.wakeTimer=setTimeout(()=>{
-      this.wakeTimer=null;this.wakeAtMs=0;void this.tick();
+      this.wakeTimer=null;this.wakeAtMs=0;this.stats.wakeCallbacks++;void this.tick();
     },delay);
     this.wakeTimer.unref?.();
   }
@@ -436,6 +550,11 @@ export class GoldenSaintRuntime {
     // Coalesce changes from protection and account refresh into one prompt
     // reconsideration. Do not start a 250ms SQL polling loop while disarmed.
     const now=Date.now();
+    if(this.liveExecutionReady()!==true)return false;
+    if(!this.lastObservedAdmissionReady){
+      this.lastAdmissionEvidenceAtMs=Math.max(now,this.lastAdmissionEvidenceAtMs+1);
+      this.lastObservedAdmissionReady=true;
+    }
     if(now-this.lastLiveAdmissionWakeAtMs<1000)return false;
     this.lastLiveAdmissionWakeAtMs=now;
     if(!this.activeTickers.size)this.forceFullPage=true;
@@ -502,8 +621,7 @@ export class GoldenSaintRuntime {
     this.noteDecision('clock_wait',decision.reason,watch,quote);
     if(!event||!validScope(scope,this.scope()))return true;
     this.sampleClockWait(event,quote,decision.reason);
-    const retryable=['live_start_unknown','sporting_evidence_stale_or_unverified',
-      'minimum_game_time_wait'].includes(decision.reason);
+    const retryable=needsClockRefresh(decision)||decision.reason==='minimum_game_time_wait';
     if(!retryable){
       // FINAL, conflict and elapsed maximum are not periodic refresh jobs.
       // A meaningful authority/card/quote change still rechecks this row.
@@ -512,9 +630,11 @@ export class GoldenSaintRuntime {
       return true;
     }
     const now=Date.now(),scopeKey=JSON.stringify(scope),memo=this.clockRefreshMemo.get(event);
+    const refreshAt=Math.max(now,memo?.scopeKey===scopeKey?Number(memo.nextAtMs)||0:0);
     const dueAtMs=decision.reason==='minimum_game_time_wait'
-      ?Math.max(now,Number(decision.nextEligibleAtMs)||now)
-      :Math.max(now,memo?.scopeKey===scopeKey?Number(memo.nextAtMs)||0:0);
+      ?decision.revisableSchedule?Math.min(Math.max(now,Number(decision.nextEligibleAtMs)||now),refreshAt)
+        :Math.max(now,Number(decision.nextEligibleAtMs)||now)
+      :refreshAt;
     let wait=this.clockWaits.get(event);
     if(!wait){
       if(this.clockWaits.size>=R17_FEED_POLICY.clockWaitMaximumEvents){
@@ -596,8 +716,10 @@ export class GoldenSaintRuntime {
         if(decision.action==='ALLOW'){
           this.clockWaits.delete(event);this.wakeClockEvent(event,wait);
         }else if(decision.reason==='minimum_game_time_wait'){
-          wait.dueAtMs=Math.max(Date.now()+1,Number(decision.nextEligibleAtMs)||Date.now()+2000);
-        }else if(['live_start_unknown','sporting_evidence_stale_or_unverified'].includes(decision.reason)){
+          const eligible=Number(decision.nextEligibleAtMs)||Date.now()+2000;
+          const retry=Number(this.clockRefreshMemo.get(event)?.nextAtMs)||Date.now()+GAME_CLOCK_AUTHORITY.milestoneForceRefreshMinIntervalMs;
+          wait.dueAtMs=Math.max(Date.now()+1,decision.revisableSchedule?Math.min(eligible,retry):eligible);
+        }else if(needsClockRefresh(decision)){
           const memo=this.clockRefreshMemo.get(event);
           wait.dueAtMs=Math.max(Date.now()+1,Number(memo?.nextAtMs)||Date.now()+2000);
         }else this.clockWaits.delete(event);
@@ -671,15 +793,26 @@ export class GoldenSaintRuntime {
     if(!this.started||this.recoveryBusy||this.engine.shuttingDown||!this.engine.running)return;
     this.recoveryBusy=true;const scope=this.scope(),generation=this.executionGeneration;
     try{
-      await this.replayAbandonedNoSeatClaims(scope);
-      if(generation===this.executionGeneration&&validScope(scope,this.scope()))await this.replayMissedRecoveryArms(scope);
-      if(generation===this.executionGeneration&&validScope(scope,this.scope()))await this.revalidateChangedWatchCards(scope);
-    }catch(error){
-      this.stats.lastError=String(error?.message||error).slice(0,200);
-      void this.audit('recovery_lane_failure',{reason:this.stats.lastError});
+      // Each lane owns a bounded, separately validated transaction. A failed
+      // abandoned claim or metadata repair must not suppress a committed
+      // parent-loss replay (and vice versa). Never bypass the lane's guards.
+      const tasks=[['claim_recovery',()=>this.replayAbandonedNoSeatClaims(scope)],
+        ['loss_replay',()=>this.replayMissedRecoveryArms(scope)],
+        ['card_revalidation',()=>this.revalidateChangedWatchCards(scope)],
+        ['seat_metadata',()=>this.repairAuthenticatedSeatMetadata(scope)],
+        ['exit_evidence',()=>this.requestClosedSaintEvidenceRepair(scope,generation)]];
+      for(const [stage,run] of tasks){
+        if(!this.started||this.engine.shuttingDown||!this.engine.running
+          ||generation!==this.executionGeneration||!validScope(scope,this.scope()))break;
+        try{await run();}
+        catch(error){
+          this.stats.lastError=String(error?.message||error).slice(0,200);
+          void this.audit('recovery_lane_failure',{stage,reason:this.stats.lastError});
+        }
+      }
     }finally{this.recoveryBusy=false;}
   }
-  // Settings edits reconcile only zero-seat watches in the existing bounded
+  // Settings edits reconcile remaining logical seats in the existing bounded
   // recovery lane. An optional repair transaction cannot hold up quote pages,
   // execution-book work, or protective exits.
   async revalidateChangedWatchCards(scope){
@@ -701,10 +834,26 @@ export class GoldenSaintRuntime {
     this.stats.watchRevalidationSkipped+=Number(result?.skipped||0);
     if(Number(result?.revalidated)>0){
       this.tickerCohortDirty=true;this.forceFullPage=true;this.requestTick();
-      await this.audit('unseated_watch_cards_revalidated',{
+      await this.audit('eligible_watch_cards_revalidated',{
         revalidated:Number(result.revalidated),skipped:Number(result.skipped||0),
         resetEpoch:scope.resetEpoch,mode:scope.mode});
     }
+  }
+  async repairAuthenticatedSeatMetadata(scope){
+    if(this.receiptRepairComplete)return;
+    if(scope.mode!=='LIVE'){this.receiptRepairComplete=true;return;}
+    const generation=this.executionGeneration;
+    const result=await this.store.repairAuthenticatedReceiptSeats(scope,{
+      after:this.receiptRepairCursor,limit:40});
+    if(generation!==this.executionGeneration||!validScope(scope,this.scope())||!result?.ok)return;
+    this.receiptRepairCursor=result.nextCursor||null;
+    this.receiptRepairComplete=result.morePossible!==true;
+    this.stats.authenticatedSeatMetadataRepairs+=Number(result.repaired||0);
+    this.stats.receiptConflicts+=Number(result.conflicts||0);
+    if(result.repaired||result.conflicts)await this.audit('authenticated_seat_metadata_repaired',{
+      examined:Number(result.examined||0),repaired:Number(result.repaired||0),
+      conflicts:Number(result.conflicts||0),historicalFinancialFieldsUnchanged:true},
+      result.conflicts?'error':'info');
   }
   /** At most four global low-priority REST market checks per minute, only for WATCHING
    * tickers lacking any quote. No probe is awaited in the LIVE price loop.
@@ -712,7 +861,9 @@ export class GoldenSaintRuntime {
    * watch tombstone; missing/failed REST is never treated as terminal.
    */
   requestTerminalProbe(scope,ticker){
-    if(!this.started||this.terminalProbing||!validScope(scope,this.scope()))return;
+    if(!this.started||this.terminalProbing||!validScope(scope,this.scope())
+      ||this.engine.market?.priorityRestPending?.has(ticker))return;
+    const requestRevision=this.engine.market?.quoteRevision??null;
     const generation=this.executionGeneration,now=Date.now(),last=Number(this.terminalProbeAtMs.get(ticker)||0);
     if(now-last<R17_FEED_POLICY.terminalProbeIntervalMs
       ||now-this.lastTerminalProbeAtMs<15_000)return;
@@ -737,7 +888,7 @@ export class GoldenSaintRuntime {
         quoteObservation:{source:'BROKER_REST',epoch:String(this.engine.market?.quoteEpoch||'')}};
       const proof=terminalR17MarketEvidence(ticker,brokerQuote);
       if(proof)await this.retireTerminalTicker(scope,ticker,proof);
-      else if(String(quote.status||'').toLowerCase()==='active')this.engine.market?.seed?.(quote);
+      else if(String(quote.status||'').toLowerCase()==='active')this.engine.market?.seed?.(quote,{requestRevision,strictRequestRevision:true,emit:true});
       this.stats.terminalProbes++;
     }).catch(error=>{void this.audit('terminal_probe_failed',{reason:String(error?.message||error).slice(0,110)});})
       .finally(()=>{this.terminalProbing=false;});
@@ -753,7 +904,7 @@ export class GoldenSaintRuntime {
     if(this.lastTerminalProofs.size>256)this.lastTerminalProofs.delete(this.lastTerminalProofs.keys().next().value);
     this.watchInterest.delete(ticker);this.activeTickers.delete(ticker);
     this.tickerCohortDirty=true;
-    this.engine.market?.setR17WatchTickers?.([...this.activeTickers]);
+    this.engine.market?.setR17WatchTickers?.([...this.activeTickers],{refreshPhase:this.tickerCohortRefreshPhase});
   }
   async replayAbandonedNoSeatClaims(scope){
     const generation=this.executionGeneration;
@@ -761,16 +912,48 @@ export class GoldenSaintRuntime {
     if(now-this.lastNoSeatSweepAtMs<10_000)return;
     if(typeof this.store.reclaimAbandonedNoSeatClaims!=='function')
       throw new Error('r17_native_claim_recovery_reader_required');
-    // An already reserved seat is a potentially sent broker intent; only
-    // PostgreSQL-proven NO-SEAT claims are ever eligible to reopen.
+    // Reclaim the abandoned parent claim, including partial progress.
+    // Durable possibly-sent attempts remain occupied and are never resent.
     const result=await this.store.reclaimAbandonedNoSeatClaims(scope,
       {minAgeMs:45000,limit:16,now});
     if(generation!==this.executionGeneration||!validScope(scope,this.scope()))return;
     this.lastNoSeatSweepAtMs=Date.now();
     this.stats.recoveredAbandonedNoSeatClaims+=Number(result.recovered||0);
+    this.stats.restartProvenUnsentAttempts+=Number(result.provenNoSends||0);
     if(result.recovered){this.cardRevalidationComplete=false;this.cardRevalidationCursor=null;}
-    if(result.recovered)await this.audit('abandoned_no_seat_claim_reopened',
+    if(result.recovered)await this.audit('abandoned_partial_claim_reconciled',
       {count:result.recovered,ownerScope:scope.mode});
+  }
+  // Historical evidence repair is independently throttled. No broker read
+  // can hold up a quote page, protection task, or the 10-second loss replay.
+  requestClosedSaintEvidenceRepair(scope,generation){
+    if(scope.mode!=='LIVE'||this.saintEvidenceBusy||!this.started||!this.engine.running||this.engine.shuttingDown
+      ||Date.now()-this.lastSaintEvidenceSweepAtMs<60_000||typeof this.store.closedSaintEvidencePage!=='function'
+      ||typeof this.engine.profitGuard?.recoverHistoricalExitFill!=='function')return;
+    this.saintEvidenceBusy=true;this.lastSaintEvidenceSweepAtMs=Date.now();
+    const revision=this.engine.runtimeSettingsSafetyRevision,broker=this.engine.kalshi;
+    const current=()=>this.started&&this.engine.running&&!this.engine.shuttingDown&&generation===this.executionGeneration
+      &&validScope(scope,this.scope())&&revision===this.engine.runtimeSettingsSafetyRevision&&broker===this.engine.kalshi;
+    const assertCurrent=()=>{if(!current())throw Error('r46_saint_evidence_scope_changed');};
+    void Promise.resolve().then(async()=>{
+      const page=await this.store.closedSaintEvidencePage(scope,{after:this.saintEvidenceCursor,limit:24});
+      assertCurrent();let attempted=false;
+      for(const entry of page){
+        assertCurrent();this.saintEvidenceCursor=entry.id;
+        const proof=verifyLiveRecoveryParentExit(entry);
+        if(proof.ok||proof.reason!=='r46_saint_exit_evidence_incomplete'||entry.exitClientOrderId)continue;
+        attempted=true;
+        const result=await this.engine.profitGuard.recoverHistoricalExitFill(entry,{
+          auditContext:'r46_closed_saint_evidence',evidenceOnly:true,assertAccountRecoveryAuthority:assertCurrent});
+        assertCurrent();
+        if(result?.recovered){this.stats.saintExitEvidenceRepairs++;this.lastRecoverySweepAtMs=0;
+          this.noteDecision('parent_evidence','r46_saint_exit_evidence_recovered',{authorizationId:entry.id,saint:saintRole(entry.conceptName)?.name});}
+        else{this.stats.saintExitEvidenceRefusals++;this.noteDecision('parent_evidence',parentRefusal(result?.reason),{authorizationId:entry.id,saint:saintRole(entry.conceptName)?.name});}
+        break; // At most one complete broker-history repair per minute/clone.
+      }
+      if(!attempted&&page.length<24)this.saintEvidenceCursor=null;
+    }).catch(error=>{if(current())this.noteDecision('parent_evidence',parentRefusal(error),{});})
+      .finally(()=>{this.saintEvidenceBusy=false;});
   }
   async replayMissedRecoveryArms(scope){
     const generation=this.executionGeneration;
@@ -789,9 +972,9 @@ export class GoldenSaintRuntime {
     for(const entryId of ids){
       if(generation!==this.executionGeneration||!validScope(scope,this.scope())||!this.started||this.engine.shuttingDown)break;
       try{const saved=await this.store.armCapitalLoss(entryId,this.settings());
-        this.recordArmedOutcome('recovery',saved);
-        if(saved?.created){this.stats.armed++;this.tickerCohortDirty=true;this.forceFullPage=true;this.requestTick();}}
-      catch(error){this.stats.denied++;await this.audit('recovery_replay_denied',
+        this.recordArmedOutcome(saved?.watches?'athena':'recovery',saved);
+        if(saved?.created){this.stats.armed+=saved?.watches?Number(saved.created):1;this.tickerCohortDirty=true;this.forceFullPage=true;this.requestTick();}}
+      catch(error){this.stats.denied++;this.noteDecision('parent_loss_replay',parentRefusal(error),{authorizationId:entryId});await this.audit('recovery_replay_denied',
         {parentId:entryId,reason:String(error?.message||error).slice(0,160)});}
     }
   }
@@ -811,18 +994,23 @@ export class GoldenSaintRuntime {
     if(typeof this.store.tickerPage!=='function')throw new Error('r17_native_ticker_discovery_required');
     const anchor=rotate?this.tickerCohortNext:this.tickerCohortStart;
     const maximum=R17_FEED_POLICY.maximumWatchedTickers;
-    const first=await this.store.tickerPage(scope,{after:anchor,limit:maximum,enabledFingerprints});
-    if(generation!==this.executionGeneration||!validScope(scope,this.scope())||!this.started)return;
-    this.stats.tickerDiscoveryPages++;
-    let tickers=first.tickers||[],next=first.nextCursor||null;
-    // Fill a tail cohort from the beginning, preserving fair cursor progress.
-    // Membership stays <=48 even with millions of underlying watch rows.
-    if(anchor!==null&&tickers.length<maximum){
-      const wrapped=await this.store.tickerPage(scope,
-        {after:null,limit:maximum-tickers.length,enabledFingerprints});
+    // Consume only the dirty signal owned by this read. A parent close may
+    // commit a new watch while SQL is outstanding; its wake must survive
+    // this older membership snapshot, including an empty result.
+    this.tickerCohortDirty=false;
+    let tickers,next;
+    try{
+      const first=await this.store.tickerPage(scope,{after:anchor,limit:maximum,enabledFingerprints});
       if(generation!==this.executionGeneration||!validScope(scope,this.scope())||!this.started)return;
       this.stats.tickerDiscoveryPages++;
-      tickers=[...new Set([...tickers,...wrapped.tickers])];next=wrapped.nextCursor||null;
+      tickers=first.tickers||[];next=first.nextCursor||null;
+      // Retain the native page boundary, including a short final cohort.
+      // Mixing its tail with a second head read shifts page positions on each
+      // lap and can repeatedly strand the same optional quote-recovery jobs.
+      // The following accepted rotation starts a new traversal at the head.
+    }catch(error){
+      if(generation===this.executionGeneration&&validScope(scope,this.scope()))this.tickerCohortDirty=true;
+      throw error;
     }
     const selected=new Set(tickers.slice(0,maximum));
     const tapeUniverse=new Set([...this.quoteSamples.keys(),...selected]);
@@ -830,17 +1018,29 @@ export class GoldenSaintRuntime {
       // Drain already accepted revisions before rotating into more tickers.
       // Never discard an unread trend merely because a subscription rotated.
       for(const ticker of this.quoteSamples.keys())this.pendingQuoteTickers.add(ticker);
-      this.tickerCohortAtMs=now;this.tickerCohortDirty=false;this.tickerCardSignature=signature;
+      this.tickerCohortAtMs=now;this.tickerCardSignature=signature;
       this.stats.lastError='r17_ticker_rotation_waiting_for_quote_tape';
       return;
     }
+    // Five is coprime to the 48-ticker cohort bound. Rotate tied optional
+    // recovery priority across complete native traversals without retaining
+    // an unbounded history. A dirty reread or rejected cohort cannot spend
+    // this phase: only a successfully accepted return to the head advances it.
+    if(rotate&&anchor===null&&this.tickerCohortAccepted)
+      this.tickerCohortRefreshPhase=(this.tickerCohortRefreshPhase+5)%maximum;
+    // Parent-close dirty reads refresh membership, not the rotation clock.
+    // Repeated closes inside thirty seconds must not indefinitely postpone
+    // the next native page. Tape-pressure rejection above retains its own
+    // intentional bounded retry interval without spending cursor or phase.
+    if(rotate||!this.tickerCohortAccepted)this.tickerCohortAtMs=now;
+    this.tickerCohortAccepted=true;
     this.tickerCohortStart=anchor;this.tickerCohortNext=next;
-    this.tickerCohortAtMs=now;this.tickerCohortDirty=false;this.tickerCardSignature=signature;
+    this.tickerCardSignature=signature;
     for(const ticker of selected)if(!this.activeTickers.has(ticker))this.pendingQuoteTickers.add(ticker);
     // Replace membership only after authoritative scoped discovery completes.
     // Partial 500-watch pages and quote silence are not removal evidence.
     this.activeTickers=selected;this.watchInterest=new Map([...selected].map(ticker=>[ticker,now]));
-    this.engine.market?.setR17WatchTickers?.([...selected]);
+    this.engine.market?.setR17WatchTickers?.([...selected],{refreshPhase:this.tickerCohortRefreshPhase});
     this.drainClockWaits();
   }
   pruneConsumedQuoteState(){
@@ -856,6 +1056,14 @@ export class GoldenSaintRuntime {
     if(this.busy){this.tickAgain=true;return;}
     const settings=this.settings(),scope=scopedSettings(settings),generation=this.executionGeneration;
     if(settings.engineActive!==true||!['LIVE','SIMULATION'].includes(scope.mode))return;
+    // Native discovery/full-page failures retain their pending work, but a
+    // failed SQL connection must not turn a retained wake into a zero-delay
+    // query/audit loop. Quotes and parent closes keep their original evidence
+    // while the existing per-page retry interval bounds this failed sweep.
+    if(Date.now()<this.sweepRetryAtMs){
+      this.requestQuotePageAfter(this.sweepRetryAtMs-Date.now());return;
+    }
+    this.sweepRetryAtMs=0;
     this.busy=true;
     // Track attempted quote pages outside the try block: a failed PostgreSQL
     // read must not erase the pending ticker that triggered it.
@@ -880,12 +1088,14 @@ export class GoldenSaintRuntime {
       let quoteDriven=false,completedTickers=new Set(),earliestCooldown=Infinity;
       if(fullDue){
         const cursorBefore=this.pageCursor;
-        watches=await this.store.page(scope,
-          {limit:500,after:cursorBefore,enabledFingerprints});
+        this.forceFullPage=false;
+        try{watches=await this.store.page(scope,
+          {limit:500,after:cursorBefore,enabledFingerprints});}
+        catch(error){this.forceFullPage=true;throw error;}
         if(generation!==this.executionGeneration||!this.started||!validScope(scope,this.scope()))return;
         this.pageCursor=watches.length===500?watches[watches.length-1].authorizationId:null;
         completeScopePage=!cursorBefore&&watches.length<500;
-        this.lastFullPageAtMs=Date.now();this.forceFullPage=false;this.stats.fullPages++;
+        this.lastFullPageAtMs=Date.now();this.stats.fullPages++;
       }else{
         // Per-ticker 250ms SQL cooldown. A new quote remains in memory until
         // its next fair read; duplicates do not cause 12 identical SQL reads.
@@ -960,6 +1170,14 @@ export class GoldenSaintRuntime {
         }
         const q=this.engine.market.getQuote?.(w.ticker)
           ||this.quoteSamples.get(w.ticker)?.at(-1)||null;
+        // Missing, pre-parent and expired quotes all need a real observation.
+        // Queue before the missing-quote return so quiet/restarted cohorts
+        // share the same bounded fair broker-read lane. Never mint a newer
+        // timestamp or alter the recorded parent arm time.
+        if(this.activeTickers.has(w.ticker)&&r17WatchQuoteNeedsRefresh(q,{
+          armedAtMs:w.armedAtMs,liveEpoch:this.engine.market.quoteEpoch,now:Date.now()}))
+          this.engine.market.schedulePriorityMarketRecovery?.([w.ticker],this.engine.market.quoteRevision,
+            {requireFresh:true,armedAtMs:w.armedAtMs});
         if(!q){
           this.noteDecision('quote','market_snapshot_missing',w);
           this.requestTerminalProbe(scope,w.ticker);continue;
@@ -1086,6 +1304,8 @@ export class GoldenSaintRuntime {
       this.pruneConsumedQuoteState();
       this.stats.sweeps++;
     }catch(error){
+      if(generation===this.executionGeneration&&validScope(scope,this.scope()))
+        this.sweepRetryAtMs=Date.now()+R17_FEED_POLICY.quoteDrivenPageMinimumIntervalMs;
       this.stats.lastError=String(error?.message||error).slice(0,200);
       this.stats.denied++;void this.audit('sweep_failure',{reason:this.stats.lastError});
       for(const ticker of selectedTickerReads){
@@ -1098,12 +1318,15 @@ export class GoldenSaintRuntime {
       }
     }finally{
       this.busy=false;
-      if(this.tickAgain||this.pendingQuoteTickers.size){
+      if(this.sweepRetryAtMs>Date.now()){
+        this.tickAgain=false;
+        this.requestQuotePageAfter(this.sweepRetryAtMs-Date.now());
+      }else if(this.tickAgain||this.pendingQuoteTickers.size){
         this.tickAgain=false;
         const now=Date.now();
         const anyReady=[...this.pendingQuoteTickers].some(t=>
           now-Number(this.quotePageLastAtMs.get(t)||0)>=R17_FEED_POLICY.quoteDrivenPageMinimumIntervalMs);
-        if(anyReady)this.requestTick();
+        if(anyReady||this.forceFullPage||this.tickerCohortDirty)this.requestTick();
         else if(this.pendingQuoteTickers.size){
           const delay=Math.min(...[...this.pendingQuoteTickers].map(t=>
             Math.max(1,R17_FEED_POLICY.quoteDrivenPageMinimumIntervalMs-
@@ -1117,8 +1340,10 @@ export class GoldenSaintRuntime {
   // narrowly scoped, source-authoritative qualified-admission decision on
   // production SagittariusEngine instances.
   liveExecutionReady(){
-    return typeof this.engine.isGoldSaintLiveReady==='function'
+    const ready=typeof this.engine.isGoldSaintLiveReady==='function'
       ?this.engine.isGoldSaintLiveReady():this.engine.isLiveReady()===true;
+    if(ready!==true)this.lastObservedAdmissionReady=false;
+    return ready===true;
   }
   async releaseUnseatedClaim(scope,claim){
     const result=await this.store.releaseClaimNoSend(scope,claim.authorizationId,claim.revision).catch(()=>null);
@@ -1128,12 +1353,29 @@ export class GoldenSaintRuntime {
     }
     return result;
   }
-  async prepareClaimedSeat(claim,card,{scope,seat,readReady}){
+  resumeEligibleClaim(claim,result,readReady,allowTimedWake=true){
+    if(!result?.ok)return;
+    const current=this.settings().goldenSaints?.[claim.saint];
+    if(current&&r17CardFingerprint(current)!==claim.cardFingerprint){
+      this.cardRevalidationComplete=false;this.cardRevalidationCursor=null;
+    }
+    if(!(Number(result.remainingEligible)>0))return;
+    this.tickerCohortDirty=true;
+    // A no-send burst owns one existing coalesced wake. A deferred seat waits
+    // for meaningful new evidence in the repository, and admission loss uses
+    // the existing readiness-restored callback instead of a SQL polling loop.
+    if(allowTimedWake&&result.retryScheduled&&readReady()){
+      this.pendingQuoteTickers.add(claim.ticker);
+      this.requestQuotePageAfter(Math.max(250,Number(result.retryNotBeforeMs||0)-Date.now()));
+    }
+  }
+  async prepareClaimedSeat(claim,card,{scope,seat,attemptNo=0,readReady}){
     const startedAtMs=Date.now();
     const retryDeadlineMs=startedAtMs+ENTRY_REQUALIFICATION_MAX_ELAPSED_MS;
     let originalLimit=null,originalQuoteAtMs=0,bookMs=0,clockMs=0,claimMs=0;
-    const details=(quote,plan,subreason=null)=>({
-      subreason,originalQuoteAtMs,signalQuoteAtMs:quotedNow(quote),
+    let refusalPhase='before_async_preparation';
+    const details=(quote,plan,subreason=null,requalificationFailure=null)=>({
+      subreason,refusalPhase,requalificationFailure,originalQuoteAtMs,signalQuoteAtMs:quotedNow(quote),
       signalAgeMs:Date.now()-quotedNow(quote),bidCents:Number(quote?.yesBid),
       askCents:Number(quote?.yesAsk),spreadCents:Number(quote?.yesAsk)-Number(quote?.yesBid),
       maximumSpreadCents:Number(card.maxSpreadCents),
@@ -1143,44 +1385,90 @@ export class GoldenSaintRuntime {
       claimRevision:Number(claim?.revision||0),executionGeneration:this.executionGeneration,
       eventTicker:String(claim?.eventTicker||'').slice(0,160),seat,
     });
-    const fail=(reason,quote=null,plan=null,subreason=null)=>
-      ({ok:false,reason,claim,quote,details:details(quote,plan,subreason)});
+    const fail=(reason,quote=null,plan=null,subreason=null,requalificationFailure=null)=>
+      ({ok:false,reason,claim,quote,details:details(quote,plan,subreason,requalificationFailure)});
     // The only second pass is before reservation and before any broker send.
     // A new authentic observation must requalify through the same card oracle;
     // the first pass's price limit can only stay fixed or become stricter.
     for(let attempt=0;attempt<2;attempt++){
+      refusalPhase=attempt?'authentic_requalification':'before_async_preparation';
       if(!readReady())return fail('r17_current_scope_or_actual_live_authority_changed');
-      if(attempt&&Date.now()>retryDeadlineMs)return fail('r17_preparation_retry_deadline_exceeded');
+      if(attempt&&Date.now()>retryDeadlineMs)return fail('r17_preparation_retry_deadline_exceeded',null,null,null,'deadline_exceeded');
       const currentCard=this.settings().goldenSaints?.[claim.saint];
       if(currentCard&&r17CardFingerprint(currentCard)!==claim.cardFingerprint)
         return fail('r17_watch_or_card_invalid');
-      const latest=this.engine.market.getQuote?.(claim.ticker);
+      let latest=this.engine.market.getQuote?.(claim.ticker);
       if(!latest||String(latest.eventTicker||latest.ticker)!==claim.eventTicker)
         return fail('r17_current_market_identity_unavailable');
+      // R49.1: resolve sporting evidence before obtaining the executable book.
+      // A delayed clock lookup must not consume a previously obtained book's
+      // five-second lifetime. Preserve the ORIGINAL price ceiling across the
+      // wait and use only a genuine, current market observation afterward.
+      if(originalLimit===null){
+        originalLimit=Number(latest.yesAsk);originalQuoteAtMs=quotedNow(latest);
+        if(!Number.isFinite(originalLimit)||originalLimit<=0||originalLimit>=100)
+          return fail('r17_card_or_market_signal_no_longer_qualified',latest,null,'invalid_bid_ask');
+      }
+      if(claim.role==='REGULAR'){
+        const at=Date.now(),clock=await this.regularClockPreflight({...latest});clockMs+=Date.now()-at;
+        if(!readReady())return fail('r17_current_scope_or_actual_live_authority_changed');
+        if(clock.decision.action!=='ALLOW')return fail('r17_'+clock.decision.reason,latest);
+        latest=this.engine.market.getQuote?.(claim.ticker);
+        if(!latest||String(latest.eventTicker||latest.ticker)!==claim.eventTicker)
+          return fail('r17_current_market_identity_unavailable');
+      }
       const quote=stampLiveEpoch({...latest},String(this.engine.market.quoteEpoch||''));
-      if(originalLimit===null){originalLimit=Number(quote.yesAsk);originalQuoteAtMs=quotedNow(quote);}
       if(Number(quote.yesAsk)>originalLimit+1e-9)
-        return fail('r17_requalification_original_price_limit_exceeded',quote);
-      const evaluation=r17SignalUsingOriginalStarlight({watch:claim,quote,
-        card,now:Date.now(),advance:false,liveEpoch:this.engine.market.quoteEpoch||''});
+        return fail('r17_requalification_original_price_limit_exceeded',quote,null,null,'original_price_limit_exceeded');
+      const evaluation=card.linkEnabled===true
+        ?r17RequalifyLinkedObservation({watch:claim,quote,card,now:Date.now(),liveEpoch:this.engine.market.quoteEpoch||''})
+        :r17SignalUsingOriginalStarlight({watch:claim,quote,
+          card,now:Date.now(),advance:false,liveEpoch:this.engine.market.quoteEpoch||''});
       if(!evaluation.ok||!evaluation.signal?.qualified)
-        return fail('r17_card_or_market_signal_no_longer_qualified',quote);
+        return fail('r17_card_or_market_signal_no_longer_qualified',quote,null,
+          goldenSaintQuoteRefusal(quote,card,Date.now())?.subreason||null);
+      // The immutable qualified signal cannot pass the final constructor
+      // with impossible prices/spread. A later book response cannot repair
+      // that signal. Time checks stay at the original final boundary: time
+      // can advance here, and authentic expiry requalification must survive.
+      const earlyRefusal=goldenSaintQuoteRefusal(quote,card,Date.now());
+      if(earlyRefusal&&['invalid_bid_ask','actual_spread_exceeds_card'].includes(earlyRefusal.subreason))
+        return fail('r17_card_economics_'+earlyRefusal.reason,quote,null,earlyRefusal.subreason);
       const requested=Math.max(1,Math.floor(card.stakeCents/Math.max(1,Number(quote.yesAsk))));
       let at=Date.now();
-      const plan=await this.engine.strategy.prepareEntryExecution(quote,requested).catch(()=>null);
+      let plan=await this.engine.strategy.prepareEntryExecution(quote,requested).catch(()=>null);
       bookMs+=Date.now()-at;
+      refusalPhase='after_async_preparation';
       if(!readReady())return fail('r17_current_scope_or_actual_live_authority_changed',quote,plan);
       if(!plan||Number(plan.count)<=0||Number(plan.count)>requested)
         return fail('r17_authentic_executable_book_unavailable',quote,plan);
+      if(scope.mode==='SIMULATION'){
+        try{
+          const obs=simLiquidityObservation({book:plan.executionEvidence.book,side:'BUY',limitCents:Number(quote.yesAsk),
+            requestedCount:Number(plan.count),observedAtMs:plan.verifiedBookAtMs});
+          const depth=await this.store.previewSimLiquidity(scope,claim.ticker,obs,{wholeContracts:true});
+          if(!depth.ok||!(depth.exec.filled>0))return fail('r17_sim_depth_exhausted',quote,plan,depth.reason||'sim_depth_exhausted');
+          const x=depth.exec;
+          plan={...plan,count:x.filled,averagePriceCents:x.avgCents,bestAskCents:x.bestCents,
+            executionEvidence:{...plan.executionEvidence,consumedLevels:x.consumedLevels}};
+        }catch(error){return fail('r17_sim_depth_unavailable',quote,plan);}
+        if(!readReady())return fail('r17_current_scope_or_actual_live_authority_changed',quote,plan);
+      }
       if(!plan.freshMarket||String(plan.freshMarket.status||'').toLowerCase()!=='active'
         ||plan.freshMarket.result||plan.freshMarket.bookInvalid===true
         ||Number(plan.freshMarket.yesAsk)>Number(quote.yesAsk)+1e-9
         ||String(plan.freshMarket.ticker)!==claim.ticker)
         return fail('r17_executable_book_market_or_price_invalid',quote,plan);
       if(claim.role==='REGULAR'){
-        at=Date.now();const clock=await this.regularClockPreflight(quote);clockMs+=Date.now()-at;
-        if(!readReady())return fail('r17_current_scope_or_actual_live_authority_changed',quote,plan);
-        if(clock.decision.action!=='ALLOW')return fail('r17_'+clock.decision.reason,quote,plan);
+        // No provider wait while holding a prepared market book. The latest
+        // same-event evidence is checked synchronously; a denied claim returns
+        // to the existing clock-only lane after its native release.
+        const {decision,quote:authority}=this.regularClockAssessment(quote);
+        if(decision.action!=='ALLOW')return fail('r17_'+decision.reason,quote,plan);
+        // Copy only the authority fields actually evaluated, never the price
+        // tape, quote revision or the provider's observation timestamps.
+        quote.gameClockState=authority.gameClockState;
+        quote.gameStartTimeMs=authority.gameStartTimeMs;
       }
       const obs=quote.quoteObservation||{};
       const advanced=quotedNow(quote)!==Number(claim.lastQuoteAtMs)
@@ -1192,23 +1480,23 @@ export class GoldenSaintRuntime {
       if(advanced){
         if(!(Number(obs.revision)>0)||!(Number(obs.receivedAtMs)>0)||!obs.epoch)
           return fail('r17_observation_timestamp_drift',quote,plan);
-        const changed={...claim,lastQuoteAtMs:quotedNow(quote),
+        const changed={...(card.linkEnabled===true?evaluation.signal:claim),lastQuoteAtMs:quotedNow(quote),
           lastQuoteReceivedAtMs:Number(obs.receivedAtMs),lastQuoteRevision:Number(obs.revision),
           lastQuoteEpoch:String(obs.epoch),lastBidCents:Number(quote.yesBid),lastAskCents:Number(quote.yesAsk)};
         if(typeof this.store.refreshClaimedObservation==='function'){
           at=Date.now();
-          try{claim=await this.store.refreshClaimedObservation(changed,claim.revision);}
+          try{claim=await this.store.refreshClaimedObservation(changed,claim.revision,{quote});}
           catch{return fail('r17_observation_timestamp_drift',quote,plan);}
           claimMs+=Date.now()-at;
         }else claim=changed;
         if(!readReady())return fail('r17_current_scope_or_actual_live_authority_changed',quote,plan);
       }
-      const eid=r17ScopedId('ENTRY',scope,claim.parentEntryId,claim.saint,seat);
+      const eid=r17ScopedId('ENTRY',scope,claim.parentEntryId,claim.saint,seat,attemptNo);
       const clientOrderId=scope.mode==='LIVE'?this.engine.kalshi.buildClientOrderId(scope.ownerId,eid,'entry'):null;
       if(attempt&&Date.now()>retryDeadlineMs)
-        return fail('r17_preparation_retry_deadline_exceeded',quote,plan);
+        return fail('r17_preparation_retry_deadline_exceeded',quote,plan,null,'deadline_exceeded');
       const candidate=createGoldenSaintCapitalEntry({watch:claim,card,settings:this.settings(),
-        quote,execution:plan,seat,clientOrderId});
+        quote,execution:plan,seat,attemptNo,clientOrderId,feeEvidence:this.engine.kalshi?.capitalFeeEvidence?.(quote)||null});
       if(candidate.ok){
         if(attempt)this.noteDecision('execution_retry','r40_preparation_quote_requalified',claim,quote,details(quote,plan));
         return {ok:true,claim,quote,plan,candidate};
@@ -1219,20 +1507,44 @@ export class GoldenSaintRuntime {
         const newObservation=String(freshObs.epoch||'')===String(obs.epoch||'')
           &&Number(freshObs.revision)>Number(obs.revision||0)
           &&quotedNow(next)>=quotedNow(quote);
-        const eligible=newObservation&&Number(next?.yesAsk)<=originalLimit+1e-9
-          &&!goldenSaintQuoteRefusal(next,card,Date.now())
-          &&r17SignalUsingOriginalStarlight({watch:claim,quote:next,card,now:Date.now(),
-            advance:false,liveEpoch:this.engine.market.quoteEpoch||''}).signal?.qualified===true;
-        if(eligible&&readReady()&&Date.now()<=retryDeadlineMs){
+        const failure=!next?'quote_unavailable':
+          String(freshObs.epoch||'')!==String(obs.epoch||'')?'stream_epoch_changed':
+          !newObservation?'new_observation_required':
+          !(Number(next.yesAsk)<=originalLimit+1e-9)?'original_price_limit_exceeded':
+          goldenSaintQuoteRefusal(next,card,Date.now())?'fresh_quote_invalid':
+          (card.linkEnabled===true
+            ?r17RequalifyLinkedObservation({watch:claim,quote:next,card,now:Date.now(),liveEpoch:this.engine.market.quoteEpoch||''})
+            :r17SignalUsingOriginalStarlight({watch:claim,quote:next,card,now:Date.now(),
+              advance:false,liveEpoch:this.engine.market.quoteEpoch||''})).signal?.qualified!==true?'same_card_signal_unqualified':
+          !readReady()?'authority_changed':Date.now()>retryDeadlineMs?'deadline_exceeded':null;
+        if(!failure){
           this.stats.quotePreparationRetries++;
           this.noteDecision('execution_retry','r40_preparation_quote_expired_before_reservation',
             claim,quote,details(quote,plan,candidate.subreason));
           continue;
         }
+        return fail('r17_card_economics_'+candidate.reason,quote,plan,candidate.subreason,failure);
       }
-      return fail('r17_card_economics_'+candidate.reason,quote,plan,candidate.subreason||null);
+      return fail('r17_card_economics_'+candidate.reason,quote,plan,candidate.subreason||null,
+        attempt&&candidate.subreason==='signal_quote_age_exceeded'?'second_preparation_expired':null);
     }
     return fail('r17_preparation_retry_exhausted');
+  }
+  // A clock-only refusal can arise AFTER a durable claim or transaction
+  // wait, not just in queueExecution. Repark the unconsumed watch once the
+  // native claim is released, without creating a second capital intent or
+  // polling terminal/foreign events. No new sporting permission is minted.
+  resumeClockRefusal(watch,quote,scope,reason,readReady){
+    if(watch?.role!=='REGULAR'||!['r17_live_start_unknown',
+      'r17_sporting_evidence_stale_or_unverified','r17_minimum_game_time_wait',
+      'r17_maximum_game_time_exceeded'].includes(reason)||!readReady()||!this.started)return;
+    const current=this.engine.market.getQuote?.(watch.ticker)||quote;
+    if(!current||String(current.eventTicker||current.ticker)!==watch.eventTicker)return;
+    if(!this.deferRegularClockCandidate(watch,current,scope)){
+      // Authority may have recovered while the claim was being released.
+      // Reconsider through the normal durable reader, never direct dispatch.
+      this.pendingQuoteTickers.add(watch.ticker);this.requestQuotePageAfter(Math.max(250,Number(watch.retryNotBeforeMs||0)-Date.now()));
+    }
   }
   async executeWatch(watch,card,q,scope,generation=null){
     generation=generation??this.executionGeneration;
@@ -1250,26 +1562,31 @@ export class GoldenSaintRuntime {
       const clock=await this.regularClockPreflight(q);
       if(clock.decision.action!=='ALLOW'){
         this.noteDecision('clock_preclaim',clock.decision.reason,watch,q);
-        if(clock.decision.reason==='minimum_game_time_wait'&&clock.decision.nextEligibleAtMs>0)
-          this.requestQuotePageAfter(Math.max(250,clock.decision.nextEligibleAtMs-Date.now()));
+        this.resumeClockRefusal(watch,q,scope,'r17_'+clock.decision.reason,readReady);
         return deny('r17_'+clock.decision.reason);
       }
     }
+    if(!readReady())return deny('r17_current_scope_or_actual_live_authority_changed');
     // This snapshot is a strategy observation, not an order book or entry
     // authority. The executable price and depth are obtained below.
     let claim;
-    try{claim=await this.store.claim(watch,watch.revision,card);}catch(error){
+    try{claim=await this.store.claim(watch,watch.revision,card,
+      this.lastAdmissionEvidenceAtMs>0?{admissionEvidence:{
+        generation:this.lastAdmissionEvidenceAtMs,kind:'LIVE_ADMISSION_RESTORED'}}:undefined);}catch(error){
       return deny('r17_watch_claim_failed:'+String(error?.message||error));}
-    let created=0,firstRefusal=null;
+    if(claim?.status!=='EXECUTING')return {ok:false,created:0,committed:0,
+      consumed:claim?.status==='CONSUMED',remainingEligible:claim?.remainingEligible??0,
+      reason:claim?.status==='CONSUMED'?'r44_authorization_fully_occupied':'r44_authorization_not_claimed'};
+    let created=0,committed=0,firstRefusal=null,completion=null,claimReleased=false;
     const refused=(reason,quote=q,details=null)=>{
       firstRefusal??=reason;
       this.noteDecision('execution_preflight',reason,watch,quote,details);
     };
-    for(let seat=1;seat<=card.multiply;seat++){
+    try{for(const {seat,attemptNo} of claim.r44SeatPlan){
       if(!validScope(scope,this.scope())||!readReady()){
         refused('r17_current_scope_or_actual_live_authority_changed');break;
       }
-      const prepared=await this.prepareClaimedSeat(claim,card,{scope,seat,readReady});
+      const prepared=await this.prepareClaimedSeat(claim,card,{scope,seat,attemptNo,readReady});
       claim=prepared.claim||claim;
       if(!prepared.ok){
         refused(prepared.reason,prepared.quote||q,prepared.details);
@@ -1295,12 +1612,12 @@ export class GoldenSaintRuntime {
       // Balance preflight is asynchronous. A window that closed during funding
       // cannot create a new seat; a no-seat claim remains safely retryable.
       if(claim.role==='REGULAR'){
-        const clock=await this.regularClockPreflight(quote);
-        if(clock.decision.action!=='ALLOW'){refused('r17_'+clock.decision.reason);break;}
+        const clock=this.regularClockDecision(quote);
+        if(clock.action!=='ALLOW'){refused('r17_'+clock.reason,quote);break;}
       }
       let reserved;
       try{reserved=await this.store.reserveSeat({scope,watch:claim,expectedRevision:claim.revision,
-        seat,entry,requiredCents:candidate.requiredCents,
+        seat,attemptNo,entry,requiredCents:candidate.requiredCents,simulatedExecution:live?null:plan,
         confirmReservation:({settings})=>{
           if(!readReady()||!validScope(scope,scopedSettings(settings))||settings.engineActive!==true)
             return deny('r17_execution_generation_or_scope_changed');
@@ -1316,46 +1633,122 @@ export class GoldenSaintRuntime {
         // First-refusal telemetry may retain canonical native guard codes,
         // never free-form SQL, broker payloads or identifiers from errors.
         refused(/^r17_[a-z0-9_]{1,96}$/.test(code)?code:'r17_native_seat_reservation_denied');
-        if(!created&&typeof this.store.releaseClaimNoSend==='function')
-          await this.releaseUnseatedClaim(scope,claim);
         break;
       }
       if(!reserved?.ok){refused('r17_native_seat_reservation_not_committed');break;}
-      created++;
+      committed++;
+      const reservedAtMs=Date.now();
+      this.stats.actualReservations++;
+      if(attemptNo>0)this.stats.retriedReservations++;
+      this.continuityMetric(claim.saint,scope.mode,'quoteToReservation',{
+        milliseconds:reservedAtMs-quotedNow(quote)});
+      if(scope.mode==='LIVE'&&this.lastAdmissionEvidenceAtMs>this.lastAdmissionMeasuredAtMs){
+        this.continuityMetric(claim.saint,scope.mode,'readinessRestoredToReservation',{
+          milliseconds:reservedAtMs-this.lastAdmissionEvidenceAtMs});
+        this.lastAdmissionMeasuredAtMs=this.lastAdmissionEvidenceAtMs;
+      }
       if(live){
-        const outcome=await this.dispatchLive({entry,scope,plan,quote,exchangeIndex,generation});
+        const outcome=await this.dispatchLive({entry,scope,plan,quote,watch:claim,exchangeIndex,generation,reservedAtMs});
         if(outcome.pending)this.stats.pending++;
         if(!outcome.ok)await this.audit('broker_pending_or_denied',{reason:outcome.reason,entryId:entry.id});
-        // A broker response—even a non-fill—cannot grant a second send for the
-        // SAME seat. Each remaining seat has its own immutable reserved ID.
+        if(outcome.provenNoSend){
+          firstRefusal??=outcome.completion?.noSendReason||outcome.reason;
+          if(outcome.retryScheduled)this.stats.noSendRetriesScheduled++;
+          // The exact-attempt no-send transaction also derives the parent
+          // aggregate. Never close or continue a claim that it already fenced.
+          completion=outcome.completion;claimReleased=true;break;
+        }else created++; // possible submission; never retry an uncertain intent
       }else{
+        created++;
         this.stats.opened++;
         this.recordFunnel({candidateId:entry.id,parentEntryId:claim.parentEntryId,
           eventTicker:entry.eventTicker,ticker:entry.ticker,stage:'sim_order_opened',
           status:'progress',reason:'native_seat_committed'});
       }
+    }}catch(error){
+      firstRefusal??='r44_execution_interrupted';
+      await this.audit('claim_execution_interrupted',{watch:claim.authorizationId,
+        reason:String(error?.code||error?.message||'execution_failed').slice(0,160)});
+    }finally{
+      if(!claimReleased){
+        try{
+          completion=committed
+            ?await this.store.closeWatch(scope,claim.authorizationId,claim.revision)
+            :await this.store.releaseClaimNoSend(scope,claim.authorizationId,claim.revision);
+        }catch(error){
+          firstRefusal??='r44_claim_finalization_uncertain';
+          await this.audit('claim_finalization_pending',{watch:claim.authorizationId,
+            reason:String(error?.code||'native_commit_unavailable').slice(0,80)});
+        }
+      }
+      this.resumeEligibleClaim(claim,completion,readReady,claimReleased||!firstRefusal);
+      if(completion?.ok&&Number(completion.remainingEligible)>0)
+        this.resumeClockRefusal(completion.watch||claim,q,scope,firstRefusal,readReady);
     }
-    if(created){await this.store.closeWatch(scope,claim.authorizationId).catch(()=>{});
-      await this.audit('watch_consumed',{saint:claim.saint,watch:claim.authorizationId,created});
-    }else if(typeof this.store.releaseClaimNoSend==='function'){
-      await this.releaseUnseatedClaim(scope,claim);
-    }
-    return {ok:created>0,created,reason:created>0?null:firstRefusal||'r17_no_funded_seat_reserved'};
+    if(completion?.consumed===true)await this.audit('watch_consumed',{
+      saint:claim.saint,watch:claim.authorizationId,created,committed,
+      remainingEligible:Number(completion.remainingEligible||0)});
+    else if(completion?.ok)await this.audit('watch_authority_retained',{
+      saint:claim.saint,watch:claim.authorizationId,created,committed,
+      remainingEligible:Number(completion.remainingEligible||0)});
+    if(firstRefusal)this.continuityMetric(claim.saint,scope.mode,'firstRefusal',{reason:firstRefusal});
+    return {ok:created>0,created,committed,consumed:completion?.consumed===true,
+      remainingEligible:completion?.remainingEligible??null,
+      retryScheduled:completion?.retryScheduled===true,finalizationPending:completion?.ok!==true,
+      reason:created>0?null:firstRefusal||'r17_no_funded_seat_reserved'};
   }
   /** LIVE-only transport; no receipt is a fill. Durable intent created before
    * any POST, and NO restart path sends an existing entry again.
    */
-  async dispatchLive({entry,scope,plan,quote,exchangeIndex,generation=null}){
-    if(scope.mode!=='LIVE'||!Number.isSafeInteger(exchangeIndex)||exchangeIndex<0)
-      return deny('r17_broker_route_invalid');
+  dispatchStrategyConfirmation(entry,watch,signalQuote){
+    const stamp=entry.entryConfig?.goldenSaintR17;
+    const card=this.settings().goldenSaints?.[stamp?.saint];
+    if(!watch||watch.authorizationId!==stamp?.watchAuthorizationId
+      ||watch.r44ClaimRevision!==stamp?.claimRevision||!card||card.enabled!==true
+      ||r17CardFingerprint(card)!==stamp.cardFingerprint||watch.cardFingerprint!==stamp.cardFingerprint)
+      return deny('r44_dispatch_card_or_watch_changed');
+    // A fresh book cannot renew the immutable signal's timestamp. These are
+    // the same original-card and five-second observation fences as native
+    // reservation, reapplied after every asynchronous dispatch boundary.
+    const original=r17QualifiedObservationEvidence({watch,card,quote:signalQuote,now:Date.now()});
+    if(!original.ok||JSON.stringify(original.evidence)!==JSON.stringify(stamp.signalEligibility))
+      return deny('r44_dispatch_reserved_signal_expired_or_changed');
+    const raw=this.engine.market.getQuote?.(entry.ticker);
+    if(!raw)return deny('r44_dispatch_current_quote_unavailable');
+    const current=stampLiveEpoch({...raw},String(this.engine.market.quoteEpoch||''));
+    if(String(current.quoteObservation?.epoch||'')!==String(watch.lastQuoteEpoch||''))
+      return deny('r44_dispatch_current_observation_epoch_changed');
+    const refusal=goldenSaintQuoteRefusal(current,card,Date.now());
+    if(refusal)return deny('r44_dispatch_'+refusal.subreason);
+    // The original signal and order limit stay sealed. A new LINK quote is
+    // checked independently, never substituted as the reservation witness.
+    if(card.linkEnabled===true&&Number(current.yesAsk)>Number(entry.entryPriceCents)+1e-9)
+      return deny('r44_dispatch_current_strategy_no_longer_qualified');
+    const qualified=card.linkEnabled===true
+      ?r17RequalifyLinkedObservation({watch,card,quote:current,now:Date.now(),liveEpoch:String(this.engine.market.quoteEpoch||'')})
+      :r17SignalUsingOriginalStarlight({watch,card,quote:current,
+        now:Date.now(),advance:false,liveEpoch:String(this.engine.market.quoteEpoch||'')});
+    if(!qualified.ok||qualified.signal?.qualified!==true)
+      return deny('r44_dispatch_current_strategy_no_longer_qualified');
+    return {ok:true};
+  }
+  async dispatchLive({entry,scope,plan,quote,watch=null,exchangeIndex,generation=null,reservedAtMs=null}){
+    if(scope.mode!=='LIVE')return deny('r17_broker_route_invalid');
+    const attemptIdentity=r44AttemptIdentity(entry);
+    if(!attemptIdentity)return {ok:false,pending:true,reason:'r44_attempt_identity_missing'};
+    const localNoSend=reason=>this.commitLocalNoSend({entry,scope,
+      receipt:r44LocalNoSendReceipt(attemptIdentity,reason)});
+    if(!Number.isSafeInteger(exchangeIndex)||exchangeIndex<0)return localNoSend('r17_broker_route_invalid');
     const e=this.engine,originalSafety=Number(e.runtimeSettingsSafetyRevision||0);
     const current=()=>e.running===true&&!e.shuttingDown&&this.liveExecutionReady()===true
       &&(generation===null||generation===this.executionGeneration)
-      &&validScope(scope,this.scope())&&Number(e.runtimeSettingsSafetyRevision||0)===originalSafety;
+      &&validScope(scope,this.scope())&&this.settings().engineActive===true
+      &&Number(e.runtimeSettingsSafetyRevision||0)===originalSafety;
     const collateral=liveRecoveryCollateralRequirement(entry);
-    if(!collateral.ok||!current())return deny('r17_live_preflight_expired');
+    if(!collateral.ok)return localNoSend('r17_live_collateral_invalid');
+    if(!current())return localNoSend('r17_live_preflight_expired');
     const role=String(entry.entryConfig?.goldenSaintR17?.role||'');
-    if(!['REGULAR','RECOVERY_1','RECOVERY_2'].includes(role))return deny('r17_durable_entry_role_invalid');
+    if(!['REGULAR','RECOVERY_1','RECOVERY_2'].includes(role))return localNoSend('r17_durable_entry_role_invalid');
     const isRegular=role==='REGULAR';
     const dispatchClockQuote=()=>{
       const currentQuote=e.market?.getQuote?.(entry.ticker);
@@ -1368,9 +1761,15 @@ export class GoldenSaintRuntime {
     };
     let dispatchClaimed=false,latestProof=null,latestExecution=null;
     const beforeDispatch=async()=>{
+      const uncertain=reason=>({ok:false,ambiguous:true,notSubmitted:false,reason});
+      if(dispatchClaimed){this.stats.duplicateDispatchAttemptsPrevented++;return uncertain('r44_dispatch_callback_repeated');}
       if(!current())return deny('r17_live_runtime_changed');
+      const strategy=this.dispatchStrategyConfirmation(entry,watch,quote);
+      if(!strategy.ok)return strategy;
       const proof=await this.store.verifyLiveIntent(scope,entry.id).catch(()=>null);
-      if(!proof?.ok)return deny(proof?.reason||'r17_live_intent_unavailable');
+      if(proof?.dispatchIntentRecorded)this.stats.duplicateDispatchAttemptsPrevented++;
+      if(!proof?.ok||proof.dispatchIntentRecorded)
+        return uncertain(proof?.reason||'r44_live_intent_unavailable_or_already_started');
       const balance=await e.kalshi.preflightExchangeBalance({ticker:entry.ticker,exchangeIndex,
         requiredCents:collateral.requiredCents}).catch(()=>null);
       if(!balance?.ok||Number(balance.exchangeIndex)!==exchangeIndex)return deny('r17_live_cash_not_verified');
@@ -1384,15 +1783,30 @@ export class GoldenSaintRuntime {
         ticker:entry.ticker,eventTicker:entry.eventTicker,count:entry.count,
         limitCents:entry.entryPriceCents,maximumBookAgeMs:Math.min(5000,Number(this.settings().infinityBreakMaximumBookAgeMs||5000))});
       if(!latestProof.ok)return latestProof;
-      const again=await this.store.verifyLiveIntent(scope,entry.id).catch(()=>null);
-      if(!again?.ok||!current())return deny('r17_live_intent_or_runtime_changed');
-      // Durable seat was uniquely reserved BEFORE transport. Calling this
-      // callback a second time never grants a different client order ID.
-      dispatchClaimed=true;return {ok:true};
+      if(!current())return deny('r17_live_intent_or_runtime_changed');
+      const refreshedStrategy=this.dispatchStrategyConfirmation(entry,watch,quote);
+      if(!refreshedStrategy.ok)return refreshedStrategy;
+      if(isRegular){
+        const clock=this.regularClockDecision(dispatchClockQuote());
+        if(clock.action!=='ALLOW')return deny('r17_'+clock.reason);
+      }
+      // This commit precedes every possible POST. An unknown commit outcome
+      // is uncertain, even though this invocation has not called transport.
+      let intent;
+      try{intent=await this.store.beginDispatch(scope,entry.id,attemptIdentity.claimRevision);}
+      catch{return uncertain('r44_dispatch_intent_commit_uncertain');}
+      if(intent?.dispatchIntentRecorded&&!intent.ok)this.stats.duplicateDispatchAttemptsPrevented++;
+      if(!intent?.ok)return uncertain(intent?.reason||'r44_dispatch_intent_not_owned');
+      this.stats.dispatchIntents++;
+      if(reservedAtMs!=null)this.continuityMetric(entry.entryConfig.goldenSaintR17.saint,
+        scope.mode,'reservationToDispatchIntent',{milliseconds:Date.now()-reservedAtMs});
+      dispatchClaimed=true;return {ok:true,dispatchToken:intent.dispatchToken};
     };
     const confirmDispatch=()=>{
       if(!dispatchClaimed||!current()||!latestProof?.ok||!latestExecution)
         return deny('r17_final_dispatch_drift');
+      const strategy=this.dispatchStrategyConfirmation(entry,watch,quote);
+      if(!strategy.ok)return strategy;
       // Final synchronous book/sequence check immediately before POST. If a
       // new quote invalidated the REST preflight, do not send or retry.
       if(isRegular){
@@ -1409,28 +1823,26 @@ export class GoldenSaintRuntime {
     let receipt;
     try{receipt=await e.kalshi.placeOrder({ticker:entry.ticker,action:'buy',count:entry.count,
       priceCents:entry.entryPriceCents,clientOrderId:entry.entryClientOrderId,
-      exchangeIndex,timeInForce:'immediate_or_cancel'}, {beforeDispatch,confirmDispatch});}
+      exchangeIndex,timeInForce:'immediate_or_cancel'}, {beforeDispatch,confirmDispatch,attemptIdentity});}
     catch{
+      this.stats.ambiguousTransportOutcomes++;
       this.recordFunnel({candidateId:entry.id,parentEntryId:entry.sourceTradeId,
         eventTicker:entry.eventTicker,ticker:entry.ticker,stage:'live_reconciliation_pending',
         status:'wait',reason:'r17_broker_transport_uncertain'});
-      return {ok:false,pending:dispatchClaimed,reason:'r17_broker_transport_uncertain'};
+      return {ok:false,pending:true,reason:'r17_broker_transport_uncertain'};
     }
-    if(receipt?.notSubmitted===true&&!receipt.orderId&&!(Number(receipt.fillCount)>0)&&receipt.ambiguous!==true){
-      // Local Kalshi transport provides positive non-submission evidence.
-      // Mark BOTH the entry and seat terminal in a single native transaction;
-      // the original immutable client ID is still retained for an audit.
-      try{
-        const done=await this.store.finalizeProvenNoSend(scope,entry.id);
-        if(done?.ok){
-          this.recordFunnel({candidateId:entry.id,parentEntryId:entry.sourceTradeId,
-            eventTicker:entry.eventTicker,ticker:entry.ticker,stage:'live_proven_no_send',
-            status:'refused',reason:receipt.localRejectionReason||'native_no_send_finalized'});
-          return {ok:false,pending:false,reason:'r17_proven_local_no_send'};
-        }
-      }catch(error){await this.audit('local_no_send_terminal_commit_failed',
-          {entryId:entry.id,reason:String(error?.message||error)});}
-      return {ok:false,pending:true,reason:'r17_local_no_send_terminal_commit_uncertain'};
+    if(r44PositiveNoSend(receipt,attemptIdentity))return this.commitLocalNoSend({entry,scope,receipt});
+    const submissions=Number(receipt?.priorAttemptsSubmitted);
+    if(Number.isSafeInteger(submissions)&&submissions>0)this.stats.recordedBrokerSubmissions+=submissions;
+    if(receipt?.ambiguous===true||!receipt?.orderId)this.stats.ambiguousTransportOutcomes++;
+    if(reservedAtMs!=null&&Number(receipt?.transportStartedAtMs)>0)
+      this.continuityMetric(entry.entryConfig.goldenSaintR17.saint,scope.mode,'reservationToTransport',{
+        milliseconds:Number(receipt.transportStartedAtMs)-reservedAtMs});
+    try{await this.store.recordTransportDisposition(scope,entry.id,receipt);}
+    catch{
+      // The committed dispatch intent already occupies this seat. Failed
+      // telemetry cannot grant a replacement or suppress broker readback.
+      await this.audit('transport_disposition_persistence_pending',{entryId:entry.id});
     }
     // A positive HTTP response is not a fill. ProfitGuard performs the exact
     // authenticated broker-order readback, partial-fill and fee reconciliation.
@@ -1448,11 +1860,34 @@ export class GoldenSaintRuntime {
       status:'wait',reason:'broker_fill_readback_required'});
     return {ok:false,pending:true,reason:'r17_live_order_pending_reconciliation'};
   }
+  async commitLocalNoSend({entry,scope,receipt}){
+    try{
+      const done=await this.store.finalizeProvenNoSend(scope,entry.id,receipt);
+      if(done?.ok){
+        this.stats.provenLocalNoSends++;
+        this.continuityMetric(entry.entryConfig?.goldenSaintR17?.saint,scope.mode,'localNoSend',{
+          reason:receipt.localRejectionReason});
+        this.recordFunnel({candidateId:entry.id,parentEntryId:entry.sourceTradeId,
+          eventTicker:entry.eventTicker,ticker:entry.ticker,stage:'live_proven_no_send',
+          status:done.retryScheduled?'wait':'refused',reason:receipt.localRejectionReason||'native_no_send_finalized'});
+        return {ok:false,pending:false,provenNoSend:true,retryScheduled:done.retryScheduled,
+          retryNotBeforeMs:done.retryNotBeforeMs,reason:done.reason,completion:done};
+      }
+    }catch(error){await this.audit('local_no_send_terminal_commit_failed',
+      {entryId:entry.id,reason:String(error?.message||error)});}
+    // Failure to durably commit the no-send proof is not authority to retry.
+    return {ok:false,pending:true,reason:'r17_local_no_send_terminal_commit_uncertain'};
+  }
   snapshot(){return {version:R17_VERSION,stats:{...this.stats},activeTickers:this.activeTickers.size,
     executionQueue:this.executionQueue.size,executionRunning:this.executionRunning,
     clockWaitEvents:this.clockWaits.size,clockRefreshRunning:this.clockRefreshRunning,
     tickerCohortAgeMs:this.tickerCohortAtMs?Math.max(0,Date.now()-this.tickerCohortAtMs):null,
     quoteTapeTickers:this.quoteSamples.size,quotePageCursors:this.quotePageCursor.size,
+    continuityMetrics:{version:'R44-RUNTIME-METRICS-1',sinceProcessStart:true,
+      latencyBoundsMs:[...CONTINUITY_LATENCY_BOUNDS_MS],lastBucket:'greater_than_last_bound',
+      bySaintMode:structuredClone(this.continuityMetrics),
+      countingRule:'committed reservations and completed claim first refusals; unique historical seats and authorizations come from native diagnostics',
+      submissionsAreRecordedLowerBound:true},
     mode:this.scope().mode,liveDispatchRequiresExistingOwnerAuthorization:true,
     additionalLiveReleaseGate:false,
     releaseGate:'NORMAL_OWNER_AND_BROKER_GATES_ONLY'};}

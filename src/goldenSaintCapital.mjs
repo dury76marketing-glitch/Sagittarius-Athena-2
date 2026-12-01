@@ -1,3 +1,5 @@
+import {R44_MAX_ATTEMPT_NO,R44_CONTINUITY_VERSION} from './r44CapitalContinuity.mjs';
+import {makeCapitalFeePolicy,capitalAdmissionFee,capitalOrderFee,capitalAurora} from './capitalEconomicContinuity.mjs';
 /** R17 Golden Saints — one immutable Starlight-derived capital-entry template.
  * Pure candidate construction; ONLY GoldenSaintRepository.reserveSeat may
  * admit an entry. A quote or constructed entry is never broker authority.
@@ -11,6 +13,12 @@ import {calculateAuroraSnapshotFromFeeModel,kalshiGeneralTakerFeeEstimateCents,
 
 const deny=(reason)=>({ok:false,reason});
 const integer=(v)=>Number.isSafeInteger(v)&&v>0;
+// Fixed classifications are shared with bounded operational telemetry. They
+// describe existing admission checks; they do not grant entry authority.
+export const GOLDEN_SAINT_QUOTE_SUBREASONS=Object.freeze([
+  'invalid_bid_ask','actual_spread_exceeds_card','invalid_signal_timestamp',
+  'future_signal_timestamp','signal_quote_age_exceeded',
+]);
 export function goldenSaintQuoteRefusal(quote,card,now=Date.now()){
   const bid=Number(quote?.yesBid),ask=Number(quote?.yesAsk);
   const at=Number(quote?.quoteAtMs||quote?.updatedAtMs||0);
@@ -22,11 +30,18 @@ export function goldenSaintQuoteRefusal(quote,card,now=Date.now()){
   else if(now-at>5000)subreason='signal_quote_age_exceeded';
   return subreason?{ok:false,reason:'r17_fresh_quote_spread_invalid',subreason}:null;
 }
-export function createGoldenSaintCapitalEntry({watch,card,settings,quote,execution,seat,clientOrderId=null,now=Date.now()}={}){
+export function createGoldenSaintCapitalEntry({watch,card,settings,quote,execution,seat,attemptNo=0,clientOrderId=null,feeEvidence=null,now=Date.now()}={}){
   const scope=watch?.scope;
+  // Runtime claims carry the original authorization ceiling. The fallback
+  // supports pure, pre-persistence construction only; the native repository
+  // independently requires the persisted ceiling before any reservation.
+  const maximumSeats=watch?.r44MaximumSeats??watch?.cardSnapshot?.multiply??card?.multiply;
   if(!scope||!watch||!saintRole(watch.saint)||watch.version!==R17_VERSION||!validateGoldenSaintCard(card).ok
     ||card.enabled!==true||watch.cardFingerprint!==r17CardFingerprint(card)
-    ||!Number.isSafeInteger(seat)||seat<1||seat>card.multiply
+    ||!Number.isSafeInteger(maximumSeats)||maximumSeats<1||maximumSeats>20
+    ||!Number.isSafeInteger(seat)||seat<1||seat>Math.min(maximumSeats,card.multiply)
+    ||!Number.isSafeInteger(attemptNo)||attemptNo<0||attemptNo>R44_MAX_ATTEMPT_NO
+    ||(scope.mode!=='LIVE'&&attemptNo!==0)
     ||!['SIMULATION','LIVE'].includes(scope.mode)||settings?.mode!==scope.mode
     ||settings.systemName!==scope.systemName||settings.ownerId!==scope.ownerId
     ||Number(settings.resetTimestampMs||0)!==scope.resetEpoch||settings.engineActive!==true)
@@ -69,14 +84,24 @@ export function createGoldenSaintCapitalEntry({watch,card,settings,quote,executi
     return deny('r17_executable_depth_not_verified');
   if(!link&&(best<card.minEntryCents||best>card.maxEntryCents||avg>card.maxEntryCents))
     return deny('r17_executable_price_band_invalid');
-  const fee=live?kalshiGeneralTakerFeeEstimateCents({count,priceCents:ask}):Number(settings.simFeeCents||0)*count;
-  const economic=maximumSettlementNetAdmission({entryPriceCents:ask,count,entryFeeCents:fee,
-    minimumNetPerOriginalContractCents:card.minProfitNetPerOriginalContractCents});
-  if(!economic.ok)return deny('r17_'+economic.reason);
-  const aurora=calculateAuroraSnapshotFromFeeModel({entryPriceCents:ask,count,
-    entryFeeCents:fee,mode:scope.mode,simFeeCents:Number(settings.simFeeCents||0),
-    damageControlPercent:card.auroraDamageControlPercent,calculatedAtMs:now});
-  if(!aurora.ok||aurora.frozen!==true)return deny('r17_aurora_unavailable');
+  const levels=execution.executionEvidence.consumedLevels;
+  if(!Array.isArray(levels)||!levels.length)return deny('r17_executable_depth_not_verified');
+  let policy,fee,modeledFee,preflight,modeledAurora;
+  try{
+    policy=makeCapitalFeePolicy({settings,feeEvidence});
+    if(policy.eventTicker&&policy.eventTicker!==watch.eventTicker)return deny('r17_capital_fee_event_mismatch');
+    modeledFee=capitalOrderFee(policy,{side:'BUY',count,priceCents:avg,levels});
+    fee=capitalAdmissionFee(policy,{count,limitCents:ask,fillPriceCents:avg,levels});
+    const economic=maximumSettlementNetAdmission({entryPriceCents:ask,count,entryFeeCents:fee,
+      minimumNetPerOriginalContractCents:card.minProfitNetPerOriginalContractCents});
+    if(!economic.ok)return deny('r17_'+economic.reason);
+    preflight=capitalAurora(policy,{entryPriceCents:ask,count,entryFeeCents:fee,mode:scope.mode,
+      damageControlPercent:card.auroraDamageControlPercent,calculatedAtMs:now});
+    modeledAurora=capitalAurora(policy,{entryPriceCents:avg,count,entryFeeCents:modeledFee,mode:scope.mode,
+      damageControlPercent:card.auroraDamageControlPercent,calculatedAtMs:now});
+  }catch(error){return deny('r17_capital_fee_evidence_invalid');}
+  if(!preflight.ok||!modeledAurora.ok)return deny('r17_aurora_unavailable');
+  const aurora=live?preflight:modeledAurora,fillPrice=live?ask:avg;
   const x1=card.athenaX1Enabled===true,target=card.minProfitNetPerOriginalContractCents;
   const profit=x1?{profitAuthority:ATHENA_EXIT_INTELLIGENCE.version,
     profitAuthorityRevision:ATHENA_EXIT_INTELLIGENCE.policyRevision,
@@ -91,7 +116,7 @@ export function createGoldenSaintCapitalEntry({watch,card,settings,quote,executi
         maximumBookAgeMs:Math.min(5000,Math.max(1,Number(settings.infinityBreakMaximumBookAgeMs??5000))),
         confirmationWindowMs:Math.max(250,Number(settings.infinityBreakConfirmationWindowMs??INFINITY_BREAK.defaultConfirmationWindowMs)),
         fullPositionOnly:true,lossAuthority:'U-SG1'}};
-  const id=r17ScopedId('ENTRY',scope,watch.parentEntryId,watch.saint,seat);
+  const id=r17ScopedId('ENTRY',scope,watch.parentEntryId,watch.saint,seat,attemptNo);
   // A distinct regular seat is the recoverable root, never the COMMON Athena
   // stop that authorized ten sibling attacks and their Multiply seats.
   const regularRootId=watch.role==='REGULAR'?id:watch.regularRootId;
@@ -99,13 +124,17 @@ export function createGoldenSaintCapitalEntry({watch,card,settings,quote,executi
   const stamp={version:R17_VERSION,saint:watch.saint,role:watch.role,systemName:scope.systemName,
     ownerId:scope.ownerId,mode:scope.mode,resetEpoch:scope.resetEpoch,
     parentEntryId:watch.parentEntryId,watchAuthorizationId:watch.authorizationId,
-    parentProofHash:watch.parentProofHash,regularRootId,seat,maximumSeats:card.multiply,
+    parentProofHash:watch.parentProofHash,regularRootId,seat,maximumSeats,
+    attemptNo,continuityVersion:R44_CONTINUITY_VERSION,claimRevision:watch.r44ClaimRevision??null,
     cardFingerprint:watch.cardFingerprint,signalQuoteAtMs:watch.lastQuoteAtMs,
     signalEligibility:eligibility.evidence,
     finalBookObservedAtMs:verifiedAt,finalBookHash:authorityHash(execution.executionEvidence),
     instrument:'YES',legacyEntryPathsRetired:true};
   const entryConfig={executionClass:'CAPITAL',executionBuild:BUILD_INFO,side:'YES',
     resetTimestampMs:scope.resetEpoch,aurora,auroraDamageControlPercent:card.auroraDamageControlPercent,
+    capitalEconomicPolicy:{...policy,admission:{limitCents:ask,count,feeCents:fee,requiredCents:ask*count+fee,
+      plannedVwapCents:avg,plannedFeeCents:modeledFee,consumedLevels:structuredClone(levels)}},
+    ...(!live?{r50ModeledExitAudit:true,modeledEntryFill:{version:policy.version,feeAuthority:'MODELED_NOT_BROKER',count,priceCents:avg,feeCents:modeledFee}}:{}),
     lossAuthority:AURORA_EXECUTION.lossAuthority,
     economicTarget:{version:'R17-GOLDEN-NET-TARGET',netPerOriginalContractCents:target},
     sportingTimeAdmission:watch.role==='REGULAR'&&quote?.gameClockState?.phase==='SCHEDULE_LIVE'
@@ -132,16 +161,16 @@ export function createGoldenSaintCapitalEntry({watch,card,settings,quote,executi
     finalEntryConfirmation:{ok:true,atMs:now,quoteAtMs:at,bidCents:bid,askCents:ask,
       ticker:quote.ticker,eventTicker:watch.eventTicker,verifiedBookAtMs:verifiedAt,
       fullDepthConfirmed:true,count,averagePriceCents:avg,witnessHash:stamp.finalBookHash}};
-  if(live){entryConfig.auroraPending={version:AURORA_EXECUTION.version,preflight:aurora,exactFillRequired:true};}
+  if(live){entryConfig.auroraPending={version:AURORA_EXECUTION.version,preflight,exactFillRequired:true};}
   const entry={id,systemName:scope.systemName,ownerId:scope.ownerId,
     conceptName:r17InternalConcept(watch.saint),executionClass:'CAPITAL',sourceFeeder:null,
     sourceTradeId:watch.parentEntryId,ticker:watch.ticker,eventTicker:watch.eventTicker,
     marketTitle:String(quote.title||watch.ticker),watchdogModel:'bolt-athena-infinity-aurora',
-    mode:scope.mode,shadowEpoch:scope.resetEpoch,status:live?'entry_pending':'open',entryPriceCents:ask,
-    exitPriceCents:null,currentPriceCents:bid,peakPriceCents:ask,
+    mode:scope.mode,shadowEpoch:scope.resetEpoch,status:live?'entry_pending':'open',entryPriceCents:fillPrice,
+    exitPriceCents:null,currentPriceCents:bid,peakPriceCents:fillPrice,
     stopPriceCents:aurora.dangerPriceCents,stopLossCents:aurora.stopDistanceCents,
     count,remainingCount:count,volume24h:Number(quote.volume24h||0),
-    spreadAtEntryCents:ask-bid,pnlCents:0,entryFeeCents:live?0:fee,
+    spreadAtEntryCents:ask-bid,pnlCents:0,entryFeeCents:live?0:modeledFee,
     entryClientOrderId:live?clientOrderId:null,exitFeeCents:0,
     exitFilledCount:0,exitNotionalCents:0,gameStartTimeMs:Number(quote.gameStartTimeMs||0)||null,
     openedAtMs:now,updatedAtMs:now,lowestPriceAfterEntryCents:null,

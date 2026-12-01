@@ -21,7 +21,7 @@ export function liveEntryDispatchBookConfirmation({execution,market=null,ticker,
   let attestedAt=Number(execution.verifiedBookAtMs);
   const initialBookAt=Number(book?.updatedAtMs);
   if(!book||!quote||!Number.isFinite(attestedAt)||attestedAt<=0
-    ||!Number.isFinite(initialBookAt)||initialBookAt<=0)
+    ||!Number.isFinite(initialBookAt)||initialBookAt<=0||initialBookAt!==attestedAt)
     return deny('live_entry_dispatch_book_not_verified');
 
   // A sequence-valid newer canonical book is independent current evidence.

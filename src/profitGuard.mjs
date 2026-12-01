@@ -1,3 +1,11 @@
+import {athenaTerminalNoFillReceipt} from './athenaAttemptDisposition.mjs';
+import {settlementOwnerMembership,verifySettlementOwnerMembership} from './settlementOwnership.mjs';
+import {modeledSettlementObservation} from './r50ModeledExitProof.mjs';
+import {isGoldSaintCapitalEntry,isRecoveryEvidenceCapitalEntry,saintOwnedExitReceipts,saintReceiptsFromAuthenticatedOrders,verifyLiveRecoveryParentExit,mergeSaintSettlementReceipts} from './liveParentEntryProof.mjs';
+import {isAthenaCapitalEntry,isAthenaCapitalNetLossCandidate,freezingCoffinSnapshot} from './doctrine.mjs';
+import {athenaStopTrigger,athenaOwnedExitReceipts,athenaExitIntents,appendAthenaExitIntent,athenaRecoveredExitEvidence} from './athenaCapital.mjs';
+import {capitalPolicyForEntry,capitalStoredEntryFee,capitalExitFee,capitalTargetPrice,capitalAurora,legacyR17SimFeePerContract} from './capitalEconomicContinuity.mjs';
+import {simLiquidityScope,simLiquidityObservation} from './simulatedLiquidity.mjs';
 import {GOLDEN_SAINTS_REGULAR} from './goldenSaintCards.mjs';
 import {hasKnownZeroLiveEntryFee} from './executionEconomics.mjs';
 import {proveSingleLiveSettlement, proveExactLiveSellClose, proveLiveSettlementSeats, isLegacyFundedQuarantine, isBrokerFlatEconomicUnknown, attributeVerifiedSettlementToBrokerFlat} from './liveSettlementReconciliation.mjs';
@@ -6,7 +14,7 @@ import { randomUUID } from 'node:crypto';
 import {clientCloneTag,classifyCloneRestingOrders} from './cloneIdentity.mjs';
 import {brokerReceiptDirection} from './operationalSafety.mjs';
 import { authorityHash } from './authority.mjs';
-import { validateShadowObservation, consumeBidDepth, buildShadowCloseProof, shadowEntryHash } from './shadowProtocol.mjs';
+import { validateShadowObservation, consumeBidDepth, buildShadowCloseProof, shadowEntryHash, r42AthenaVirtualFeePerContract } from './shadowProtocol.mjs';
 import { FEEDER_CONCEPTS, PORTFOLIO_CONCEPTS, ULTIMATE_STOP_GUARD, STOP_LOSS_WATCHDOG, stopLossWatchdogThresholdsForStakeCents, STOP_GUARD_RECOVERY_LEARNING, ULTIMATE_PROFIT_GUARD, APEX_PROFIT_GUARD, PROTECTED_RUNNER_INTELLIGENCE, PROFIT_LEARNING_INTELLIGENCE, ATHENA_EXIT_INTELLIGENCE, GOLDEN_EYE, ATOMIC_THUNDER, INFINITY_BREAK, AURORA_EXECUTION, POST_EXIT_RESEARCH, LEGACY_STOP_LOSS_CENTS, SCARLET_NEEDLE, calculateAuroraSnapshotFromFeeModel, kalshiGeneralTakerFeeEstimateCents } from './doctrine.mjs';
 import { isShadowSaintEntry } from './doctrine.mjs';
 import { advanceAthenaExitState, athenaExitTelemetry, frozenAthenaX1MinimumProfitNetPerOriginal, athenaX1PolicyRevisionAccepted } from './athenaExit.mjs';
@@ -23,7 +31,7 @@ const R17_RECOVERY_PARENT_CONCEPTS=new Set([
 const isR17ClosedNetLoss=(entry)=>Boolean(entry?.status==='closed'
   &&Number(entry?.remainingCount)===0&&Number(entry?.pnlCents)<0
   &&entry?.executionClass==='CAPITAL'
-  &&R17_RECOVERY_PARENT_CONCEPTS.has(entry?.conceptName));
+  &&(R17_RECOVERY_PARENT_CONCEPTS.has(entry?.conceptName)||isAthenaCapitalNetLossCandidate(entry)));
 
 const SHADOW_EVALUATION = Symbol('shadow-only-evaluation');
 const SHADOW_GUARD_PROCESS = randomUUID();
@@ -61,6 +69,19 @@ const n = (v, d = 0) => Number.isFinite(Number(v)) ? Number(v) : d;
 const finalMarket = (q) => FINAL_STATUSES.has(String(q?.status || '').toLowerCase()) && Boolean(q?.result);
 const terminalOrder = (truth) => TERMINAL_ORDER_STATUSES.has(String(truth?.status || '').toLowerCase());
 const remainingCount = (entry) => Math.max(0, n(entry.remainingCount, n(entry.count)));
+const liveExitIdentityConflict = error => error?.code === 'P4401'
+  && String(error?.message || '') === 'sag_exit_identity_conflict';
+// Read the old format as history; issue and recover the full-identity format
+// without widening any existing receipt's ownership to a sibling seat.
+const exitHistoryPrefixes = (kalshi, entry) => {
+  const prefixes = typeof kalshi?.exitHistoryPrefixesForEntry === 'function'
+    ? kalshi.exitHistoryPrefixesForEntry(entry)
+    : [kalshi?.exitHistoryPrefixForEntry?.(entry)];
+  if (!Array.isArray(prefixes) || !prefixes.length || prefixes.length > 3
+    || prefixes.some(prefix => typeof prefix !== 'string' || !prefix.trim()))
+    throw new Error('live_ticker_history_prefix_invalid');
+  return [...new Set(prefixes)];
+};
 
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 
@@ -305,7 +326,14 @@ function conceptMaxSpread(settings, conceptName) {
   return n(settings.maxSpreadCents, 3);
 }
 
+function virtualFixedFee(entry,settings) {
+  return r42AthenaVirtualFeePerContract(entry) ?? legacyR17SimFeePerContract(entry) ?? n(settings?.simFeeCents);
+}
+
 function totalEntryFee(entry, settings) {
+  const recordedCapitalFee=capitalStoredEntryFee(entry);if(recordedCapitalFee!==null)return recordedCapitalFee;
+  const commonFee=r42AthenaVirtualFeePerContract(entry);
+  if(commonFee!==null)return commonFee*Math.max(0,n(entry.count));
   const stored = n(entry.entryFeeCents);
   // A broker-confirmed zero fee is economic evidence, not an absent value.
   if (stored > 0 || hasKnownZeroLiveEntryFee(entry)) return stored;
@@ -319,6 +347,9 @@ function allocatedEntryFee(entry, filled, settings) {
 }
 
 function infinityBreakTotalEntryFee(entry, settings) {
+  const recordedCapitalFee=capitalStoredEntryFee(entry);if(recordedCapitalFee!==null)return recordedCapitalFee;
+  const commonFee=r42AthenaVirtualFeePerContract(entry);
+  if(commonFee!==null)return commonFee*Math.max(0,n(entry.count));
   const stored=n(entry?.entryFeeCents);
   if(stored>0 || hasKnownZeroLiveEntryFee(entry))return stored;
   const qty=Math.max(0,n(entry?.count));
@@ -338,6 +369,9 @@ function infinityBreakAllocatedEntryFee(entry, filled, settings) {
 function infinityBreakExpectedExitFee(entry, count, priceCents, settings, consumedLevels=null) {
   const qty=Math.max(0,n(count));
   if(!(qty>0))return 0;
+  const commonFee=r42AthenaVirtualFeePerContract(entry);
+  if(commonFee!==null)return commonFee*qty;
+  const modeled=capitalExitFee(entry,qty,n(priceCents),consumedLevels);if(modeled!==null)return modeled;
   if(String(entry?.mode||settings?.mode||'SIMULATION').toUpperCase()==='LIVE'){
     if(Array.isArray(consumedLevels)&&consumedLevels.length){
       return consumedLevels.reduce((sum,level)=>sum+kalshiGeneralTakerFeeEstimateCents({count:Math.max(0,n(level?.count)),priceCents:n(level?.priceCents)}),0);
@@ -385,6 +419,7 @@ export function profitGuardDecision(entry, q, settings) {
       action: 'settlement',
       exitPriceCents: won ? 100 : 0,
       reason: won ? 'settlement_win' : 'settlement_loss',
+      r50SettlementObservation:modeledSettlementObservation(q),
       guardState: 'SETTLEMENT',
     };
   }
@@ -717,17 +752,71 @@ export class ProfitGuard {
     return{ok:true,brokerCount,ownedRemaining,ownedRows:owned.length,ownedEntries:owned};
   }
 
-  async recoverHistoricalExitFill(entry, { auditContext='ownership_reconciliation' }={}) {
-    if(!entry||String(entry.mode||'')!=='LIVE'||remainingCount(entry)<=1e-9)return{recovered:false,reason:'not_recoverable'};
+  async recoverHistoricalExitFill(entry, { auditContext='ownership_reconciliation', assertAccountRecoveryAuthority=null,evidenceOnly=false }={}) {
+    assertAccountRecoveryAuthority?.();
+    if(!entry||String(entry.mode||'')!=='LIVE'||(evidenceOnly
+      ?!isRecoveryEvidenceCapitalEntry(entry)||entry.status!=='closed'||entry.archived===true||remainingCount(entry)>1e-9
+      :remainingCount(entry)<=1e-9))return{recovered:false,reason:'not_recoverable'};
     if(entry.exitClientOrderId)return{recovered:false,reason:'exact_exit_receipt_present'};
-    if(typeof this.kalshi?.clientOrderPrefix!=='function'||typeof this.kalshi?.inspectOrderHistoryByClientPrefix!=='function')return{recovered:false,reason:'broker_exit_history_reader_unavailable'};
+    if((typeof this.kalshi?.exitHistoryPrefixesForEntry!=='function'&&typeof this.kalshi?.exitHistoryPrefixForEntry!=='function')||typeof this.kalshi?.inspectOrderHistoryByClientPrefix!=='function')return{recovered:false,reason:'broker_exit_history_reader_unavailable'};
     const s=this.getSettings();
-    const prefix=this.kalshi.exitHistoryPrefixForEntry(entry);
+    let prefixes;
+    try{prefixes=exitHistoryPrefixes(this.kalshi,entry);}catch{return{recovered:false,reason:'broker_exit_history_owner_unavailable'};}
+    const prefix=prefixes.length===1?prefixes[0]:prefixes;
     const minTsSec=Math.max(0,Math.floor(n(entry.openedAtMs)/1000)-120);
     const inspected=await this.kalshi.inspectOrderHistoryByClientPrefix(entry.ticker,prefix,minTsSec).catch((error)=>({found:false,authoritative:false,orders:[],error:String(error?.message||error)}));
+    assertAccountRecoveryAuthority?.();
     if(!inspected?.authoritative){
       await this.audit('live_exit_orphan_history_inconclusive',{id:entry.id,ticker:entry.ticker,clientOrderPrefix:prefix,auditContext,message:inspected?.error||null},'warning');
       return{recovered:false,reason:'broker_exit_history_inconclusive'};
+    }
+    if(!Array.isArray(inspected.orders)||(n(inspected.fillCount)>0&&!inspected.orders.some(o=>n(o?.fillCount)>0)))
+      return{recovered:false,reason:'broker_exit_history_inconclusive'};
+    // The legacy clone prefix truncates the entry ID; Multiply siblings can
+    // therefore share it. Authenticated broker history proves a real SELL,
+    // but does not identify its seat until complete durable ticker history
+    // gives that client ID exactly one owner. Read AFTER the broker await so
+    // closed/archived siblings and newly admitted collisions remain visible.
+    let history;
+    try{
+      if(typeof this.db?.liveCapitalTickerHistory!=='function')throw Error('live_ticker_history_reader_unavailable');
+      history=await this.db.liveCapitalTickerHistory(entry.ownerId,entry.ticker);
+      if(!Array.isArray(history)
+        ||history.some(e=>!e||e.ownerId!==entry.ownerId||e.ticker!==entry.ticker||e.mode!=='LIVE'))
+        throw Error('live_ticker_history_scope_invalid');
+    }catch(error){
+      await this.audit('live_exit_orphan_owner_history_unavailable',{id:entry.id,ticker:entry.ticker,auditContext,message:String(error?.message||error)},'warning');
+      return{recovered:false,reason:'broker_exit_history_owner_unavailable'};
+    }
+    assertAccountRecoveryAuthority?.();
+    const target=history.find(e=>e.id===entry.id);
+    if(!target||['id','systemName','ownerId','ticker','mode','conceptName'].some(k=>target[k]!==entry[k]))
+      return{recovered:false,reason:'broker_exit_history_target_changed'};
+    try{
+      const candidates=history.map(e=>{
+        return{entry:e,prefixes:exitHistoryPrefixes(this.kalshi,e)};
+      });
+      for(const order of inspected.orders||[]){
+        const clientId=String(order?.clientOrderId||'');
+        const orderId=String(order?.orderId||'');
+        const owners=candidates.filter(e=>clientId&&e.prefixes.some(prefix=>clientId.startsWith(prefix))).map(e=>e.entry);
+        // A legacy BUY may select a legacy history prefix even though a later
+        // SELL used the modern prefix. Exact durable receipts outrank that
+        // prefix projection, including crossed order/client claims.
+        const exactOtherOwners=history.filter(e=>e.id!==entry.id&&(
+          (orderId&&[e.exitOrderId,e.exitExecutionState?.orderId].some(id=>id!=null&&String(id)===orderId))
+          ||(clientId&&[e.exitClientOrderId,e.exitExecutionState?.clientOrderId].some(id=>id!=null&&String(id)===clientId))));
+        if(!clientId||!orderId||owners.length!==1||owners[0].id!==entry.id||exactOtherOwners.length){
+          await this.audit('live_exit_orphan_history_owner_conflict',{id:entry.id,ticker:entry.ticker,auditContext,
+            orderId:orderId||null,clientOrderId:clientId||null,matchingOwners:owners.map(e=>e.id),exactOtherOwners:exactOtherOwners.map(e=>e.id)},'warning');
+          return{recovered:false,reason:'broker_exit_history_owner_conflict'};
+        }
+        if(await this.liveExitIdentityOwnershipFailure(entry,clientId,orderId,{auditContext}))
+          return{recovered:false,reason:'broker_exit_history_owner_conflict'};
+      }
+    }catch(error){
+      await this.audit('live_exit_orphan_owner_history_invalid',{id:entry.id,ticker:entry.ticker,auditContext,message:String(error?.message||error)},'warning');
+      return{recovered:false,reason:'broker_exit_history_owner_unavailable'};
     }
     // Prefix recovery must not finalize a partial order that can still fill.
     // The exact-order path accounts partial fills; this fallback waits for
@@ -747,6 +836,28 @@ export class ProfitGuard {
     const historicalNotional=n(inspected.notionalCents);
     const historicalFee=n(inspected.feePaidCents);
     const missingFill=historicalFilled-persistedFilled;
+    const saint=isGoldSaintCapitalEntry(entry);
+    const evidenceParent=saint||evidenceOnly&&isAthenaCapitalEntry(entry);
+    const saintRows=evidenceParent?saintReceiptsFromAuthenticatedOrders(entry,inspected.orders):null;
+    if(evidenceParent&&(!saintRows||Math.abs(saintRows.reduce((n,r)=>n+Number(r.appliedFillCount),0)-historicalFilled)>1e-9
+      ||Math.abs(saintRows.reduce((n,r)=>n+Number(r.appliedNotionalCents),0)-historicalNotional)>1e-6
+      ||Math.abs(saintRows.reduce((n,r)=>n+Number(r.appliedFeeCents),0)-historicalFee)>1e-6))
+      return {recovered:false,reason:'r46_saint_exit_history_economic_conflict'};
+    if(evidenceOnly){
+      // No financial mutation and no order transport. Only enrich a closed
+      // row when every economic component matches the ALREADY closed ledger.
+      const old=entry.exitExecutionState||{};
+      const settled=old.settlementConfirmed===true;
+      const last=saintRows?.find(r=>r.orderId===entry.exitOrderId&&r.appliedFillCount>0);
+      if(!settled&&!last)return {recovered:false,reason:'r46_saint_historical_final_order_missing'};
+      const state={...old,...(!settled?last:{}),r44OwnedExitReceipts:saintRows};
+      const candidate={...entry,exitExecutionState:state};
+      const verified=verifyLiveRecoveryParentExit(candidate);
+      if(!verified.ok)return {recovered:false,reason:verified.reason};
+      assertAccountRecoveryAuthority?.();
+      const saved=await this.db.persistClosedSaintExitEvidence(entry,state);
+      return {recovered:saved?.ok===true,reason:saved?.reason||'r46_saint_exit_evidence_recovered'};
+    }
     // An orphaned pre-repair funded seat is not active broker exposure. Only
     // complete authenticated SELL history can close it; partial history must
     // wait for a separately proven market settlement rather than reopen it.
@@ -767,12 +878,34 @@ export class ProfitGuard {
     // but an old release may not have durably retained the strategy reason.
     // Use a neutral reconciliation reason unless a durable order receipt exists;
     // this prevents falsely firing profit-continuation side effects.
-    const decision={action:'broker_reconciled_exit',reason:'broker_reconciled_exit',peakPriceCents:entry.peakPriceCents,stopPriceCents:entry.stopPriceCents};
+    const athenaRecovery=isAthenaCapitalEntry(entry)?athenaRecoveredExitEvidence(entry,inspected.orders):null;
+    if(isAthenaCapitalEntry(entry)){
+      const owned=athenaRecovery?.receipt?.r44OwnedExitReceipts;
+      if(!Array.isArray(owned)||Math.abs(owned.reduce((sum,r)=>sum+Number(r.appliedFillCount),0)-historicalFilled)>1e-9
+        ||Math.abs(owned.reduce((sum,r)=>sum+Number(r.appliedFeeCents),0)-historicalFee)>1e-6
+        ||Math.abs(owned.reduce((sum,r)=>sum+Number(r.appliedNotionalCents),0)-historicalNotional)>1e-6)
+        return {recovered:false,reason:'r45_athena_exit_history_economic_conflict'};
+    }
+    const reason=athenaRecovery?.reason||'broker_reconciled_exit';
+    const saintFinal=saintRows?.filter(r=>r.appliedFillCount>0).at(-1)||null;
+    const saintState=saintFinal?{...saintFinal,r44OwnedExitReceipts:saintRows}:null;
+    const decision={action:'broker_reconciled_exit',reason,peakPriceCents:entry.peakPriceCents,stopPriceCents:entry.stopPriceCents,...(athenaRecovery?.stopTrigger?{r45AthenaStopTrigger:athenaRecovery.stopTrigger}:{})};
     let applied;
     try{
       applied=await this.applyExitFill(entry,decision,{fillCount:missingFill,fillPriceCents,
-        exitFeeCents:Math.max(0,missingFee),orderId:lastFilled?.orderId||entry.exitOrderId||null,clearClientId:true});
+        exitFeeCents:Math.max(0,missingFee),orderId:athenaRecovery?.lastOrderId||saintFinal?.orderId||lastFilled?.orderId||entry.exitOrderId||null,clearClientId:true,
+        // Claim every authenticated historical SELL in the SAME native
+        // financial update, including receipts older than the final order.
+        exitExecutionState:athenaRecovery?.receipt||saintState||{...(entry.exitExecutionState||{}),
+          r44OwnedExitReceipts:(inspected.orders||[]).map(order=>({
+            clientOrderId:order.clientOrderId,orderId:order.orderId,
+          }))},
+        ...(assertAccountRecoveryAuthority?{assertAccountRecoveryAuthority}:{})});
     }catch(error){
+      if(liveExitIdentityConflict(error)){
+        await this.recordLiveExitIdentityConflict(entry,error,{auditContext});
+        return{recovered:false,reason:'broker_exit_history_owner_conflict'};
+      }
       if(String(error?.message||'')!=='sag_exit_receipt_concurrent_change')throw error;
       await this.audit('live_exit_orphan_history_concurrent_change',{id:entry.id,ticker:entry.ticker,auditContext},'warning');
       return{recovered:false,reason:'broker_exit_history_concurrent_change'};
@@ -781,7 +914,8 @@ export class ProfitGuard {
     return{recovered:true,...applied};
   }
 
-  async quarantineZeroInventoryOrphan(entry,{ticker,brokerCount,observation,nowMs=Date.now()}={}) {
+  async quarantineZeroInventoryOrphan(entry,{ticker,brokerCount,observation,nowMs=Date.now(),assertAccountRecoveryAuthority=null}={}) {
+    assertAccountRecoveryAuthority?.();
     if(!entry||String(entry.mode||'')!=='LIVE'||remainingCount(entry)<=1e-9)return{quarantined:false,reason:'not_quarantinable'};
     if(brokerCount===null||brokerCount===undefined||brokerCount==='')return{quarantined:false,reason:'broker_inventory_unavailable'};
     const authoritativeBrokerCount=Number(brokerCount);
@@ -791,6 +925,7 @@ export class ProfitGuard {
     const state=observation||this.brokerOrphanCandidates.get(entry.id);
     if(!state||n(state.confirmations)<BROKER_ORPHAN_ZERO_CONFIRMATIONS||n(nowMs)-n(state.firstObservedAtMs)<BROKER_ORPHAN_ZERO_MIN_SPAN_MS)return{quarantined:false,reason:'zero_inventory_confirmation_pending'};
     const fresh=typeof this.db.entryById==='function'?await this.db.entryById(entry.id):entry;
+    assertAccountRecoveryAuthority?.();
     if(!fresh||remainingCount(fresh)<=1e-9||!['open','exit_pending','pending_recovery'].includes(String(fresh.status||''))||fresh.exitClientOrderId)return{quarantined:false,reason:'entry_changed_before_quarantine'};
     const priorPostExit=fresh.postExitState&&typeof fresh.postExitState==='object'?fresh.postExitState:{};
     // Broker inventory is exactly zero after repeated confirmation. The
@@ -810,7 +945,7 @@ export class ProfitGuard {
           financialStatus:'BROKER_FLAT_FINANCIAL_RECONCILIATION_PENDING',
         }},
       };
-      if(!await this.persistLiveExitSnapshot(fresh,closePatch))
+      if(!await this.persistLiveExitSnapshot(fresh,closePatch,{assertAccountRecoveryAuthority}))
         return{quarantined:false,closed:false,reason:'entry_changed_before_close'};
       this.brokerOrphanCandidates.delete(fresh.id);
       this.atomicThunderStates.delete(fresh.id);
@@ -836,7 +971,7 @@ export class ProfitGuard {
       postExitState:{...priorPostExit,brokerOwnershipQuarantine:quarantine},
       updatedAtMs:n(nowMs),
     };
-    if(!await this.persistLiveExitSnapshot(fresh,quarantinePatch))
+    if(!await this.persistLiveExitSnapshot(fresh,quarantinePatch,{assertAccountRecoveryAuthority}))
       return{quarantined:false,reason:'entry_changed_before_quarantine'};
     this.brokerOrphanCandidates.delete(fresh.id);
     this.atomicThunderStates.delete(fresh.id);
@@ -850,23 +985,29 @@ export class ProfitGuard {
     return{quarantined:true,id:fresh.id,status:BROKER_ORPHAN_STATUS,remaining:remainingCount(fresh)};
   }
 
-  async reconcileBrokerOwnershipShortfall({ticker,brokerCount=null,entries=[],nowMs=Date.now()}={}) {
+  async reconcileBrokerOwnershipShortfall({ticker,brokerCount=null,entries=[],nowMs=Date.now(),assertAccountRecoveryAuthority=null}={}) {
+    assertAccountRecoveryAuthority?.();
     const candidates=(entries||[]).filter((e)=>e&&String(e.mode||'')==='LIVE'&&String(e.ticker||'')===String(ticker||'')&&remainingCount(e)>1e-9);
     let recovered=0;
     const authoritativeNoFill=[];
     for(const original of candidates){
       let entry=typeof this.db.entryById==='function'?await this.db.entryById(original.id):original;
+      assertAccountRecoveryAuthority?.();
       if(!entry||remainingCount(entry)<=1e-9||!['open','exit_pending','pending_recovery'].includes(String(entry.status||'')))continue;
       let out=null;
       if(entry.exitClientOrderId){
         this.brokerOrphanCandidates.delete(entry.id);
         const reason=String(entry.closeReason||'broker_reconciled_exit');
-        out=await this.reconcileExistingExitIntent(entry,{action:reason,reason,peakPriceCents:entry.peakPriceCents,stopPriceCents:entry.stopPriceCents}).catch(()=>null);
+        out=await this.reconcileExistingExitIntent(entry,{action:reason,reason,peakPriceCents:entry.peakPriceCents,stopPriceCents:entry.stopPriceCents},
+          {assertAccountRecoveryAuthority}).catch(()=>null);
+        assertAccountRecoveryAuthority?.();
       }else{
         const prior=this.brokerOrphanCandidates.get(entry.id);
         const historyDue=!prior||n(nowMs)-n(prior.lastHistoryCheckedAtMs)>=BROKER_ORPHAN_HISTORY_RECHECK_MS;
         if(historyDue){
-          out=await this.recoverHistoricalExitFill(entry,{auditContext:'broker_reconciliation'}).catch(()=>null);
+          out=await this.recoverHistoricalExitFill(entry,{auditContext:'broker_reconciliation',
+            ...(assertAccountRecoveryAuthority?{assertAccountRecoveryAuthority}:{})}).catch(()=>null);
+          assertAccountRecoveryAuthority?.();
           const flat=Number.isFinite(Number(brokerCount))&&Math.abs(Number(brokerCount))<=1e-9;
           const historyMiss=out?.reason==='no_authoritative_exit_fill'&&out?.authoritativeHistory;
           const historyUnknown=flat&&(out?.reason==='broker_exit_history_inconclusive'||out?.reason==='broker_exit_history_reader_unavailable');
@@ -901,7 +1042,9 @@ export class ProfitGuard {
     const authoritativeBrokerCount=(brokerCount===null||brokerCount===undefined||brokerCount==='')?NaN:Number(brokerCount);
     if(Number.isFinite(authoritativeBrokerCount)&&Math.abs(authoritativeBrokerCount)<=1e-9){
       for(const {entry,observation} of authoritativeNoFill){
-        const out=await this.quarantineZeroInventoryOrphan(entry,{ticker,brokerCount,observation,nowMs});
+        const out=await this.quarantineZeroInventoryOrphan(entry,{ticker,brokerCount,observation,nowMs,
+          ...(assertAccountRecoveryAuthority?{assertAccountRecoveryAuthority}:{})});
+        assertAccountRecoveryAuthority?.();
         if(out?.quarantined)quarantined+=1;
       }
     }else{
@@ -917,16 +1060,23 @@ export class ProfitGuard {
     if(typeof this.db.liveUnresolvedBrokerFlatEntries!=='function')return {ok:false,reason:'reader_unavailable'};
     if(typeof this.db.liveAccountSettlementProofs!=='function')return {ok:false,reason:'proof_reader_unavailable'};
     const s=this.getSettings();
-    const flat=await this.db.liveUnresolvedBrokerFlatEntries(s.ownerId,s.systemName,{limit:200}).catch(()=>[]);
+    const flat=await this.db.liveUnresolvedBrokerFlatEntries(s.ownerId,s.systemName).catch(()=>[]);
     if(!flat.length)return {ok:true,attributed:0};
-    const proofs=await this.db.liveAccountSettlementProofs(s.ownerId,{limit:100}).catch(()=>[]);
+    const proofs=await this.db.liveAccountSettlementProofs(s.ownerId,{tickers:[...new Set(flat.map(e=>e.ticker))]}).catch(()=>[]);
+    const amount=value=>(typeof value==='number'&&Number.isFinite(value)&&value>=0
+      ||typeof value==='string'&&/^(?:0|[1-9]\d*)(?:\.\d+)?$/.test(value)&&Number.isFinite(Number(value)))?Number(value):NaN;
+    const proofKey=(ticker,p)=>JSON.stringify([ticker,amount(p.exchangeIndex),amount(p.settledAtMs),p.marketResult]);
     const byTicker=new Map();
     const proofQty=new Map();
     for(const p of proofs){
       const proof=p.proof||{};
-      const qty=Number(proof.quantity||proof.ownedBuyQuantity||1);
-      proofQty.set(p.ticker,(proofQty.get(p.ticker)||0)+qty);
-      if(!byTicker.has(p.ticker))byTicker.set(p.ticker,proof);
+      const qty=amount(proof.quantity),shard=amount(proof.exchangeIndex),time=amount(proof.settledAtMs);
+      if(proof.ticker!==p.ticker||!(qty>0)||!Number.isSafeInteger(shard)||!Number.isSafeInteger(time)
+        ||time<=0||time>Date.now()+30000||!['yes','no'].includes(proof.marketResult))continue;
+      const key=proofKey(p.ticker,proof);
+      proofQty.set(key,(proofQty.get(key)||0)+qty);
+      if(!byTicker.has(p.ticker))byTicker.set(p.ticker,[]);
+      byTicker.get(p.ticker).push(proof);
     }
     let attributed=0;
     const grouped=new Map();
@@ -935,32 +1085,69 @@ export class ProfitGuard {
       grouped.get(e.ticker).push(e);
     }
     for(const [ticker,rows] of grouped){
-      const proof=byTicker.get(ticker);
-      if(!proof)continue;
-      const decision=attributeVerifiedSettlementToBrokerFlat({
-        marketResult:proof.marketResult,accountNetQuantity:proof.accountNetQuantity,
-        payoutCents:proof.marketResult==='no'?0:100,settledAtMs:proof.settledAtMs,
-        ticker,alreadySettledSameSide:Math.max(0,(proofQty.get(ticker)||0)),
-        brokerFlatRows:rows,
-      });
-      if(!decision.ok)continue;
-      for(const alloc of decision.allocations){
-        const entry=rows.find(r=>r.id===alloc.entryId);
-        if(!entry)continue;
-        const commit=await this.db.finalizeBrokerFlatEconomics(entry,{
-          type:'settlement',receiptAtMs:Number(alloc.settledAtMs),
-          grossProceedsCents:alloc.proceedsCents,exitFeeCents:0,provenance:{
-            version:'LIVE-BROKER-FLAT-ECONOMIC-REPLAY-V1',ticker,marketResult:alloc.marketResult,
-            quantity:alloc.quantity,soldCount:0,soldProceedsCents:0,soldFeeCents:0,
-            revenueCents:alloc.proceedsCents,settledAtMs:alloc.settledAtMs,
-            entryOrderId:entry.entryOrderId,entryClientOrderId:entry.entryClientOrderId,
-            source:'account_settlement_sibling_attribution',
-          },
-        }).catch((error)=>{
-          this.audit?.('live_broker_flat_attribution_rejected',{id:entry.id,ticker,reason:String(error?.message||error)},'warning').catch(()=>{});
-          return null;
+      const candidates=byTicker.get(ticker)||[],processed=new Set();let financialSeats,ownerMembership,sourceByOrder,members;
+      for(const proof of candidates){
+        const key=proofKey(ticker,proof),shard=amount(proof.exchangeIndex),net=amount(proof.accountNetQuantity);
+        if(processed.has(key)||!Number.isFinite(net))continue;
+        const scopedRows=rows.filter(e=>e.ownerId===s.ownerId&&e.systemName===s.systemName&&e.mode==='LIVE'
+          &&amount(e.entryConfig?.brokerRouting?.exchangeIndex)===shard&&isBrokerFlatEconomicUnknown(e));
+        if(!scopedRows.length)continue;
+        if(typeof this.db.liveCapitalTickerHistory!=='function')continue;
+        if(financialSeats===undefined){
+          try{
+            financialSeats=(await this.db.liveCapitalTickerHistory(s.ownerId,ticker)).filter(e=>e.status!=='entry_pending');
+            ownerMembership=settlementOwnerMembership(financialSeats.map(e=>e.id));
+            sourceByOrder=new Map(financialSeats.map(e=>[e.entryOrderId,e]));members=new Set(financialSeats.map(e=>e.id));
+          }catch{financialSeats=null;}
+        }
+        if(!financialSeats)continue;
+        const source=sourceByOrder.get(proof.entryOrderId);
+        if(!source||source.entryClientOrderId!==proof.entryClientOrderId||source.status!=='closed'
+          ||authorityHash(source.exitExecutionState?.brokerSettlementProof)!==authorityHash(proof))continue;
+        let ownership;
+        if(['LIVE-MULTISEAT-SETTLEMENT-V3','LIVE-BROKER-FLAT-ECONOMIC-REPLAY-V2'].includes(proof.version)){
+          if(!verifySettlementOwnerMembership(source.id,proof.ownerSeatProof))continue;
+          const expected=ownerMembership(source.id);
+          if(expected.root!==proof.ownerSeatProof.root||expected.count!==proof.ownerSeatProof.count)continue;
+          if(scopedRows.some(e=>!members.has(e.id)))continue;
+          ownership=id=>({version:'LIVE-BROKER-FLAT-ECONOMIC-REPLAY-V2',ownerSeatProof:ownerMembership(id)});
+        }else if(['LIVE-MULTISEAT-SETTLEMENT-V2','LIVE-BROKER-FLAT-ECONOMIC-REPLAY-V1'].includes(proof.version)){
+          const ids=proof.ownerSeatIds,members=Array.isArray(ids)?new Set(ids):null;
+          if(!members||ids.some(id=>typeof id!=='string'||!id.trim())||members.size!==ids.length
+            ||scopedRows.some(e=>!members.has(e.id)))continue;
+          // Retain the proven legacy owner set without copying its entire ID
+          // list into every new receipt. Existing V1 receipts remain readable.
+          const legacyMembership=settlementOwnerMembership(ids);
+          ownership=id=>({version:'LIVE-BROKER-FLAT-ECONOMIC-REPLAY-V2',ownerSeatProof:legacyMembership(id)});
+        }else continue;
+        const decision=attributeVerifiedSettlementToBrokerFlat({
+          marketResult:proof.marketResult,accountNetQuantity:net,
+          payoutCents:proof.marketResult==='no'?0:100,settledAtMs:amount(proof.settledAtMs),
+          ticker,alreadySettledSameSide:proofQty.get(key),brokerFlatRows:scopedRows,
         });
-        if(commit?.applied)attributed++;
+        if(!decision.ok)continue;
+        processed.add(key);const byId=new Map(scopedRows.map(e=>[e.id,e]));
+        for(const alloc of decision.allocations){
+          const entry=byId.get(alloc.entryId);
+          if(!entry)continue;
+          const commit=await this.db.finalizeBrokerFlatEconomics(entry,{
+            type:'settlement',receiptAtMs:Number(alloc.settledAtMs),
+            grossProceedsCents:alloc.proceedsCents,exitFeeCents:0,provenance:{
+              ...ownership(entry.id),ticker,marketResult:alloc.marketResult,
+              // Account identity is inherited from the proven source receipt.
+              // It must never be filled in from the target ledger or a default.
+              exchangeIndex:proof.exchangeIndex,accountNetQuantity:net,
+              quantity:alloc.quantity,soldCount:0,soldProceedsCents:0,soldFeeCents:0,
+              revenueCents:alloc.proceedsCents,settledAtMs:alloc.settledAtMs,
+              entryOrderId:entry.entryOrderId,entryClientOrderId:entry.entryClientOrderId,
+              source:'account_settlement_sibling_attribution',
+            },
+          }).catch((error)=>{
+            this.audit?.('live_broker_flat_attribution_rejected',{id:entry.id,ticker,reason:String(error?.message||error)},'warning').catch(()=>{});
+            return null;
+          });
+          if(commit?.applied)attributed++;
+        }
       }
     }
     return {ok:true,attributed};
@@ -1320,6 +1507,10 @@ export class ProfitGuard {
       exitBidCents:bid,
       updatedAtMs:Date.now(),
     };
+    if(isAthenaCapitalEntry(entry)){
+      const t=athenaStopTrigger(entry,{confirmed:state.auroraTouchVerification==='FRESH_EXECUTABLE_BOOK',dangerLineCents:danger,bidCents:state.auroraTouchBidCents,executableBidCents:state.auroraTouchExecutableBidCents,verifiedAtMs:state.auroraTouchVerifiedAtMs,bookMs:state.auroraTouchBookMs});
+      if(t)committedState.r45AthenaStopTrigger=t;
+    }
     await this.db.updateEntry(entry.id, {
       stopGuardState:committedState,
       currentPriceCents:bid,
@@ -1378,6 +1569,7 @@ export class ProfitGuard {
       const fresh=verification.quote||q;
       const sellBid=n(verification.executableBidCents, verification.bidCents);
       const decision={action:'hard_stop',exitPriceCents:coffinDanger,liveExitPriceCents:sellBid,reason:'hard_stop_loss',guardState:'FREEZING_COFFIN_EXIT',stopPriceCents:coffinDanger,peakPriceCents:Math.max(n(entry.peakPriceCents,entry.entryPriceCents),sellBid),freezingCoffin:coffin.version};
+      if(isAthenaCapitalEntry(entry))decision.r45AthenaStopTrigger=athenaStopTrigger(entry,verification);
       this.setState(entry, decision);
       const out=entry.mode==='LIVE'?await this.liveExit(entry, decision):await this.simulationExit(entry, decision, fresh);
       return {handled:true,result:out};
@@ -1699,20 +1891,22 @@ export class ProfitGuard {
     const qty = Math.max(1e-9, n(count));
     const originalQty = Math.max(qty, n(entry.count, qty));
     const entryFee = allocatedEntryFee(entry, qty, settings);
-    const expectedExitFee = n(settings.simFeeCents) * qty;
+    const expectedExitFee = virtualFixedFee(entry,settings) * qty;
     // The +net covenant belongs to the original Hunter allocation, not merely
     // whatever quantity happens to remain after a partial IOC. Otherwise each
     // partial fill would silently shrink the required total profit and could
     // let the final aggregate trade close below +1c per original contract.
     const requiredNetTotal = n(minimumNetProfitPerContractCents) * originalQty;
+    const commonTarget=capitalTargetPrice(entry,qty,requiredNetTotal);if(commonTarget!==null)return commonTarget;
     const requiredDelta = (requiredNetTotal - n(entry.pnlCents) + entryFee + expectedExitFee) / qty;
     return clamp(Math.ceil(n(entry.entryPriceCents) + requiredDelta - 1e-9), 0, 100);
   }
 
   economicBreakEvenPriceCents(entry, count, settings) {
     const qty = Math.max(1e-9, n(count));
+    const commonTarget=capitalTargetPrice(entry,qty,0);if(commonTarget!==null)return commonTarget;
     const entryFee = allocatedEntryFee(entry, qty, settings);
-    const expectedExitFee = n(settings.simFeeCents) * qty;
+    const expectedExitFee = virtualFixedFee(entry,settings) * qty;
     // pnlCents contains any already-realized partial-exit P/L. The remaining
     // liquidation price must therefore cover that accumulated result plus the
     // remaining allocated entry fee and expected exit fee. Ceil is deliberate:
@@ -1722,11 +1916,11 @@ export class ProfitGuard {
   }
 
 
-  aggregateExecutableNetCents(entry, count, executableBidCents, settings) {
+  aggregateExecutableNetCents(entry, count, executableBidCents, settings, consumedLevels=null) {
     const qty = Math.max(0, n(count));
     if (qty <= 1e-9 || !Number.isFinite(Number(executableBidCents))) return null;
     const entryFee = allocatedEntryFee(entry, qty, settings);
-    const expectedExitFee = n(settings.simFeeCents) * qty;
+    const expectedExitFee = capitalExitFee(entry,qty,n(executableBidCents),consumedLevels)??virtualFixedFee(entry,settings) * qty;
     return n(entry.pnlCents) + (n(executableBidCents) - n(entry.entryPriceCents)) * qty - entryFee - expectedExitFee;
   }
 
@@ -1740,6 +1934,7 @@ export class ProfitGuard {
 
   infinityBreakTargetPriceCents(entry, count, settings, targetNetCents = 0) {
     const qty=Math.max(1e-9,n(count));
+    const commonTarget=capitalTargetPrice(entry,qty,targetNetCents);if(commonTarget!==null)return commonTarget;
     // LIVE Kalshi exit fees are price-dependent. Search the integer contract
     // prices exactly rather than reusing the SIM linear approximation.
     for(let px=1;px<=99;px+=1){
@@ -1816,8 +2011,9 @@ export class ProfitGuard {
 
   priceForAggregateNetTargetCents(entry, count, settings, targetNetCents = 0) {
     const qty = Math.max(1e-9, n(count));
+    const commonTarget=capitalTargetPrice(entry,qty,targetNetCents);if(commonTarget!==null)return commonTarget;
     const entryFee = allocatedEntryFee(entry, qty, settings);
-    const expectedExitFee = n(settings.simFeeCents) * qty;
+    const expectedExitFee = virtualFixedFee(entry,settings) * qty;
     const requiredDelta = (n(targetNetCents) - n(entry.pnlCents) + entryFee + expectedExitFee) / qty;
     return clamp(Math.ceil(n(entry.entryPriceCents) + requiredDelta - 1e-9), 0, 100);
   }
@@ -1827,9 +2023,10 @@ export class ProfitGuard {
     const qty = Math.max(0, n(entry.count));
     if (qty <= 1e-9 || !Number.isFinite(Number(priceCents))) return null;
     const entryFee = totalEntryFee(entry, settings);
-    const exitFee = settlement ? 0 : String(entry?.mode||'SIMULATION').toUpperCase()==='LIVE'
+    const commonFee=r42AthenaVirtualFeePerContract(entry);
+    const exitFee = settlement ? 0 : commonFee!==null ? commonFee*qty : capitalExitFee(entry,qty,n(priceCents))??(String(entry?.mode||'SIMULATION').toUpperCase()==='LIVE'
       ? Math.max(n(settings.simFeeCents)*qty,kalshiGeneralTakerFeeEstimateCents({count:qty,priceCents:n(priceCents)}))
-      : n(settings.simFeeCents) * qty;
+      : n(settings.simFeeCents) * qty);
     return (n(priceCents) - n(entry.entryPriceCents)) * qty - entryFee - exitFee;
   }
 
@@ -1995,11 +2192,11 @@ export class ProfitGuard {
     const executableNetCents = fullExecutable
       ? (infinityBreak
         ? n(entry.pnlCents)+(n(executableBidCents)-n(entry.entryPriceCents))*remain-infinityBreakAllocatedEntryFee(entry,remain,settings)-infinityBreakExpectedExitFee(entry,remain,executableBidCents,settings,exec?.consumedLevels)
-        : this.aggregateExecutableNetCents(entry, remain, executableBidCents, settings))
+        : this.aggregateExecutableNetCents(entry, remain, executableBidCents, settings,exec?.consumedLevels))
       : null;
     const lowestConsumedCents = fullExecutable ? n(exec?.lowestConsumedCents,executableBidCents) : null;
     const expectedExitFeeCents = fullExecutable
-      ? (infinityBreak ? infinityBreakExpectedExitFee(entry, remain, executableBidCents, settings,exec?.consumedLevels) : n(settings.simFeeCents) * remain)
+      ? (infinityBreak ? infinityBreakExpectedExitFee(entry, remain, executableBidCents, settings,exec?.consumedLevels) : capitalExitFee(entry,remain,executableBidCents,exec?.consumedLevels)??virtualFixedFee(entry,settings) * remain)
       : null;
     const entryFeeCents = infinityBreak ? infinityBreakAllocatedEntryFee(entry, remain, settings) : allocatedEntryFee(entry, remain, settings);
     const qualifies = fullExecutable && n(executableNetCents, -Infinity) + 1e-9 >= targetNetCents;
@@ -2231,7 +2428,7 @@ export class ProfitGuard {
     }
 
     const executableBidCents=n(exec.avgCents);
-    const executableNetCents=this.aggregateExecutableNetCents(entry,count,executableBidCents,settings);
+    const executableNetCents=this.aggregateExecutableNetCents(entry,count,executableBidCents,settings,exec?.consumedLevels);
     const pliState=this.profitLearningStatus(entry.id);
     if(observedBookMs>Math.max(n(pliState?.lastObservedAtMs),n(this.profitLearningQueuedAtMs.get(entry.id)))){
       this.queueProfitLearningObservation(entry,{fullExecutable:true,executableBidCents,executableNetCents,observedAtMs:observedBookMs});
@@ -2333,7 +2530,7 @@ export class ProfitGuard {
     }
 
     const executableBidCents = n(exec.avgCents);
-    const executableNetCents = this.aggregateExecutableNetCents(entry, count, executableBidCents, settings);
+    const executableNetCents = this.aggregateExecutableNetCents(entry, count, executableBidCents, settings,exec?.consumedLevels);
     const freshObservation = observedBookMs > n(state?.lastObservedBookMs);
     const pliState = this.profitLearningStatus(entry.id);
     if (observedBookMs > Math.max(n(pliState?.lastObservedAtMs),n(this.profitLearningQueuedAtMs.get(entry.id)))) {
@@ -2519,7 +2716,7 @@ export class ProfitGuard {
     }
 
     const executableBidCents = n(exec.avgCents);
-    const executableNetCents = this.aggregateExecutableNetCents(entry, count, executableBidCents, settings);
+    const executableNetCents = this.aggregateExecutableNetCents(entry, count, executableBidCents, settings,exec?.consumedLevels);
     const freshObservation = observedBookMs > n(state?.lastObservedBookMs);
     const pliState = this.profitLearningStatus(entry.id);
     if (observedBookMs > Math.max(n(pliState?.lastObservedAtMs), n(this.profitLearningQueuedAtMs.get(entry.id)))) {
@@ -3252,9 +3449,114 @@ export class ProfitGuard {
     }
   }
 
+  /** A partially filled IOC is real exposure even while its BUY remainder
+   * is still working. Cancel only that exact owned remainder, persist intent
+   * before mutation, and require terminal authenticated cumulative fills
+   * before handing the full actual position to the ordinary protection path.
+   * Entry Stop/disarm/mode controls never disable protection of owned capital.
+   */
+  async resolveR44PendingBuyRemainder(entry){
+    const markerVersion='R44-ENTRY-REMAINDER-CANCEL-V1';
+    if(entry.mode!=='LIVE'||entry.status!=='entry_pending'
+      ||(!String(entry.conceptName||'').startsWith('R17:')&&!isAthenaCapitalEntry(entry))||entry.executionClass!=='CAPITAL'
+      ||!entry.entryOrderId||entry.entryConfig?.entryFillProof?.authoritative!==true)
+      return {entry,terminal:false};
+    if(typeof this.kalshi.cancelRemainingEntryOrder!=='function'){
+      await this.audit('r44_partial_entry_protection_unresolved',{id:entry.id,
+        reason:'exact_buy_remainder_cancel_unavailable'},'error');
+      return {entry,terminal:false};
+    }
+    let current=entry,ownedToken=null;
+    const ownerCurrent=()=>{
+      const s=this.getSettings();
+      return s.systemName===entry.systemName&&s.ownerId===entry.ownerId;
+    };
+    const sameIntent=x=>x&&x.id===entry.id&&x.mode==='LIVE'&&x.status==='entry_pending'
+      &&x.executionClass==='CAPITAL'&&x.archived!==true
+      &&x.systemName===entry.systemName&&x.ownerId===entry.ownerId
+      &&x.ticker===entry.ticker&&x.entryOrderId===entry.entryOrderId
+      &&x.entryClientOrderId===entry.entryClientOrderId;
+    const prior=entry.entryConfig?.r44EntryRemainderCancellation;
+    const priorMatches=prior?.version===markerVersion&&prior.orderId===entry.entryOrderId
+      &&prior.clientOrderId===entry.entryClientOrderId;
+    // A restarted worker reads the original cancellation outcome. It never
+    // creates a second BUY or assumes that a lost cancellation reply succeeded.
+    const readOnly=priorMatches&&prior.phase!=='DEFERRED_NO_SEND';
+    const beforeDispatch=async()=>{
+      if(!ownerCurrent())return {ok:false,reason:'r44_partial_entry_owner_changed'};
+      const fresh=await this.db.entryById(entry.id);
+      if(!sameIntent(fresh))return {ok:false,ambiguous:true,reason:'r44_partial_entry_receipt_changed'};
+      current=fresh;
+      const previous=fresh.entryConfig?.r44EntryRemainderCancellation;
+      if(previous&&previous.phase!=='DEFERRED_NO_SEND')
+        return {ok:false,ambiguous:true,reason:'r44_partial_entry_cancel_already_recorded'};
+      const token=randomUUID();
+      const marker={version:markerVersion,orderId:entry.entryOrderId,
+        clientOrderId:entry.entryClientOrderId,token,phase:'INTENT_RECORDED',
+        attemptNo:Math.min(2147483646,Number(previous?.attemptNo||0)+1),recordedAtMs:Date.now()};
+      const saved=await this.persistPendingEntryResult(fresh,{
+        entryConfig:{...fresh.entryConfig,r44EntryRemainderCancellation:marker},updatedAtMs:Date.now()});
+      current=saved.entry;
+      if(!saved.applied)return {ok:false,ambiguous:true,reason:'r44_partial_entry_cancel_commit_fenced'};
+      ownedToken=token;return {ok:true,dispatchToken:token};
+    };
+    const confirmDispatch=()=>ownedToken&&ownerCurrent()?{ok:true}:
+      {ok:false,reason:'r44_partial_entry_cancel_final_owner_changed'};
+    let result;
+    try{result=await this.kalshi.cancelRemainingEntryOrder({orderId:entry.entryOrderId,
+      clientOrderId:entry.entryClientOrderId,ticker:entry.ticker,
+      exchangeIndex:entry.entryConfig?.brokerRouting?.exchangeIndex??null},
+      {beforeDispatch,confirmDispatch,readOnly});}
+    catch{
+      await this.audit('r44_partial_entry_protection_unresolved',{id:entry.id,
+        reason:'exact_buy_remainder_cancel_uncertain'},'error');
+      return {entry:current,terminal:false};
+    }
+    // This financial receipt comes only from the exact owned broker reader.
+    // The cancellation HTTP acknowledgement alone is never fill finality.
+    const terminal=result?.ok===true&&result.authoritative===true&&result.found===true
+      &&terminalOrder(result.order)&&result.order.orderId===entry.entryOrderId
+      &&result.order.clientOrderId===entry.entryClientOrderId;
+    let latest=await this.db.entryById(entry.id);
+    if(!sameIntent(latest))return {entry:latest||current,terminal:false};
+    const marker=latest.entryConfig?.r44EntryRemainderCancellation;
+    if(marker?.version===markerVersion&&marker.orderId===entry.entryOrderId
+      &&marker.clientOrderId===entry.entryClientOrderId){
+      // A read-only observer, or a caller refused before it acquired intent,
+      // does not own another invocation's cancellation outcome. In particular
+      // its stale nonterminal read must never erase a newer zero-send proof or
+      // terminal receipt. Only this invocation's still-current intent may
+      // become uncertain/deferred; an exact terminal broker read can advance
+      // any marker for this same owned order.
+      const ownsCurrentIntent=ownedToken!==null&&marker.token===ownedToken
+        &&marker.phase==='INTENT_RECORDED';
+      const provenUnsent=result?.cancellation?.localNoSend===true&&ownedToken!==null
+        &&result.cancellation.dispatchToken===ownedToken&&marker.token===ownedToken;
+      if(terminal||ownsCurrentIntent){
+        const next={...marker,phase:terminal?'TERMINAL_VERIFIED':provenUnsent?'DEFERRED_NO_SEND':'UNCERTAIN',
+          lastObservedAtMs:Date.now(),reason:String(result?.reason||'broker_readback_required').slice(0,120)};
+        const saved=await this.persistPendingEntryResult(latest,{
+          entryConfig:{...latest.entryConfig,r44EntryRemainderCancellation:next},updatedAtMs:Date.now()});
+        latest=saved.entry;
+      }
+    }
+    if(!terminal){
+      await this.audit('r44_partial_entry_protection_unresolved',{id:entry.id,
+        reason:String(result?.reason||'broker_terminal_readback_required').slice(0,120)},'error');
+      return {entry:latest,terminal:false};
+    }
+    return {entry:latest,terminal:true,inspected:{found:true,authoritative:true,order:result.order}};
+  }
+
   async reconcilePending(entry) {
     if (isShadowSaintEntry(entry)) return {ok:false, closed:false, reason:"shadow_saint_no_broker"};
     if (entry.mode !== 'LIVE' || !entry.entryClientOrderId || entry.status!=='entry_pending') return entry;
+    if(isAthenaCapitalEntry(entry)&&entry.entryConfig.athenaCapital.dispatchState==='RESERVED'){
+      // RESERVED cannot have reached transport. Its abandonment CAS races
+      // safely with the native INTENT claim; never infer no-send from absence.
+      if(await this.db.retireUndispatchedAthenaEntry(entry))return await this.db.entryById(entry.id)||entry;
+      return entry;
+    }
     entry=structuredClone(entry);
     const inspectedById = entry.entryOrderId && typeof this.kalshi.inspectOrderById === 'function'
       ? await this.kalshi.inspectOrderById(entry.entryOrderId, entry.entryClientOrderId, entry.ticker, 'bid').catch(() => ({ found:false, authoritative:false, order:null }))
@@ -3265,10 +3567,23 @@ export class ProfitGuard {
       Math.floor(entry.openedAtMs / 1000) - 120,
       2, 'bid',
     ).catch(() => ({ found: false, authoritative: false, order: null }));
-
+    return this.#applyPendingInspection(entry,inspected);
+  }
+  async #applyPendingInspection(entry,inspected,{allowCancellation=true}={}){
+    if(entry?.mode!=='LIVE'||entry.status!=='entry_pending')return entry;
     const truth = inspected?.authoritative ? inspected.order : null;
     if (!inspected?.authoritative) {
       await this.audit('entry_pending_broker_truth_incomplete', {id:entry.id,ticker:entry.ticker,clientOrderId:entry.entryClientOrderId,orderId:entry.entryOrderId||null,reason:inspected?.reason||'unverified_broker_state'}, 'warning');
+      return entry;
+    }
+    // Exact authenticated identity is required before an Athena disposition
+    // advances. A missing/ambiguous quantity is not a terminal zero-fill.
+    if (truth && isAthenaCapitalEntry(entry) && (inspected.found!==true
+        ||typeof truth.orderId!=='string'||!truth.orderId
+        ||truth.clientOrderId!==entry.entryClientOrderId||truth.ambiguous===true
+        ||!Number.isFinite(truth.fillCount)||truth.fillCount<0)) {
+      await this.audit('entry_pending_broker_identity_or_quantity_incomplete',
+        {id:entry.id,ticker:entry.ticker,clientOrderId:entry.entryClientOrderId},'warning');
       return entry;
     }
     if (truth?.orderId && entry.entryOrderId && truth.orderId !== entry.entryOrderId) {
@@ -3305,11 +3620,16 @@ export class ProfitGuard {
         count:truth.fillCount,remainingCount:truth.fillCount,
         entryPriceCents:Number(truth.averageFillPriceCents),
         entryFeeCents:Number(truth.feePaidCents),
-        entryConfig:{...(entry.entryConfig||{}),entryFillProof:{version:'ENTRY-FILL-REPORT-V1',authoritative:true,filledCount:truth.fillCount,averageFillPriceCents:truth.averageFillPriceCents,feePaidCents:truth.feePaidCents,orderId:truth.orderId||entry.entryOrderId,clientOrderId:entry.entryClientOrderId,observedAtMs:Date.now()}},updatedAtMs:Date.now()};
+        entryConfig:{...(entry.entryConfig||{}),entryFillProof:{version:'ENTRY-FILL-REPORT-V1',authoritative:true,filledCount:Number(truth.fillCount),averageFillPriceCents:Number(truth.averageFillPriceCents),feePaidCents:Number(truth.feePaidCents),orderId:truth.orderId||entry.entryOrderId,clientOrderId:entry.entryClientOrderId,observedAtMs:Date.now()}},updatedAtMs:Date.now()};
       const saved=await this.persistPendingEntryResult(entry,patch);
       if(!saved.applied)return saved.entry;
       await this.audit('entry_pending_nonterminal_partial_held',{id:entry.id,ticker:entry.ticker,orderId:patch.entryOrderId,confirmedFillCount:truth.fillCount},'warning');
-      return {...entry,...patch};
+      if(allowCancellation&&(String(entry.conceptName||'').startsWith('R17:')||isAthenaCapitalEntry(entry))){
+        const resolved=await this.resolveR44PendingBuyRemainder(saved.entry);
+        if(resolved.terminal)return this.#applyPendingInspection(resolved.entry,resolved.inspected,{allowCancellation:false});
+        return resolved.entry;
+      }
+      return saved.entry;
     }
     if (truth?.fillCount > 0) {
       const price = Number(truth.averageFillPriceCents);
@@ -3329,9 +3649,15 @@ export class ProfitGuard {
       const lpFinalFillChanged=(plasmaScaleInOwnsAurora(entry)||greatHornOwnsIndependentAurora(entry))&&entryConfig?.aurora?.frozen===true&&(
         Number(entryConfig.aurora.originalContractCount)!==Number(truth.fillCount)
         ||Number(entryConfig.aurora.entryPriceCents)!==price||Number(entryConfig.aurora.entryFeeCents)!==fee);
-      if((entryConfig?.auroraPending?.version===AURORA_EXECUTION.version && !(entryConfig?.aurora?.frozen===true))||lpFinalFillChanged){
+      const capitalPolicy=capitalPolicyForEntry(entry);
+      if((entryConfig?.auroraPending?.version===AURORA_EXECUTION.version && (capitalPolicy||!(entryConfig?.aurora?.frozen===true)))||lpFinalFillChanged){
         const frozenDamagePercent=n(entryConfig?.auroraDamageControlPercent,n(entryConfig?.athenaFire?.auroraDamageControlPercent,n(settings.auroraDamageControlPercent,AURORA_EXECUTION.defaultDamageControlPercent)));
-        const aurora=calculateAuroraSnapshotFromFeeModel({entryPriceCents:price,count:truth.fillCount,entryFeeCents:fee,mode:'LIVE',simFeeCents:n(settings.simFeeCents),damageControlPercent:frozenDamagePercent,calculatedAtMs:Date.now()});
+        const aurora=capitalPolicy?capitalAurora(capitalPolicy,{entryPriceCents:price,count:Number(truth.fillCount),entryFeeCents:fee,mode:'LIVE',damageControlPercent:frozenDamagePercent,calculatedAtMs:Date.now()}):calculateAuroraSnapshotFromFeeModel({entryPriceCents:price,count:truth.fillCount,entryFeeCents:fee,mode:'LIVE',simFeeCents:n(settings.simFeeCents),damageControlPercent:frozenDamagePercent,calculatedAtMs:Date.now()});
+        if(capitalPolicy){
+          // Record estimate-versus-broker evidence; never override actual fees.
+          entryConfig.capitalEconomicReceipt={version:capitalPolicy.version,feeAuthority:'AUTHENTICATED_BROKER',
+            count:Number(truth.fillCount),priceCents:price,feeCents:fee,observedAtMs:Date.now()};
+        }
         delete entryConfig.auroraPending;
         if(!aurora.ok){
           // The BUY was durably owned before submission. If the exact broker fill
@@ -3343,6 +3669,7 @@ export class ProfitGuard {
           const emergencyPriceLoss=qty;
           const withinOneCent=(emergencyPriceLoss+fee)<=maxLoss+1e-9;
           entryConfig.auroraFault={version:AURORA_EXECUTION.version,policyRevision:AURORA_EXECUTION.policyRevision,reason:aurora.reason||'reconciled_fee_overrun',detectedAtMs:Date.now(),unprotectable:!withinOneCent};
+          // Preserve the immutable preflight protection evidence for verified-loss lineage. The pending forced exit below remains authoritative.
           stopLossCents=1;
           stopPriceCents=Math.max(0,price-1);
           forcedProtectionReason='aurora_covenant_fault';
@@ -3353,8 +3680,13 @@ export class ProfitGuard {
           entryConfig.aurora=aurora;
         }
       }
+      if(isAthenaCapitalEntry(entry)&&entryConfig.freezingCoffin?.enabled===true&&!forcedProtectionReason){
+        const coffin=freezingCoffinSnapshot({entryPriceCents:price,maxDropCents:entryConfig.freezingCoffin.maxDropCents,calculatedAtMs:Date.now()});
+        if(coffin.ok){entryConfig.freezingCoffin=coffin;stopLossCents=coffin.stopDistanceCents;stopPriceCents=coffin.dangerPriceCents;}
+        else {forcedProtectionReason='aurora_covenant_fault';entryConfig.auroraFault={version:AURORA_EXECUTION.version,reason:coffin.reason,detectedAtMs:Date.now(),unprotectable:true};}
+      }
       const patch = {
-        status:forcedProtectionReason?'exit_pending':'open',entryPriceCents:price,entryOrderId:truth.orderId,count:truth.fillCount,remainingCount:truth.fillCount,entryFeeCents:fee,
+        status:forcedProtectionReason?'exit_pending':'open' ,entryPriceCents:price,entryOrderId:truth.orderId,count:truth.fillCount,remainingCount:truth.fillCount,entryFeeCents:fee,
         currentPriceCents:price,peakPriceCents:price,stopLossCents,stopPriceCents,entryConfig,closeReason:forcedProtectionReason,updatedAtMs:Date.now(),
       };
       const saved=await this.persistPendingEntryResult(entry,patch);
@@ -3364,10 +3696,22 @@ export class ProfitGuard {
     }
 
     if (truth && terminalOrder(truth)) {
-      const saved=await this.persistPendingEntryResult(entry,{status:'rejected',remainingCount:0,entryOrderId:truth.orderId,updatedAtMs:Date.now()});
+      const athena=isAthenaCapitalEntry(entry);
+      const athenaReceipt=athena?athenaTerminalNoFillReceipt(entry,inspected):null;
+      if(athena&&!athenaReceipt)return entry;
+      const marker=athenaReceipt||(entry.conceptName?.startsWith('R17:')&&truth.orderId&&truth.fillCount===0
+        ?{version:'R44-BROKER-TERMINAL-NO-FILL-V1',authoritative:true,orderId:truth.orderId,
+          clientOrderId:entry.entryClientOrderId,filledCount:0,observedAtMs:Date.now()}:null);
+      const terminalNoFill=marker?{entryConfig:{...entry.entryConfig,r44BrokerTerminalNoFill:marker,
+        ...(athena?{athenaCapital:{...entry.entryConfig.athenaCapital,dispatchState:'BROKER_TERMINAL_UNFILLED'}}:{})}}:{};
+      const saved=await this.persistPendingEntryResult(entry,{status:'rejected',remainingCount:0,entryOrderId:truth.orderId,
+        ...(athena?{closeReason:'r50_athena_broker_terminal_zero_fill'}:{}),updatedAtMs:Date.now(),...terminalNoFill});
       if(!saved.applied)return saved.entry;
-      await this.audit('entry_pending_reconciled_unfilled', { id: entry.id, ticker: entry.ticker, clientOrderId: entry.entryClientOrderId, orderId: truth.orderId });
-      return { ...entry, status: 'rejected', remainingCount: 0, entryOrderId: truth.orderId };
+      await this.audit('entry_pending_reconciled_unfilled', { id:entry.id,ticker:entry.ticker,
+        clientOrderId:entry.entryClientOrderId,orderId:truth.orderId,
+        ...(athena?{disposition:'BROKER_TERMINAL_UNFILLED',retryAllowed:false}:{}) });
+      // Return the same committed evidence seen by restart/history readers.
+      return saved.entry;
     }
 
     if (!truth && inspected.authoritative && Date.now() - n(entry.updatedAtMs, entry.openedAtMs) >= AMBIGUOUS_ORDER_GRACE_MS) {
@@ -3379,7 +3723,7 @@ export class ProfitGuard {
     return entry;
   }
 
-  async applyExitFill(entry, decision, { fillCount, fillPriceCents, exitFeeCents = 0, orderId = null, clearClientId = true, exitExecutionState = null, expectedExitReceipt = null }) {
+  async applyExitFill(entry, decision, { fillCount, fillPriceCents, exitFeeCents = 0, orderId = null, clearClientId = true, exitExecutionState = null, expectedExitReceipt = null, assertAccountRecoveryAuthority = null, simulatedDepth = null }) {
     if (isShadowSaintEntry(entry)) return {ok:false, closed:false, reason:"shadow_saint_no_broker"};
     const s = this.getSettings();
     const filled = Math.max(0, Math.min(remainingCount(entry), n(fillCount)));
@@ -3398,7 +3742,7 @@ export class ProfitGuard {
     const exitFilledCount = n(entry.exitFilledCount) + filled;
     const exitNotionalCents = n(entry.exitNotionalCents) + px * filled;
     const averageExit = exitFilledCount > 0
-      ? (entry.mode==='LIVE' ? exitNotionalCents / exitFilledCount : Math.round(exitNotionalCents / exitFilledCount)) : px;
+      ? (entry.mode==='LIVE'||capitalPolicyForEntry(entry) ? exitNotionalCents / exitFilledCount : Math.round(exitNotionalCents / exitFilledCount)) : px;
     const closedAtMs = isClosed ? Date.now() : null;
     const profitLearningTrade = this.isProfitLearningTrade(entry);
     const pri1Exit = this.isProtectedRunnerExitDecision(entry, decision);
@@ -3465,6 +3809,7 @@ export class ProfitGuard {
       exitOrderId: orderId || entry.exitOrderId,
       exitClientOrderId: clearClientId ? null : entry.exitClientOrderId,
       ...(exitExecutionState ? { exitExecutionState } : {}),
+      ...(isAthenaCapitalEntry(entry)&&decision.reason==='hard_stop_loss'&&decision.r45AthenaStopTrigger?{stopGuardState:{...entry.stopGuardState,r45AthenaStopTrigger:decision.r45AthenaStopTrigger}}:{}),
       closeReason: decision.reason,
       closedAtMs,
       // Every R32 Hunter remains research-active after a non-terminal exit so
@@ -3481,7 +3826,14 @@ export class ProfitGuard {
     // mutation; a failed predicate means retry from newly persisted truth.
     const expected=expectedExitReceipt || (entry.mode==='LIVE'
       ? {clientOrderId:entry.exitClientOrderId||null,appliedFillCount:Number(entry.exitExecutionState?.appliedFillCount||0),snapshot:entry} : null);
-    await this.db.updateEntry(entry.id, patch, expected);
+    // Account-origin recovery may outlive a credential or scope change while
+    // reading broker/native evidence. Fence synchronously at dispatch; once
+    // submitted, the existing native CAS and durable completion remain intact.
+    assertAccountRecoveryAuthority?.();
+    if(entry.mode==='SIMULATION'&&capitalPolicyForEntry(entry)){
+      if(!simulatedDepth)throw Error('r43_sim_exit_depth_required');
+      await this.db.updateSimCapitalExit(entry,patch,{depth:simulatedDepth});
+    }else await this.db.updateEntry(entry.id, patch, expected);
 
     const closedEntry = { ...entry, ...patch };
     if(isClosed)await this.completeOpportunityEpisode(closedEntry,{closedAtMs}).catch(()=>{});
@@ -3696,7 +4048,7 @@ export class ProfitGuard {
       let updated=false;
       const findLegacyOrphans=async()=>{
         const history=await this.db.liveCapitalTickerHistory(settings.ownerId,ticker);
-        if(!Array.isArray(history)||history.length>2000)throw Error('legacy_orphan_history_invalid');
+        if(!Array.isArray(history))throw Error('legacy_orphan_history_invalid');
         return history.filter(e=>isLegacyFundedQuarantine(e)||isBrokerFlatEconomicUnknown(e));
       };
       let legacyOrphans=await findLegacyOrphans();
@@ -3711,7 +4063,10 @@ export class ProfitGuard {
       if(active.some(e=>e.ownerId!==settings.ownerId||e.mode!=='LIVE'||isShadowSaintEntry(e)))
         return outcome('settlement_ownership_scope_invalid');
       if(active.some(e=>e.systemName!==settings.systemName))return outcome('settlement_other_system_owner_requires_coordination');
-      if(active.length>100)return outcome('settlement_active_seat_limit_exceeded');
+      // Multiply admits independently owned seats. Seat count is not evidence
+      // against their broker receipts: a valid ten-Saint x20 batch already
+      // contains 200 seats. Reconcile the complete ticker ownership set below;
+      // keep exact-order, account conservation and per-seat CAS checks.
       if(!active.some(e=>e.id===snapshot.id)
         &&!legacyOrphans.some(e=>e.id===snapshot.id)){
         const e=await this.db.entryById(snapshot.id);
@@ -3767,7 +4122,7 @@ export class ProfitGuard {
           ||Math.abs(Number(p.position_fp??p.position??p.market_position))>1e-9)))
         return outcome('settlement_broker_inventory_not_zero');
       let history=await this.db.liveCapitalTickerHistory(settings.ownerId,ticker);
-      if(!Array.isArray(history)||!history.length||history.length>2000)return outcome('settlement_ticker_history_unavailable');
+      if(!Array.isArray(history)||!history.length)return outcome('settlement_ticker_history_unavailable');
       const restingOnTicker=orders.filter(o=>String(o?.ticker??o?.market_ticker??'')===ticker);
       if(restingOnTicker.length){
         // Authenticated broker orders from other clone IDs stay external.
@@ -3789,16 +4144,23 @@ export class ProfitGuard {
         buyIds.add(e.entryOrderId);if(e.exitOrderId)sellIds.add(e.exitOrderId);
       }
       if([...buyIds].some(id=>sellIds.has(id)))return outcome('settlement_duplicate_order_owner');
-      const openedAtMs=Math.min(...history.map(e=>Number(e.openedAtMs)));
+      const openedAtMs=history.reduce((oldest,e)=>Math.min(oldest,Number(e.openedAtMs)),Infinity);
       const [settlements,fills,market]=await Promise.all([
         this.kalshi.getSettlementsForTicker(ticker,openedAtMs),this.kalshi.getFillsForTicker(ticker,openedAtMs),
         typeof this.kalshi.getMarket==='function'?this.kalshi.getMarket(ticker,{protectiveRead:true}).catch(()=>null):null]);
       if(!Array.isArray(fills)||!Array.isArray(settlements))return outcome('settlement_account_history_invalid');
+      const fillsByOrder=new Map();
+      for(const fill of fills){
+        const id=String(fill?.order_id||'');
+        if(!fillsByOrder.has(id))fillsByOrder.set(id,[]);
+        fillsByOrder.get(id).push(fill);
+      }
       // Exact full SELL fill history is per-order authority. A sibling's
       // settlement or entry does not invalidate this seat's proven SELL.
       for(const e of active){
         if(!e.exitClientOrderId||!e.exitOrderId)continue;
-        const ownFills=fills.filter(f=>String(f.order_id)===String(e.entryOrderId)||String(f.order_id)===String(e.exitOrderId));
+        const ownFills=[...(fillsByOrder.get(String(e.entryOrderId))||[]),
+          ...(fillsByOrder.get(String(e.exitOrderId))||[])];
         const proof=proveExactLiveSellClose(e,ownFills);
         if(!proof.ok)continue;
         const result=await this.applyBrokerExitTruth(e,{action:'committed_exit',reason:e.closeReason||'broker_reconciled_exit'},
@@ -3814,22 +4176,40 @@ export class ProfitGuard {
       // Recover ownership only from an authenticated, exact order receipt and
       // a unique existing Sagittarius seat prefix, never from ticker or FIFO.
       const known=new Set(history.flatMap(e=>[e.entryOrderId,e.exitOrderId]).filter(Boolean));
-      const unknown=[...new Set(fills.map(f=>String(f.order_id||'')))].filter(id=>!known.has(id));
-      if(unknown.length>64)return outcome('settlement_historical_order_budget_exceeded');
+      const unknown=[...fillsByOrder.keys()].filter(id=>!known.has(id));
       const historicalOrders=[],verifiedForeignOrders=[];
-      for(const id of unknown){
+      const ownersByPrefix=new Map(),prefixLengths=new Set(),pendingClients=new Set();
+      for(const e of history)if(e.status==='entry_pending')pendingClients.add(e.entryClientOrderId);
+      let prefixesIndexed=false;
+      const historicalOwners=clientId=>{
+        if(!prefixesIndexed){
+          for(const e of history)for(const prefix of exitHistoryPrefixes(this.kalshi,e)){
+            prefixLengths.add(prefix.length);
+            if(!ownersByPrefix.has(prefix))ownersByPrefix.set(prefix,new Map());
+            ownersByPrefix.get(prefix).set(e.id,e);
+          }
+          prefixesIndexed=true;
+        }
+        const ownersById=new Map();
+        for(const length of prefixLengths)for(const [id,e] of ownersByPrefix.get(clientId.slice(0,length))||[])
+          ownersById.set(id,e);
+        return [...ownersById.values()];
+      };
+      const inspectHistoricalOrder=async id=>{
         if(!id||typeof this.kalshi.inspectOrderById!=='function'||typeof this.kalshi.clientOrderPrefix!=='function')
-          return outcome('settlement_unowned_account_fill');
-        const matching=fills.filter(f=>String(f.order_id||'')===id);
+          return {refused:'settlement_unowned_account_fill'};
+        const matching=fillsByOrder.get(id)||[];
         // Kalshi's documented fill ledger names ORDER IDs, not client-order
         // IDs. Inspect the exact broker ORDER before assigning foreign owner
         // identity; never infer client IDs from a fill or market ticker.
         const inspected=await this.kalshi.inspectOrderById(id,null,ticker,null);
         const order=inspected?.order;
-        if(!inspected?.authoritative||!order||!terminalOrder(order))return outcome('settlement_historical_order_unverified');
+        if(!inspected?.authoritative||!order||!terminalOrder(order)
+          ||String(order.orderId)!==id||String(order.raw?.ticker??order.raw?.market_ticker??order.ticker)!==ticker)
+          return {refused:'settlement_historical_order_unverified'};
         const clientId=String(order.clientOrderId||'');
         if(!clientId||matching.some(f=>f.client_order_id!=null&&String(f.client_order_id)!==clientId))
-          return outcome('settlement_foreign_order_client_conflict');
+          return {refused:'settlement_foreign_order_client_conflict'};
         const foreignTag=clientCloneTag(clientId),localTag=this.kalshi?.cloneIdentity?.tag||null;
         const taggedForeign=Boolean(foreignTag&&localTag&&foreignTag!==localTag);
         // Foreign clone identity must come from inspecting this exact broker
@@ -3837,8 +4217,7 @@ export class ProfitGuard {
         if(taggedForeign){
           // Authenticated foreign ownership affects only the ACCOUNT totals;
           // this clone never adopts, closes or credits the foreign order.
-          verifiedForeignOrders.push({orderId:id,clientOrderId:clientId});
-          continue;
+          return {foreign:{orderId:id,clientOrderId:clientId}};
         }
         // Every historical local SELL must remain a verified ASK. A local BUY
         // or any unidentified order must never become an exit receipt.
@@ -3847,25 +4226,45 @@ export class ProfitGuard {
           // legitimate BUY, never an exit. Its uncertain fill state still
           // blocks settlement allocation, not exact historical SELL replay.
           if(brokerReceiptDirection(order.raw).bookSide==='bid'
-            &&history.some(e=>e.status==='entry_pending'&&e.entryClientOrderId===clientId)){
-            unprovenPendingBuy=true;continue;
+            &&pendingClients.has(clientId)){
+            return {unprovenPendingBuy:true};
           }
-          return outcome('settlement_historical_order_side_unverified');
+          return {refused:'settlement_historical_order_side_unverified'};
         }
-        const owners=history.filter(e=>clientId.startsWith(this.kalshi.exitHistoryPrefixForEntry(e)));
-        if(owners.length!==1)return outcome('settlement_historical_order_owner_conflict');
-        historicalOrders.push({...order,entryId:owners[0].id,authoritative:true});
+        const owners=historicalOwners(clientId);
+        if(owners.length!==1)return {refused:'settlement_historical_order_owner_conflict'};
+        if(await this.liveExitIdentityOwnershipFailure(owners[0],clientId,id,{auditContext:'settlement_history'}))
+          return {refused:'settlement_historical_order_owner_conflict'};
+        return {historical:{...order,entryId:owners[0].id,authoritative:true}};
+      };
+      // This bounds concurrent read-only broker inspection, not the number of
+      // legitimate receipts. Every page must be verified before allocation;
+      // no truncated history is ever treated as a complete account proof.
+      for(let offset=0;offset<unknown.length;offset+=4){
+        const inspected=await Promise.allSettled(unknown.slice(offset,offset+4).map(inspectHistoricalOrder));
+        for(const result of inspected){
+          if(result.status==='rejected')throw result.reason;
+          if(result.value.refused)return outcome(result.value.refused);
+          if(result.value.foreign)verifiedForeignOrders.push(result.value.foreign);
+          if(result.value.historical)historicalOrders.push(result.value.historical);
+          if(result.value.unprovenPendingBuy)unprovenPendingBuy=true;
+        }
+      }
+      const historicalBySeat=new Map();
+      for(const order of historicalOrders){
+        if(!historicalBySeat.has(order.entryId))historicalBySeat.set(order.entryId,[]);
+        historicalBySeat.get(order.entryId).push(order);
       }
       // A CLOSED BOR1 row can be rehabilitated by the same strict exact-order
       // proof as an exit_pending row, but with an atomic FINANCIAL-ONLY update.
       // No seat is reopened; the original unauthenticated zero remains a
       // non-economic historical fact until this complete broker proof passes.
       for(const old of history.filter(isBrokerFlatEconomicUnknown)){
-        const exact=historicalOrders.filter(o=>o.entryId===old.id&&Number(o.fillCount)>0);
+        const exact=(historicalBySeat.get(old.id)||[]).filter(o=>Number(o.fillCount)>0);
         if(exact.length!==1)continue;
         const order=exact[0];
-        const ownFills=fills.filter(f=>String(f.order_id)===String(old.entryOrderId)
-          ||String(f.order_id)===String(order.orderId));
+        const ownFills=[...(fillsByOrder.get(String(old.entryOrderId))||[]),
+          ...(fillsByOrder.get(String(order.orderId))||[])];
         const synthetic={...old,status:'exit_pending',remainingCount:old.count,
           exitOrderId:order.orderId,exitClientOrderId:order.clientOrderId};
         const receipt=proveExactLiveSellClose(synthetic,ownFills);
@@ -3943,6 +4342,11 @@ export class ProfitGuard {
           reason:allocation.payoutCents===100?'settlement_win':'settlement_loss',guardState:'SETTLEMENT'};
         VERIFIED_LIVE_SETTLEMENTS.set(decision,{id:current.id,remaining:allocation.quantity,
           payoutCents:allocation.payoutCents,provenance:allocation.provenance,
+          ownedExitReceipts:isRecoveryEvidenceCapitalEntry(current)
+            ?mergeSaintSettlementReceipts(current,allocation.verifiedSellReceipts||[])
+            :(historicalBySeat.get(current.id)||[]).map(order=>({
+              clientOrderId:order.clientOrderId,orderId:order.orderId,
+            })),
           unresolvedExitClientOrderId:current.exitClientOrderId||null,unresolvedExitOrderId:current.exitOrderId||null,
           brokerFlatHistorical:allocation.brokerFlatHistorical===true,
           soldProceedsCents:allocation.soldProceedsCents||0,soldFeeCents:allocation.soldFeeCents||0,
@@ -3976,12 +4380,13 @@ export class ProfitGuard {
           &&String(witness.id)===String(current.id)
           &&Number(witness.payoutCents)===Number(decision.exitPriceCents)
           &&Number.isFinite(Number(witness.settledAtMs))
-          &&witness.provenance?.version==='LIVE-BROKER-FLAT-ECONOMIC-REPLAY-V1') {
+          &&['LIVE-BROKER-FLAT-ECONOMIC-REPLAY-V1','LIVE-BROKER-FLAT-ECONOMIC-REPLAY-V2'].includes(witness.provenance?.version)) {
           const commit=await this.db.finalizeBrokerFlatEconomics(current,{
             type:'settlement',receiptAtMs:Number(witness.settledAtMs),
             grossProceedsCents:Number(witness.soldProceedsCents||0)
               +Number(witness.payoutCents)*Number(witness.remaining),
-            exitFeeCents:Number(witness.soldFeeCents||0),provenance:witness.provenance});
+            exitFeeCents:Number(witness.soldFeeCents||0),provenance:{...witness.provenance,
+              r44OwnedExitReceipts:witness.ownedExitReceipts||[]}});
           return {closed:commit.applied,reconciled:commit.applied,
             skipped:commit.applied?null:commit.reason,pnlCents:commit.pnlCents};
         }
@@ -4054,6 +4459,9 @@ export class ProfitGuard {
         terminal:true,settlementConfirmed:true,
         settlementPriceCents:payout,settlementConfirmedAtMs:closedAtMs,
         brokerSettlementProof:verifiedBrokerSettlement.provenance,
+        r44OwnedExitReceipts:isRecoveryEvidenceCapitalEntry(entry)
+          ?mergeSaintSettlementReceipts(entry,verifiedBrokerSettlement.ownedExitReceipts||[])
+          :verifiedBrokerSettlement.ownedExitReceipts||[],
         ...(receiptProvesUnfilledExit?{
           priorUnfilledExitOrderId:entry.exitOrderId,
           priorUnfilledExitClientOrderId:entry.exitClientOrderId,
@@ -4082,7 +4490,8 @@ export class ProfitGuard {
       };
       if(entry.mode==='LIVE'){
         if(!await this.persistLiveExitSnapshot(entry,patch))return{closed:false,pending:true,ambiguous:true,skipped:'settlement_receipt_concurrent_change'};
-      }else await this.db.updateEntry(entry.id,patch);
+      }else if(capitalPolicyForEntry(entry))await this.db.updateSimCapitalExit(entry,patch,{settlementPayout:payout,settlementObservation:decision.r50SettlementObservation||modeledSettlementObservation(this.market?.getQuote?.(entry.ticker))});
+      else await this.db.updateEntry(entry.id,patch);
       const closedEntry={...entry,...patch};
       await this.completeOpportunityEpisode(closedEntry,{closedAtMs}).catch(()=>{});
       if((closedEntry.conceptName==='Lightning Plasma'||closedEntry.conceptName==='Great Horn Recovery'
@@ -4105,7 +4514,7 @@ export class ProfitGuard {
     const filledTotal = n(entry.exitFilledCount) + remain;
     const notional = n(entry.exitNotionalCents) + payout * remain;
     const averageExit = filledTotal > 0
-      ? (entry.mode==='LIVE' ? notional / filledTotal : Math.round(notional / filledTotal)) : payout;
+      ? (entry.mode==='LIVE'||capitalPolicyForEntry(entry) ? notional / filledTotal : Math.round(notional / filledTotal)) : payout;
     const patch = {
       status:'closed', remainingCount:0, pnlCents:pnl,
       exitFilledCount:filledTotal, exitNotionalCents:notional, exitPriceCents:averageExit,
@@ -4118,7 +4527,8 @@ export class ProfitGuard {
     };
     if(entry.mode==='LIVE'){
         if(!await this.persistLiveExitSnapshot(entry,patch))return{closed:false,pending:true,ambiguous:true,skipped:'settlement_receipt_concurrent_change'};
-      }else await this.db.updateEntry(entry.id,patch);
+      }else if(capitalPolicyForEntry(entry))await this.db.updateSimCapitalExit(entry,patch,{settlementPayout:payout,settlementObservation:decision.r50SettlementObservation||modeledSettlementObservation(this.market?.getQuote?.(entry.ticker))});
+      else await this.db.updateEntry(entry.id,patch);
     const closedEntry={...entry,...patch};
     await this.completeOpportunityEpisode(closedEntry,{closedAtMs}).catch(()=>{});
     if((closedEntry.conceptName==='Lightning Plasma'||closedEntry.conceptName==='Great Horn Recovery'
@@ -4207,6 +4617,7 @@ export class ProfitGuard {
       }
       await this.db.updateEntry(entry.id, {
         status: 'exit_pending', closeReason: decision.reason,
+        ...(isAthenaCapitalEntry(entry)&&decision.reason==='hard_stop_loss'&&decision.r45AthenaStopTrigger?{stopGuardState:{...entry.stopGuardState,r45AthenaStopTrigger:decision.r45AthenaStopTrigger}}:{}),
         peakPriceCents: decision.peakPriceCents ?? entry.peakPriceCents,
         stopPriceCents: decision.stopPriceCents ?? entry.stopPriceCents,
         exitAttemptBookMs: bookMs || entry.exitAttemptBookMs || 0,
@@ -4247,6 +4658,7 @@ export class ProfitGuard {
       }
       await this.db.updateEntry(entry.id, {
         status: 'exit_pending', closeReason: decision.reason,
+        ...(isAthenaCapitalEntry(entry)&&decision.reason==='hard_stop_loss'&&decision.r45AthenaStopTrigger?{stopGuardState:{...entry.stopGuardState,r45AthenaStopTrigger:decision.r45AthenaStopTrigger}}:{}),
         peakPriceCents: decision.peakPriceCents ?? entry.peakPriceCents,
         stopPriceCents: decision.stopPriceCents ?? entry.stopPriceCents,
         exitAttemptBookMs: bookMs,
@@ -4273,7 +4685,30 @@ export class ProfitGuard {
         return{closed:false,pending:false,remaining:remainingCount(entry),skipped:'infinity_break_revalidation_failed'};
       }
     }
-    const exec = infinityBreakExit ? infinityRevalidation.exec : this.market.executableBid(entry.ticker, remainingCount(entry), exitFloorCents);
+    let exec = infinityBreakExit ? infinityRevalidation.exec : this.market.executableBid(entry.ticker, remainingCount(entry), exitFloorCents);
+    let simulatedDepth=null;
+    const capitalPolicy=capitalPolicyForEntry(entry);
+    if(capitalPolicy){
+      try{
+        const snapshot=this.market.getBook(entry.ticker),at=Number(snapshot?.updatedAtMs||0);
+        if(!(at>0)||Date.now()-at>requiredBookAgeMs||at>Date.now()+2000||freshQ?.bookInvalid)
+          return {closed:false,pending:true,remaining:remainingCount(entry),skipped:'r43_sim_exit_book_stale'};
+        const limit=infinityBreakExit?n(infinityRevalidation.lowestConsumedCents,1):exitFloorCents;
+        const observation=simLiquidityObservation({book:snapshot,side:'SELL',limitCents:limit,requestedCount:remainingCount(entry),observedAtMs:at});
+        const modeled=await this.db.goldenSaintStore.previewSimLiquidity(simLiquidityScope(entry),entry.ticker,observation);
+        exec=modeled.ok?modeled.exec:null;
+        if(exec?.filled>0){
+          simulatedDepth={observation,expected:exec};
+          const net=this.aggregateExecutableNetCents(entry,exec.filled,exec.avgCents,s,exec.consumedLevels);
+          if((infinityBreakExit&&(!exec.full||net+1e-9<this.atomicThunderTargetNetCents(entry,s)))
+            ||(x1Exit&&(!exec.full||net< -1e-9)))
+            return {closed:false,pending:false,remaining:remainingCount(entry),skipped:'r43_sim_exit_economic_window_lost'};
+          if(infinityBreakExit)infinityRevalidation={...infinityRevalidation,exec,executableNetCents:net,executableBidCents:exec.avgCents,
+            lowestConsumedCents:exec.lowestConsumedCents,expectedExitFeeCents:capitalExitFee(entry,exec.filled,exec.avgCents,exec.consumedLevels),bookMs:at};
+        }
+      }catch(error){await this.audit('r43_sim_exit_depth_unavailable',{id:entry.id,reason:String(error?.message||error)},'warning');
+        return {closed:false,pending:true,remaining:remainingCount(entry),skipped:'r43_sim_exit_depth_unavailable'};}
+    }
     if (!exec || exec.filled <= 0) {
       if (atomicThunderExit) {
         await this.audit(infinityBreakExit?'infinity_break_exit_waiting_executable_book':'atomic_thunder_exit_waiting_executable_book', { id:entry.id, ticker:entry.ticker, mode:'SIMULATION', bidCents:bid, profitFloorCents:exitFloorCents, remaining:remainingCount(entry), reason:'no_executable_bid' });
@@ -4297,6 +4732,7 @@ export class ProfitGuard {
       }
       await this.db.updateEntry(entry.id, {
         status: 'exit_pending', closeReason: decision.reason,
+        ...(isAthenaCapitalEntry(entry)&&decision.reason==='hard_stop_loss'&&decision.r45AthenaStopTrigger?{stopGuardState:{...entry.stopGuardState,r45AthenaStopTrigger:decision.r45AthenaStopTrigger}}:{}),
         peakPriceCents: decision.peakPriceCents ?? entry.peakPriceCents,
         stopPriceCents: decision.stopPriceCents ?? entry.stopPriceCents,
         exitAttemptBookMs: bookMs,
@@ -4312,9 +4748,9 @@ export class ProfitGuard {
     }
     const executionCount=fullPositionExit?remainingCount(entry):n(exec.filled);
     const executionPrice=n(exec.avgCents,bid);
-    const fee = infinityBreakExit
+    const fee = capitalExitFee(entry,executionCount,executionPrice,exec?.consumedLevels)??(infinityBreakExit
       ? infinityBreakExpectedExitFee(entry,executionCount,executionPrice,s)
-      : n(s.simFeeCents) * executionCount;
+      : n(s.simFeeCents) * executionCount);
     const effectiveDecision=infinityBreakExit?{...decision,
       infinityBreakTargetNetCents:n(infinityRevalidation?.targetNetCents,decision.infinityBreakTargetNetCents),
       infinityBreakExecutableNetCents:n(infinityRevalidation?.executableNetCents,decision.infinityBreakExecutableNetCents),
@@ -4329,17 +4765,41 @@ export class ProfitGuard {
       fillCount: executionCount,
       fillPriceCents: executionPrice,
       exitFeeCents: fee,
-      clearClientId: true,
+      clearClientId: true,simulatedDepth,
     });
     await this.db.updateEntry(entry.id, { exitAttemptBookMs: bookMs, updatedAtMs: Date.now() });
     if (!result.closed) await this.audit('sim_exit_partial', { id: entry.id, ticker: entry.ticker, reason: decision.reason, filled: result.filled, remaining: result.remaining, averageFillPriceCents: result.fillPriceCents });
     return { ...result, pending: !result.closed };
   }
 
+  async recordLiveExitIdentityConflict(entry,error,context={}) {
+    await this.audit('live_exit_identity_conflict',{
+      id:entry.id,ticker:entry.ticker,
+      clientOrderId:entry.exitClientOrderId||null,orderId:entry.exitOrderId||null,
+      ...context,detail:String(error?.detail||'').slice(0,2048),
+    },'error');
+    return {closed:false,pending:true,ambiguous:true,skipped:'exit_identity_conflict'};
+  }
+
+  async liveExitIdentityOwnershipFailure(entry,clientOrderId,orderId,context={}) {
+    // The native write trigger is the atomic fence. This read also blocks
+    // adoption of pre-migration duplicate receipts before any financial work.
+    // Older in-memory fixture adapters do not implement the native reader.
+    if(typeof this.db?.validateLiveExitIdentityOwnership!=='function')return null;
+    const ownership=await this.db.validateLiveExitIdentityOwnership(entry.id,clientOrderId,orderId);
+    if(ownership?.ok===true)return null;
+    await this.audit('live_exit_identity_conflict',{
+      id:entry.id,ticker:entry.ticker,clientOrderId:clientOrderId||null,orderId:orderId||null,
+      ...context,reason:ownership?.reason||'exit_identity_ownership_unproven',
+      conflicts:ownership?.conflicts||[],
+    },'error');
+    return {closed:false,pending:true,ambiguous:true,skipped:'exit_identity_conflict'};
+  }
+
   // R11: the broker supplies CUMULATIVE order fills. Only the unaccounted
   // delta may ever enter the position ledger. Receipt and ledger update share
   // one durable database mutation, including when a restart interrupts SELL.
-  async applyBrokerExitTruth(entry, decision, truth, { immediateIocResponse = false } = {}) {
+  async applyBrokerExitTruth(entry, decision, truth, { immediateIocResponse = false, assertAccountRecoveryAuthority = null } = {}) {
     if (isShadowSaintEntry(entry)) return {ok:false, closed:false, reason:"shadow_saint_no_broker"};
     const clientOrderId = String(entry.exitClientOrderId || '');
     const previous = entry.exitExecutionState?.clientOrderId === clientOrderId
@@ -4347,6 +4807,15 @@ export class ProfitGuard {
     const priorCount = Math.max(0, n(previous.appliedFillCount));
     const totalCount = Number(truth?.fillCount ?? 0);
     const orderId = truth?.orderId || previous.orderId || entry.exitOrderId || null;
+    if(!clientOrderId||(totalCount>0&&!orderId)
+      ||(truth?.clientOrderId!=null&&truth.clientOrderId!==clientOrderId)){
+      await this.audit('live_exit_broker_identity_unverified',{id:entry.id,ticker:entry.ticker,
+        clientOrderId,orderId,reportedClientOrderId:truth?.clientOrderId||null},'error');
+      return {closed:false,pending:true,ambiguous:true,skipped:'broker_exit_identity_unverified'};
+    }
+    const identityFailure=await this.liveExitIdentityOwnershipFailure(entry,clientOrderId,orderId);
+    if(identityFailure)return identityFailure;
+    assertAccountRecoveryAuthority?.();
     if (previous.orderId && truth?.orderId && previous.orderId !== truth.orderId) {
       await this.audit('live_exit_broker_order_id_conflict',{id:entry.id,ticker:entry.ticker,clientOrderId,expectedOrderId:previous.orderId,foundOrderId:truth.orderId},'error');
       return {closed:false,pending:true,ambiguous:true,skipped:'broker_order_id_conflict'};
@@ -4389,6 +4858,8 @@ export class ProfitGuard {
       appliedFillCount:totalCount, appliedFeeCents:feeTotal, appliedNotionalCents:totalNotional,
       terminal, brokerStatus:String(truth?.status|| (terminal?'ioc_response':'unknown')),
       updatedAtMs:Date.now() };
+    if(isAthenaCapitalEntry(entry)){receipt.r44OwnedExitReceipts=athenaOwnedExitReceipts(entry,receipt);receipt.r45AthenaExitIntents=athenaExitIntents(entry);}
+    else if(isGoldSaintCapitalEntry(entry))receipt.r44OwnedExitReceipts=saintOwnedExitReceipts(entry,receipt);
     if (delta > 1e-9) {
       let result;
       try {
@@ -4397,8 +4868,10 @@ export class ProfitGuard {
           exitFeeCents:feeTotal-priorFee, orderId, clearClientId:terminal,
           exitExecutionState:receipt,
           expectedExitReceipt:{clientOrderId,appliedFillCount:priorCount,snapshot:entry},
+          ...(assertAccountRecoveryAuthority?{assertAccountRecoveryAuthority}:{}),
         });
       } catch (error) {
+        if(liveExitIdentityConflict(error))return this.recordLiveExitIdentityConflict(entry,error,{clientOrderId,orderId});
         if (String(error?.message||'') !== 'sag_exit_receipt_concurrent_change') throw error;
         await this.audit('live_exit_receipt_concurrent_change', {id:entry.id,ticker:entry.ticker,clientOrderId,orderId,priorCount,totalCount}, 'warning');
         return {closed:false,pending:true,ambiguous:true,skipped:'exit_receipt_concurrent_change'};
@@ -4411,9 +4884,11 @@ export class ProfitGuard {
       try{
         const result=await this.applyExitFill(entry,decision,{fillCount:0,fillPriceCents:price,
           exitFeeCents:0,orderId,clearClientId:true,exitExecutionState:receipt,
-          expectedExitReceipt:{clientOrderId,appliedFillCount:priorCount,snapshot:entry}});
+          expectedExitReceipt:{clientOrderId,appliedFillCount:priorCount,snapshot:entry},
+          ...(assertAccountRecoveryAuthority?{assertAccountRecoveryAuthority}:{})});
         return {...result,pending:!result.closed};
       }catch(error){
+        if(liveExitIdentityConflict(error))return this.recordLiveExitIdentityConflict(entry,error,{clientOrderId,orderId});
         if(String(error?.message||'')!=='sag_exit_receipt_concurrent_change')throw error;
         await this.audit('live_exit_receipt_concurrent_change',{id:entry.id,ticker:entry.ticker,
           clientOrderId,orderId,priorCount,totalCount},'warning');
@@ -4424,11 +4899,13 @@ export class ProfitGuard {
     // must not clear a newer SELL identity or rewind its cumulative receipt.
     // Use the same compare-and-swap ownership fence as a positive fill.
     try {
+      assertAccountRecoveryAuthority?.();
       await this.db.updateEntry(entry.id, { exitOrderId:orderId,
         ...(terminal ? {exitClientOrderId:null,status:'exit_pending'} : {}),
         exitExecutionState:receipt,updatedAtMs:Date.now() },
         {clientOrderId,appliedFillCount:priorCount,snapshot:entry});
     } catch (error) {
+      if(liveExitIdentityConflict(error))return this.recordLiveExitIdentityConflict(entry,error,{clientOrderId,orderId});
       if(String(error?.message||'')!=='sag_exit_receipt_concurrent_change')throw error;
       await this.audit('live_exit_receipt_concurrent_change',
         {id:entry.id,ticker:entry.ticker,clientOrderId,orderId,priorCount,totalCount},'warning');
@@ -4438,7 +4915,8 @@ export class ProfitGuard {
     return { closed:false,pending:true,remaining:remainingCount(entry),ambiguous:true };
   }
 
-  async reconcileExistingExitIntent(entry, decision) {
+  async reconcileExistingExitIntent(entry, decision, {assertAccountRecoveryAuthority=null}={}) {
+    assertAccountRecoveryAuthority?.();
     if (isShadowSaintEntry(entry)) return {ok:false, closed:false, reason:"shadow_saint_no_broker"};
     const persistedInfinity=entry?.profitGuardState?.version===INFINITY_BREAK.version?entry.profitGuardState:null;
     const infinityPending=this.isInfinityBreakTrade(entry)&&String(entry?.closeReason||decision?.reason||'')==='infinity_break';
@@ -4458,10 +4936,12 @@ export class ProfitGuard {
     const inspectedById=entry.exitOrderId&&typeof this.kalshi.inspectOrderById==='function'
       ?await this.kalshi.inspectOrderById(entry.exitOrderId,entry.exitClientOrderId,entry.ticker,'ask').catch(()=>({found:false,authoritative:false,order:null}))
       :null;
+    assertAccountRecoveryAuthority?.();
     const inspected=inspectedById?.found?inspectedById:await this.kalshi.inspectOrderByClientId(
       entry.ticker,entry.exitClientOrderId,
       Math.floor(n(entry.openedAtMs,entry.updatedAtMs)/1000)-120,2,'ask',
     ).catch(()=>({found:false,authoritative:false,order:null}));
+    assertAccountRecoveryAuthority?.();
     const truth=inspected?.authoritative ? inspected.order : null;
     if (!inspected?.authoritative) {
       await this.audit('live_exit_broker_truth_incomplete', {id:entry.id,ticker:entry.ticker,clientOrderId:entry.exitClientOrderId,orderId:entry.exitOrderId||null,reason:inspected?.reason||'unverified_broker_state',brokerEvidence:inspected?.brokerEvidence||null}, 'warning');
@@ -4474,7 +4954,7 @@ export class ProfitGuard {
       return {closed:false,pending:true,ambiguous:true,skipped:'broker_order_id_conflict',brokerInspectionFound:true};
     }
     if (truth) {
-      const out=await this.applyBrokerExitTruth(entry,effectiveDecision,truth);
+      const out=await this.applyBrokerExitTruth(entry,effectiveDecision,truth,{assertAccountRecoveryAuthority});
       if (!out.ambiguous && !out.filled && truth.fillCount <= 0 && terminalOrder(truth))
         await this.audit('live_exit_ioc_unfilled',{id:entry.id,ticker:entry.ticker,clientOrderId:entry.exitClientOrderId,orderId:truth.orderId,reason:decision.reason});
       return {...out,brokerInspectionFound:true};
@@ -4497,13 +4977,21 @@ export class ProfitGuard {
     return true;
   }
 
-  async persistLiveExitSnapshot(entry,patch){
+  async persistLiveExitSnapshot(entry,patch,{assertAccountRecoveryAuthority=null}={}){
     const receipt=entry.exitExecutionState||{};
     try{
+      assertAccountRecoveryAuthority?.();
       await this.db.updateEntry(entry.id,patch,{clientOrderId:entry.exitClientOrderId||null,
         appliedFillCount:Number(receipt.appliedFillCount||0),snapshot:entry});
       return true;
     }catch(error){
+      if(liveExitIdentityConflict(error)){
+        await this.recordLiveExitIdentityConflict(entry,error,{
+          clientOrderId:patch.exitClientOrderId??entry.exitClientOrderId??null,
+          orderId:patch.exitOrderId??entry.exitOrderId??null,auditContext:'snapshot_commit',
+        });
+        return false;
+      }
       if(String(error?.message||'')!=='sag_exit_receipt_concurrent_change')throw error;
       await this.audit('live_exit_snapshot_concurrent_change',{id:entry.id,ticker:entry.ticker,
         clientOrderId:entry.exitClientOrderId||null},'warning');
@@ -4642,6 +5130,7 @@ export class ProfitGuard {
       }
       await this.persistLiveExitSnapshot(entry, {
         status: 'exit_pending', closeReason: decision.reason,
+        ...(isAthenaCapitalEntry(entry)&&decision.reason==='hard_stop_loss'&&decision.r45AthenaStopTrigger?{stopGuardState:{...entry.stopGuardState,r45AthenaStopTrigger:decision.r45AthenaStopTrigger}}:{}),
         peakPriceCents: decision.peakPriceCents ?? entry.peakPriceCents,
         stopPriceCents: decision.stopPriceCents ?? entry.stopPriceCents,
         updatedAtMs: Date.now(),
@@ -4732,6 +5221,7 @@ export class ProfitGuard {
       }
       await this.persistLiveExitSnapshot(entry, {
         status: 'exit_pending', closeReason: decision.reason,
+        ...(isAthenaCapitalEntry(entry)&&decision.reason==='hard_stop_loss'&&decision.r45AthenaStopTrigger?{stopGuardState:{...entry.stopGuardState,r45AthenaStopTrigger:decision.r45AthenaStopTrigger}}:{}),
         peakPriceCents: decision.peakPriceCents ?? entry.peakPriceCents,
         stopPriceCents: decision.stopPriceCents ?? entry.stopPriceCents,
         updatedAtMs: Date.now(),
@@ -4747,7 +5237,8 @@ export class ProfitGuard {
     const durableIntentAtMs=Date.now();
     const intentPatch={
       status: 'exit_pending', exitClientOrderId: client, exitOrderId:null,
-      exitExecutionState:{version:'R11-EXIT-EXECUTION-RECEIPT',clientOrderId:client,orderId:null,appliedFillCount:0,appliedFeeCents:0,appliedNotionalCents:0,terminal:false,updatedAtMs:durableIntentAtMs},
+      exitExecutionState:{version:'R11-EXIT-EXECUTION-RECEIPT',clientOrderId:client,orderId:null,appliedFillCount:0,appliedFeeCents:0,appliedNotionalCents:0,terminal:false,updatedAtMs:durableIntentAtMs,...(isAthenaCapitalEntry(entry)?{r44OwnedExitReceipts:athenaOwnedExitReceipts(entry),r45AthenaExitIntents:appendAthenaExitIntent(entry,client,decision,durableIntentAtMs)}:isGoldSaintCapitalEntry(entry)?{r44OwnedExitReceipts:saintOwnedExitReceipts(entry)}:{})},
+      ...(isAthenaCapitalEntry(entry)&&decision.reason==='hard_stop_loss'&&decision.r45AthenaStopTrigger?{stopGuardState:{...entry.stopGuardState,r45AthenaStopTrigger:decision.r45AthenaStopTrigger}}:{}),
       closeReason: decision.reason,
       peakPriceCents: decision.peakPriceCents ?? entry.peakPriceCents,
       stopPriceCents: decision.stopPriceCents ?? entry.stopPriceCents,
@@ -4762,7 +5253,7 @@ export class ProfitGuard {
       updatedAtMs: durableIntentAtMs,
      };
     if(!(await this.persistLiveExitSnapshot(entry,intentPatch)))
-      return {closed:false,pending:true,ambiguous:true,skipped:'exit_receipt_concurrent_change'};
+      return {closed:false,pending:true,ambiguous:true,skipped:'exit_intent_not_committed'};
     const durableExitSnapshot={...entry,...intentPatch};
 
     // IB1-R2 final authority boundary: after ownership proof and after the exact
@@ -5247,6 +5738,7 @@ export class ProfitGuard {
           await this.audit('aurora_direct_hard_stop_blocked_without_verified_touch',{id:entry.id,ticker:entry.ticker,concept:entry.conceptName,dangerLineCents:verification.dangerLineCents,bidCents:verification.bidCents,executableBidCents:verification.executableBidCents,reason:verification.reason},'warning');
           return {protected:true,action:'aurora_touch_unverified_hold'};
         }
+        if(isAthenaCapitalEntry(entry))d={...d,r45AthenaStopTrigger:athenaStopTrigger(entry,verification)};
       }
       // Defensive fail-safe only: every ordinary hard-stop touch is intercepted
       // by U-SG1 above. If a future incompatible decision bypasses U-SG1, retain
@@ -5606,19 +6098,68 @@ export class ProfitGuard {
 
   }
 
-  protect(entry) { return this.withEntryLock(entry.id, () => this._protect(entry)); }
+  protect(entry) {
+    return this.withEntryLock(entry.id, async () => {
+      // The paged scanner and quote lane may hold different old copies of this
+      // row. The lock prevents overlap, but only a read inside its owned turn
+      // prevents a completed guard/receipt update from being overwritten later.
+      // Retain the original public shadow wall; virtual evaluation uses its
+      // separate private capability and never enters this native reader.
+      if(isShadowSaintEntry(entry))return this._protect(entry);
+      if(typeof this.db?.entryById!=='function')throw new Error('protection_authority_reader_unavailable');
+      const current=await this.db.entryById(entry.id);
+      if(!current)return {protected:false,status:'missing',skipped:'protection_entry_missing'};
+      if(isShadowSaintEntry(current))return this._protect(current);
+      if(current.archived===true)return {protected:false,status:current.status,skipped:'protection_entry_archived'};
+      // Exposure may outlive a settings mode/owner change. Compare its original
+      // selector identity, not current settings; quantities, receipts and guard
+      // state must come from the new row and are deliberately not compared.
+      if(['id','systemName','ownerId','ticker','mode','conceptName','openedAtMs'].some(key=>current[key]!==entry[key]))
+        return {protected:false,status:current.status,skipped:'protection_entry_identity_changed'};
+      if(!['open','entry_pending','exit_pending','pending_recovery'].includes(current.status))
+        return {protected:false,status:current.status,skipped:'protection_entry_inactive'};
+      return this._protect(current);
+    });
+  }
 
   async protectTicker(ticker) {
     const s=this.getSettings();
+    // A quote owns at most three entry turns on this ticker. Start selectors in
+    // their existing page order; each turn still acquires its own entry lock
+    // and fresh native row, while LIVE mutations retain the ticker lock.
+    // The separate full/reference traversals keep their original serial order.
+    // A row-local exception must not abandon unrelated funded siblings or
+    // subsequent selector pages. Preserve the original bounded workers, locks
+    // and fresh reads; surface the first failure after the finite pass. A
+    // failed selector-page read still aborts (no invented inventory).
+    let failed=false,firstError;
+    const protectPage=async entries=>{
+      let next=0,count=0;
+      const worker=async()=>{
+        while(next<entries.length){
+          const entry=entries[next++];
+          try{await this.protect(entry);count++;}
+          catch(error){if(!failed){failed=true;firstError=error;}}
+        }
+      };
+      // Drain every started turn before releasing the quote queue slot.
+      await Promise.all([worker(),worker(),worker()]);
+      return count;
+    };
     if(typeof this.db.openProtectionIndex==='function'&&typeof this.db.openProtectionPages==='function'){
-      const index=await this.db.openProtectionIndex(s.systemName,{ticker});let count=0;
-      for await(const page of this.db.openProtectionPages(s.systemName,index)){for(const e of page){await this.protect(e);count++;}}
+      const index=await this.db.openProtectionIndex(s.systemName,{ticker,identityOnly:true});let count=0;
+      const pages=typeof this.db.openProtectionSelectorPages==='function'&&typeof this.db.entryById==='function'
+        ?this.db.openProtectionSelectorPages(s.systemName,index):this.db.openProtectionPages(s.systemName,index);
+      for await(const page of pages)count+=await protectPage(page);
+      if(failed)throw firstError;
       return count;
     }
     const entries=typeof this.db.openHunterEntriesByTicker==='function'
       ?await this.db.openHunterEntriesByTicker(s.systemName,ticker)
       :(await this.db.openEntriesByTicker(s.systemName,ticker)).filter(e=>PORTFOLIO_CONCEPTS.has(e.conceptName));
-    for(const e of entries)await this.protect(e);return entries.length;
+    await protectPage(entries);
+    if(failed)throw firstError;
+    return entries.length;
   }
 
   async emergencyExit(entry, q = null) {
@@ -5709,7 +6250,7 @@ export class ProfitGuard {
       if (goldenEyeExit && (!exec.full || n(exec.filled) + 1e-9 < remain)) return { closed:false, skipped:'golden_eye_partial_depth_no_split' };
       const fillCount = goldenEyeExit ? remain : n(exec.filled);
       const entryFee = allocatedEntryFee(entry, fillCount, s);
-      const expectedExitFee = n(s.simFeeCents) * fillCount;
+      const expectedExitFee = capitalExitFee(entry,fillCount,n(exec.avgCents,current.yesBid),exec?.consumedLevels)??n(s.simFeeCents) * fillCount;
       const net = (n(exec.avgCents, current.yesBid) - entry.entryPriceCents) * fillCount - entryFee - expectedExitFee;
       if (net <= 0) return { closed:false, skipped:'not_profitable', netPnlCents:net };
       const decision = {
@@ -5753,16 +6294,27 @@ export class ProfitGuard {
       // expensive order-history GETs may never precede a currently funded
       // position's protective SELL. Process funded seats first across ALL
       // pages; then durable ambiguous BUY intents on their own paced lane.
-      const pending=[];let count=0;
+      const pending=[];let count=0,failed=false,firstError;
+      // A failed owned row remains a failed sweep, but must not prevent
+      // protection of other funded rows. Do not enter the lower-priority BUY
+      // receipt phase if funded protection failed. No inline retry or new lock.
+      const visit=async e=>{
+        try{await this.protect(e);}
+        catch(error){if(!failed){failed=true;firstError=error;}}
+      };
       const prioritize=async e=>{
         if(e.status==='entry_pending')pending.push(e);
-        else await this.protect(e);
+        else await visit(e);
         count++;
       };
-      if(paged){for await(const page of this.db.openProtectionPages(s.systemName,entries))
+      if(paged){const pages=typeof this.db.openProtectionSelectorPages==='function'&&typeof this.db.entryById==='function'
+          ?this.db.openProtectionSelectorPages(s.systemName,entries):this.db.openProtectionPages(s.systemName,entries);
+        for await(const page of pages)
         for(const e of page)await prioritize(e);}
       else{for(const e of entries)await prioritize(e);}
-      for(const e of pending)await this.protect(e);
+      if(failed)throw firstError;
+      for(const e of pending)await visit(e);
+      if(failed)throw firstError;
       return count;
     }catch(e){this.protectionOk=false;this.lastError=String(e?.message||e);throw e;}
   }
@@ -5770,8 +6322,10 @@ export class ProfitGuard {
   async referenceSweep(){
     const s=this.getSettings();
     if(typeof this.db.openProtectionIndex==='function'&&typeof this.db.openProtectionPages==='function'){
-      const index=await this.db.openProtectionIndex(s.systemName,{reference:true});let count=0;
-      for await(const page of this.db.openProtectionPages(s.systemName,index)){for(const e of page){await this.protect(e);count++;}}return count;
+      const index=await this.db.openProtectionIndex(s.systemName,{reference:true,identityOnly:true});let count=0;
+      const pages=typeof this.db.openProtectionSelectorPages==='function'&&typeof this.db.entryById==='function'
+        ?this.db.openProtectionSelectorPages(s.systemName,index):this.db.openProtectionPages(s.systemName,index);
+      for await(const page of pages){for(const e of page){await this.protect(e);count++;}}return count;
     }
     const entries=typeof this.db.openFeederEntries==='function'?await this.db.openFeederEntries(s.systemName)
       :(await this.db.openEntries(s.systemName)).filter(e=>FEEDER_CONCEPTS.has(e.conceptName));
@@ -5920,7 +6474,7 @@ export class ProfitGuard {
           const observedAtMs = Math.max(n(e.closedAtMs), n(q?.updatedAtMs, now));
           if (e.recoveryToEntryAtMs == null && price >= n(e.entryPriceCents)) patch.recoveryToEntryAtMs = observedAtMs;
           const entryFee = totalEntryFee(e,s);
-          const exitFee = n(s.simFeeCents) * n(e.count);
+          const exitFee = capitalExitFee(e,n(e.count),price)??n(s.simFeeCents) * n(e.count);
           const hypotheticalNet = (price - n(e.entryPriceCents)) * n(e.count) - entryFee - exitFee;
           if (e.recoveryToGreenAtMs == null && hypotheticalNet > 0) {
             patch.recoveryToGreenAtMs = observedAtMs;
@@ -5982,6 +6536,8 @@ export async function evaluateShadowWithOriginalGuard(entry, observation, {setti
   const current = structuredClone(entry), events = [];
   const virtualSettings = structuredClone(settings);
   const feeModel = original.entryConfig?.shadowSaint?.feeModel;
+  // Validate a new frozen policy on every broker-free lifecycle evaluation.
+  r42AthenaVirtualFeePerContract(original);
   if (feeModel?.kind === 'SIM_PER_CONTRACT') virtualSettings.simFeeCents = feeModel.simFeeCents;
   const immutable = new Set(['id','systemName','ownerId','mode','ticker','eventTicker','conceptName','count',
     'entryPriceCents','entryFeeCents','openedAtMs','entryConfig','sourceTradeId','sourceFeeder','executionClass']);

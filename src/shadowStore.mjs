@@ -3,13 +3,14 @@
  * Uses the SAME PostgreSQL client and runtime-card lock for every transaction.
  * No in-memory fallback grants entry/close authority when storage is unavailable.
  */
+import {athenaAdmissionHistory,athenaCertifiedNoSend} from './athenaCapital.mjs';
 import { verifyShadowEvaluationReceipt } from './profitGuard.mjs';
 import { admitShadowStarlight } from './shadowStarlight.mjs';
 import { authorityHash } from './authority.mjs';
 import { isShadowSaintEntry, starlightParentLossMayArmRecovery } from './doctrine.mjs';
 import { SHADOW_PROTOCOL, executionSettingsHashMatches, SHADOW_RUNTIME_LOCK, SHADOW_SQL, CAPITAL_SQL, shadowScope,
-  sameShadowScope, entryMatchesShadowScope, validateShadowEntry, validateShadowEntryWitness, shadowEntryHash, shadowAdmissionId,
-  validateShadowObservation, shadowDanger, buildShadowCloseProof, shadowWatchFromProof } from './shadowProtocol.mjs';
+  sameShadowScope, entryMatchesShadowScope, validateShadowEntry, validateShadowEntryWitness, shadowEntryHash, shadowAdmissionId, shadowNoSendAdmissionId,
+  validateShadowObservation, shadowDanger, buildShadowCloseProof, verifyAthenaShadowNetLoss, shadowWatchFromProof, r42AthenaVirtualFeePerContract } from './shadowProtocol.mjs';
 
 export const SHADOW_SCHEMA_SQL = `
   alter table sag_entries add column if not exists execution_class text;
@@ -36,6 +37,10 @@ export const SHADOW_SCHEMA_SQL = `
   create index if not exists sag_shadow_open_work_v3
     on sag_entries(system_name,owner_id,mode,shadow_epoch,shadow_last_evaluated_at_ms,id)
     where execution_class='SHADOW_SAINT' and status='open' and archived=false;
+  create index if not exists sag_r47_athena_shadow_closed_loss_v1
+    on sag_entries(system_name,owner_id,mode,shadow_epoch,id)
+    where execution_class='SHADOW_SAINT' and concept_name='Athena Exclamation'
+      and status='closed' and remaining_count=0 and pnl_cents<0 and archived=false;
   create index if not exists sag_shadow_event_admission_v3
     on sag_entries(system_name,owner_id,mode,shadow_epoch,event_ticker,concept_name)
     where execution_class='SHADOW_SAINT';
@@ -61,6 +66,18 @@ export const SHADOW_SCHEMA_SQL = `
       prior_class:=coalesce(OLD.execution_class,OLD.entry_config->>'executionClass','CAPITAL');
       if coalesce(NEW.execution_class,NEW.entry_config->>'executionClass','CAPITAL')<>prior_class then
         raise exception 'execution classification is immutable';
+      end if;
+      if OLD.concept_name='Athena Exclamation' and OLD.execution_class='CAPITAL'
+        and OLD.entry_config#>>'{athenaCapital,version}'='R45-ATHENA-CAPITAL-V1' and (
+          NEW.id is distinct from OLD.id or NEW.system_name is distinct from OLD.system_name or
+          NEW.owner_id is distinct from OLD.owner_id or NEW.mode is distinct from OLD.mode or
+          NEW.concept_name is distinct from OLD.concept_name or NEW.ticker is distinct from OLD.ticker or
+          NEW.event_ticker is distinct from OLD.event_ticker or NEW.source_trade_id is distinct from OLD.source_trade_id or
+          NEW.source_feeder is distinct from OLD.source_feeder or NEW.opened_at_ms is distinct from OLD.opened_at_ms or
+          NEW.shadow_epoch is distinct from OLD.shadow_epoch or
+          ((NEW.entry_config->'athenaCapital')-'dispatchState'-'dispatchToken'-'dispatchAtMs'-'noSendProof'-'deniedAtMs') is distinct from
+          ((OLD.entry_config->'athenaCapital')-'dispatchState'-'dispatchToken'-'dispatchAtMs'-'noSendProof'-'deniedAtMs')) then
+        raise exception 'r45 athena capital admission identity is immutable';
       end if;
       if prior_class='SHADOW_SAINT' and OLD.status='closed' and (
         NEW.status is distinct from OLD.status or NEW.remaining_count is distinct from OLD.remaining_count or
@@ -270,6 +287,7 @@ export class ShadowStore {
     }finally{client.release();}
   }
   async insert(entry,scope,{multiply=1,isCurrent=()=>true}={}){
+    if(entry?.entryConfig?.r50FundedSourceOnly===true)throw Error('r50_funded_source_cannot_open_shadow');
     const invalid=validateShadowEntry(entry);if(invalid)throw new Error(invalid);
     if(!entryMatchesShadowScope(entry,scope))throw new Error('shadow_admission_scope_mismatch');
     return this.transaction(scope,(client,settings)=>this.admitEntryWithClient(entry,scope,client,settings,{multiply}),
@@ -284,6 +302,7 @@ export class ShadowStore {
     const first=entries[0];
     for(let index=0;index<entries.length;index++){
       const entry=entries[index],invalid=validateShadowEntry(entry);
+      if(entry?.entryConfig?.r50FundedSourceOnly===true)throw Error('r50_funded_source_cannot_open_shadow');
       if(invalid)throw new Error(invalid);
       if(entry.conceptName!=='Athena Exclamation'||!entryMatchesShadowScope(entry,scope)
         ||!entry.sourceTradeId||entry.sourceTradeId!==first.sourceTradeId||entry.ticker!==first.ticker||entry.eventTicker!==first.eventTicker
@@ -307,28 +326,64 @@ export class ShadowStore {
     }
   }
   async admitEntryWithClient(entry,scope,client,settings,{multiply=1}={}){
+      if(entry.conceptName==='Athena Exclamation'&&settings.athenaExclamationRealTradeEnabled===true)throw new Error('r45_athena_execution_class_changed');
       if(entry.conceptName==='Crash Recovery Hunter')return admitShadowStarlight(this,entry,scope,client,settings);
+      let legacyNoSend=null;
+      if(entry.conceptName==='Athena Exclamation'){
+        // All funded retries use their own row IDs. The shadow batch must
+        // still respect an already owned funded entitlement. Proven no-send
+        // rows do not consume it; legacy same-ID rows use a separate virtual
+        // attempt identity below, without moving or deleting history.
+        const history=await athenaAdmissionHistory(client,entry,scope);
+        for(const row of history){
+          if(row.execution_class!=='CAPITAL'||row.concept_name!=='Athena Exclamation')continue;
+          const e=this.mapEntry(row);
+          if(!athenaCertifiedNoSend(e,scope))return {ok:false,reason:e.status==='entry_pending'?'owned_order_pending':'shadow_source_already_consumed',existingId:row.id};
+          if(e.id===entry.id)legacyNoSend=e;
+        }
+      }
       const prior=await client.query('select id from sag_entries where id=$1',[entry.id]);
-      if(prior.rowCount>0)return {ok:false,reason:'shadow_source_already_consumed',existingId:entry.id};
+      if(prior.rowCount>0){
+        if(!legacyNoSend)return {ok:false,reason:'shadow_source_already_consumed',existingId:entry.id};
+        const sourceAdmissionId=entry.id,nextId=shadowNoSendAdmissionId(sourceAdmissionId);
+        const sourceAdmissionSeat=Array.from({length:Math.max(1,multiply)},(_,i)=>i+1)
+          .find(seat=>shadowAdmissionId(entry,seat)===sourceAdmissionId);
+        if(!sourceAdmissionSeat)throw new Error('shadow_source_admission_identity_invalid');
+        const migrated=await client.query('select id from sag_entries where id=$1',[nextId]);
+        if(migrated.rowCount>0)return {ok:false,reason:'shadow_source_already_consumed',existingId:nextId};
+        // Only the new virtual journal identity changes. The certified no-send
+        // row, broker identity, frozen source and all historical money remain.
+        entry={...entry,id:nextId,entryConfig:{...entry.entryConfig,
+          shadowSaint:{...entry.entryConfig.shadowSaint,sourceAdmissionId,sourceAdmissionSeat}}};
+      }
       if(!executionSettingsHashMatches(entry.entryConfig.executionSettingsHash,settings,entry.conceptName))throw new Error('shadow_runtime_fence_changed');
+      const commonFee=r42AthenaVirtualFeePerContract(entry);
+      if(commonFee!==null&&commonFee!==Number(settings.simFeeCents))throw new Error('shadow_runtime_fence_changed');
       const ge=settings.galacticExplosionEnabled===true;
       const maximum=Math.max(1,Math.floor(Number(settings.maxEntriesPerTrade)||1),Math.floor(Number(multiply)||1));
       const event=entry.eventTicker||entry.ticker;
+      const perOpen=entry.conceptName==='Athena Exclamation';
+      const eventCapacityPredicate=perOpen
+        ? "archived=false and status in ('open','entry_pending','exit_pending','pending_recovery')"
+        : "status<>'rejected'";
       const used=await client.query(`select count(*)::int as used from sag_entries where
-        system_name=$1 and owner_id=$2 and mode=$3 and shadow_epoch=$4 and execution_class='SHADOW_SAINT'
+        system_name=$1 and owner_id=$2 and mode=$3 and shadow_epoch=$4 and (execution_class='SHADOW_SAINT' or (execution_class='CAPITAL' and concept_name='Athena Exclamation' and entry_config#>>'{athenaCapital,version}'='R45-ATHENA-CAPITAL-V1'
+          and archived=false and status in ('open','entry_pending','exit_pending','pending_recovery')))
         and coalesce(nullif(event_ticker,''),ticker)=$5 and ($6::text is null or concept_name=$6)
-        and status<>'rejected'`,[...scopeParams(scope),event,ge?entry.conceptName:null]);
-      // R25 durable event budget survives the specialist's strategic exemption.
-      if( Number(used.rows?.[0]?.used||0)>=maximum)return {ok:false,reason:'shadow_event_lifetime_cap',maximum};
+        and ${eventCapacityPredicate}`,[...scopeParams(scope),event,ge?entry.conceptName:null]);
+      // The owner's maximum is concurrent open exposure in both execution
+      // classes. A completed different episode frees capacity; the exact
+      // immutable source entitlement above still cannot execute twice.
+      if( Number(used.rows?.[0]?.used||0)>=maximum)return {ok:false,reason:perOpen?'shadow_active_event_cap':'shadow_event_lifetime_cap',maximum};
       const active=await client.query(`select concept_name,count(*)::int as active from sag_entries where
-        system_name=$1 and owner_id=$2 and mode=$3 and shadow_epoch=$4 and execution_class='SHADOW_SAINT'
+        system_name=$1 and owner_id=$2 and mode=$3 and shadow_epoch=$4 and (execution_class='SHADOW_SAINT' or (execution_class='CAPITAL' and concept_name='Athena Exclamation' and entry_config#>>'{athenaCapital,version}'='R45-ATHENA-CAPITAL-V1'))
         and ticker=$5 and status in ('open','entry_pending','exit_pending','pending_recovery') and archived=false
         group by concept_name`,[...scopeParams(scope),entry.ticker]);
       if(active.rows.some(x=>(x.concept_name===entry.conceptName&&Number(x.active)>=Math.max(1,multiply))
         ||(!ge&&x.concept_name!==entry.conceptName)))return {ok:false,reason:'shadow_ticker_duplicate'};
       entry.entryConfig.durableEventAdmission={version:SHADOW_PROTOCOL,scope:ge?entry.conceptName:'all_shadow_attacks',
         eventTicker:event,resetEpoch:scope.resetEpoch,mode:scope.mode,maxEntries:maximum,
-        consumedBefore:Number(used.rows?.[0]?.used||0),claimedAtMs:Date.now(),capitalAuthority:false};
+        ...(perOpen?{capacityPolicy:'PER_OPEN'}:{}),consumedBefore:Number(used.rows?.[0]?.used||0),claimedAtMs:Date.now(),capitalAuthority:false};
       const fresh=validateShadowEntryWitness(entry);if(fresh)throw new Error(fresh);
       entry.executionClass='SHADOW_SAINT';entry.shadowEpoch=scope.resetEpoch;entry.shadowRevision=1;
       entry.shadowState={};entry.shadowEntryHash=shadowEntryHash(entry);
@@ -417,6 +472,8 @@ export class ShadowStore {
       const now=Date.now(),checked=validateShadowObservation(current,observation,now,{allowSame:true});
       if(!checked.ok)throw new Error(checked.reason);
       const state={...(current.shadowState||{}),quoteAtMs:checked.quoteAtMs,bookAtMs:checked.bookAtMs,
+        ...(checked.lifecycleObservedAtMs?{lifecycleObservedAtMs:checked.lifecycleObservedAtMs,
+          lifecycleEventAtMs:checked.lifecycleEventAtMs}:{}),
         quoteObservation:observation.quote.quoteObservation||null,lastSuccessAtMs:now,waitReason:null,
         guardRuntime:evaluation.guardRuntime||null};
       if(!checked.settlement && Number(observation.quote.yesBid)<=shadowDanger(current))
@@ -447,7 +504,7 @@ export class ShadowStore {
       const updated=await client.query(`update sag_entries set ${sets.join(',')} where id=$${values.length} returning *`,values);
       const closed=updated.rows[0]?this.mapEntry(updated.rows[0]):null;
       let watch=null;
-      if(proof?.authorization){
+      if(proof?.authorization||(current.conceptName==='Athena Exclamation'&&proof?.pnlCents<0)){
         // LP's virtual close is still durably recorded, but its loss is NOT
         // authority for a Starlight watch. Both writes share this transaction.
         // R17: Athena's verified loss is a stand-alone Golden Saint authority.
@@ -509,53 +566,38 @@ export class ShadowStore {
    */
   async athenaLossAuthorization(parentId,scope,queryClient=this.pool){
     if(typeof parentId!=='string'||!parentId||parentId.length>256||!sameShadowScope(scope,scope))return null;
-    const r=await queryClient.query(`select e.*,p.proof,p.proof_hash
-      from sag_entries e join sag_shadow_stops_v3 p on p.parent_entry_id=e.id
-        and p.system_name=e.system_name and p.owner_id=e.owner_id
-        and p.mode=e.mode and p.reset_epoch=e.shadow_epoch
-      where p.system_name=$1 and p.owner_id=$2 and p.mode=$3 and p.reset_epoch=$4
-        and p.parent_entry_id=$5 and e.execution_class='SHADOW_SAINT'
+    // Old negative settlement rows have an immutable closeProof but no v3
+    // outbox record. Read that original proof, never synthesize new evidence.
+    const r=await queryClient.query(`select e.*,coalesce(p.proof,e.shadow_state->'closeProof') as proof,
+        coalesce(p.proof_hash,e.shadow_state->>'closeProofHash') as proof_hash
+      from sag_entries e left join sag_shadow_stops_v3 p on p.parent_entry_id=e.id
+      where (p.parent_entry_id is null or (p.system_name=e.system_name and p.owner_id=e.owner_id
+        and p.mode=e.mode and p.reset_epoch=e.shadow_epoch)) and e.system_name=$1 and e.owner_id=$2 and e.mode=$3 and e.shadow_epoch=$4
+        and e.id=$5 and e.execution_class='SHADOW_SAINT'
         and e.concept_name='Athena Exclamation' and e.archived=false
-        and e.status='closed' and e.remaining_count=0 and e.close_reason='hard_stop_loss'
-        and e.pnl_cents<0 limit 1`,[...scopeParams(scope),parentId]);
+        and e.status='closed' and e.remaining_count=0 and e.pnl_cents<0 limit 1 for update of e`,[...scopeParams(scope),parentId]);
     const raw=r.rows?.[0];if(!raw)return null;
     const parent=this.mapEntry(raw),proof=raw.proof;
-    if(parent?.conceptName!=='Athena Exclamation'||parent?.executionClass!=='SHADOW_SAINT'
-      ||parent?.entryConfig?.executionClass!=='SHADOW_SAINT'
-      ||!entryMatchesShadowScope(parent,scope)||parent.status!=='closed'
-      ||parent.archived===true||parent.closeReason!=='hard_stop_loss'
-      ||!Number.isFinite(Number(parent.pnlCents))||!(Number(parent.pnlCents)<0)
-      ||Number(parent.remainingCount)!==0||!(Number(parent.count)>0)
-      ||Number(parent.exitFilledCount)!==Number(parent.count)
-      ||parent.shadowEntryHash!==shadowEntryHash(parent)
-      ||!proof||proof.version!==SHADOW_PROTOCOL||proof.authorization!=='VALID_SHADOW_HARD_STOP'
-      ||proof.brokerOrderAuthority!==false||proof.full!==true
-      ||proof.entryHash!==parent.shadowEntryHash||proof.parentEntryId!==parent.id
-      ||!sameShadowScope(proof.scope,scope)
-      ||Number(proof.count)!==Number(parent.count)
-      ||Number(proof.filled)!==Number(parent.count)
-      ||Number(proof.exitFeeCents)!==Number(parent.exitFeeCents)
-      ||Number(proof.pnlCents)!==Number(parent.pnlCents)
-      ||proof.closeReason!==parent.closeReason
-      ||Number(proof.exitPriceCents)!==Number(parent.exitPriceCents)
-      ||Math.abs(Number(proof.exitPriceCents)*Number(proof.count)-Number(parent.exitNotionalCents))>1e-7
-      ||Number(proof.closedAtMs)!==Number(parent.closedAtMs)
-      ||authorityHash(proof)!==raw.proof_hash)return null;
+    if(!verifyAthenaShadowNetLoss(parent,proof,raw.proof_hash,scope))return null;
     return {parent,proof,proofHash:raw.proof_hash};
   }
   async pending(scope,{limit=32,after=null}={}){
-    // Bounded keyset pagination guarantees that an invalid Athena proof in
-    // the first page cannot starve all newer legitimate pending parents.
-    // Immediate post-close authorization retains first priority.
+    // Bounded keyset replay includes historical immutable negative shadow
+    // closes without an outbox. The arm transaction creates the missing
+    // outbox using the original hash before the normal delivery acknowledgement.
     if(after!==null&&(typeof after!=='string'||after.length>256||!after))
       throw new Error('r17_shadow_outbox_cursor_invalid');
-    const r=await this.pool.query(`select p.parent_entry_id from sag_shadow_stops_v3 p
-      join sag_entries e on e.id=p.parent_entry_id
-      where p.system_name=$1 and p.owner_id=$2 and p.mode=$3 and p.reset_epoch=$4
-        and p.delivery_status='PENDING' and ($6::text is null or p.parent_entry_id>$6)
+    const r=await this.pool.query(`select e.id as parent_entry_id from sag_entries e
+      left join sag_shadow_stops_v3 p on p.parent_entry_id=e.id
+      where (p.parent_entry_id is null or (p.system_name=e.system_name and p.owner_id=e.owner_id
+        and p.mode=e.mode and p.reset_epoch=e.shadow_epoch)) and e.system_name=$1 and e.owner_id=$2 and e.mode=$3 and e.shadow_epoch=$4
+        and ($6::text is null or e.id>$6) and e.archived=false
         and e.concept_name='Athena Exclamation' and e.execution_class='SHADOW_SAINT'
-        and e.status='closed' and e.close_reason='hard_stop_loss' and e.pnl_cents<0
-      order by p.parent_entry_id limit $5`,
+        and e.status='closed' and e.remaining_count=0 and e.pnl_cents<0
+        and (p.delivery_status='PENDING' or (p.parent_entry_id is null
+          and e.shadow_state->>'closeProofHash' is not null
+          and e.shadow_state->'closeProof' is not null))
+      order by e.id limit $5`,
       [...scopeParams(scope),Math.max(1,Math.min(64,limit)),after]);
     return r.rows.map(r=>r.parent_entry_id);
   }

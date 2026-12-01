@@ -59,6 +59,21 @@ export const cloneClientOrderPrefix=(cloneId,ownerId,tradeId,phase)=>{
   return `sagc-${tag}-${o}-${t}-${p}-`;
 };
 
+// V2 issuance binds the full immutable identity instead of its display prefix.
+// The 96-bit digest plus 128-bit random suffix fits the broker's 64-character
+// client-ID envelope while retaining the existing durable clone token. The old
+// prefix above remains available only for exact historical ownership readers.
+export const cloneClientOrderIdentityPrefix=(cloneId,ownerId,tradeId,phase)=>{
+  const tag=cloneTag(cloneId);
+  if(!tag)throw new Error('clone_identity_required_for_live_order');
+  const identity=[ownerId,tradeId,phase].map(v=>String(v??''));
+  if(identity.some(v=>!v.trim()))throw new Error('clone_order_provenance_invalid');
+  const digest=createHash('sha256').update(JSON.stringify([
+    'SAG-CLIENT-ORDER-V2',String(cloneId).toLowerCase(),...identity,
+  ])).digest('base64url').slice(0,16);
+  return `sagc-${tag}-v2-${digest}-`;
+};
+
 // Preserve the exact R6 independent-mode admission checks that previously
 // lived in the optional shared broker coordination module. Stateless only:
 // no new database, account lock, identity claim, or change to Multiply.

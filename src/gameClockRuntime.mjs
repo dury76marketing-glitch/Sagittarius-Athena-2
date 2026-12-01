@@ -5,7 +5,7 @@ import {isEntryAuthorizedGameClockState,normalizeGameClockState,GAME_CLOCK_AUTHO
   latestSameEventClockState,clockSourceObservationMs,expireGameClockAuthorization} from './gameClock.mjs';
 export {latestSameEventClockState,clockSourceObservationMs,expireGameClockAuthorization};
 
-export const CLOCK_RUNTIME_POLICY=Object.freeze({version:'GCR2-R38',maximumEvents:2048,
+export const CLOCK_RUNTIME_POLICY=Object.freeze({version:'GCR2-R49',maximumEvents:2048,
   maximumPendingEvents:2048,persistenceHeartbeatMs:30000,maximumQueueWaitMs:10000,
   reservedEntrySlots:2,entryBurst:3});
 const scopeKey=s=>JSON.stringify([s?.systemName||'',s?.ownerId||'',s?.mode||'',Number(s?.resetTimestampMs||0)]);
@@ -35,7 +35,9 @@ export function clockAuthorityFingerprint(raw){
     s.pregameObservedAtMs,s.pregameMilestoneId,s.pregameProofObservedAtMs,
     s.boundedStartLowerMs,s.boundedStartUpperMs,s.boundedStartEvidenceSource,
     s.boundedProofObservedAtMs,s.scheduledStartMs,s.scheduleReferenceMilestoneId,
-    sportingStatus(s),persistentReason(s)]);
+    sportingStatus(s),persistentReason(s),s.r48RecoveryPending?.cause||null,
+    s.r48RecoveryPending?.sourceObservationAtMs||null,s.r48RecoveryPending?.milestoneId||null,
+    s.r48RecoveryPending?.pregameCorrectionAtMs||null]);
 }
 export function clockStateNeedsPersistence(prior,next,now=Date.now(),persistedAtMs=0){
   if(!prior||clockAuthorityFingerprint(prior)!==clockAuthorityFingerprint(next))return true;
@@ -46,7 +48,7 @@ export function clockStateNeedsPersistence(prior,next,now=Date.now(),persistedAt
 
 const freshStats=()=>({resolutions:0,shared:0,writes:0,unchangedWritesSkipped:0,
   persistenceErrors:0,queueRejected:0,queueExpired:0,queueCanceled:0,
-  maximumWaiting:0,maximumActive:0,entryStarted:0,scanStarted:0});
+  maximumWaiting:0,maximumActive:0,entryStarted:0,scanStarted:0,scheduledAuthorityEscalations:0});
 export class EventClockRuntime{
   constructor({now=()=>Date.now()}={}){
     this.now=now;this.scope=null;this.generation=0;this.states=new Map();
@@ -126,14 +128,23 @@ export class EventClockRuntime{
       const state=await existing.promise;
       if(generation!==this.generation)return null;
       const stronger=(forceFresh&&!existing.forceFresh)||(allowGameStats&&!existing.allowGameStats);
-      if(stronger&&!['FINAL','CONFLICT'].includes(state?.phase)
-        &&!isEntryAuthorizedGameClockState(state,key,this.now())){
+      const current=this.current(key)||state;
+      // R49: fresh whole-game LIVE permission does not prove an actual start.
+      // A scheduled reference can be outside the owner's window even though
+      // its LIVE evidence is fresh. A stronger entry request must finish its
+      // requested provider/statistics resolution instead of inheriting the
+      // weaker scan's estimated schedule. Equal-strength requests still share
+      // one result; FINAL/CONFLICT remain fenced, as do scope and evidence age.
+      const scheduledUpgrade=stronger&&current?.phase==='SCHEDULE_LIVE';
+      if(stronger&&!['FINAL','CONFLICT'].includes(current?.phase)
+        &&(scheduledUpgrade||!isEntryAuthorizedGameClockState(current,key,this.now()))){
         // The earlier task's finally may run after this await. Remove only its
-        // own completed promise before scheduling the stronger refresh.
+        // own completed promise; all siblings join the same stronger refresh.
         if(this.pending.get(key)===existing)this.pending.delete(key);
+        if(scheduledUpgrade&&!this.pending.has(key))this.stats.scheduledAuthorityEscalations++;
         return this.resolve(key,{forceFresh,allowGameStats,priority},work);
       }
-      return expireGameClockAuthorization(this.current(key)||state,key,this.now());
+      return expireGameClockAuthorization(current,key,this.now());
     }
     if(typeof work!=='function'||!key)return null;
     if(this.pending.size>=CLOCK_RUNTIME_POLICY.maximumPendingEvents){

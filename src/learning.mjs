@@ -1,3 +1,4 @@
+import {capitalEconomicsKey,capitalStoredEntryFee,capitalExitFee} from './capitalEconomicContinuity.mjs';
 import {hasKnownZeroLiveEntryFee} from './executionEconomics.mjs';
 import {LatestStateWriter,deadline,profitLearningEntry} from './runtimeMemory.mjs';
 import {compactProfitLearningState,resumeDetailedProfitLearningState,PROFIT_LEARNING_STORAGE_REVISION} from './profitLearningStorage.mjs';
@@ -190,7 +191,7 @@ export const profitLearningEntryBand = (v) => {
   return '<50';
 };
 
-export function profitLearningProfileKeys({conceptName='',sourceFeeder='',sport='Unknown',entryPriceCents=0}={}){
+export function profitLearningProfileKeys({conceptName='',sourceFeeder='',sport='Unknown',entryPriceCents=0,economicPolicyKey='LEGACY_UNSEPARATED'}={}){
   const concept=String(conceptName||'Unknown');
   const source=String(sourceFeeder||'none');
   const sp=String(sport||'Unknown');
@@ -201,7 +202,7 @@ export function profitLearningProfileKeys({conceptName='',sourceFeeder='',sport=
     {specificity:'concept_band',profileKey:`concept_band|${concept}|${band}`,conceptName:concept,sourceFeeder:null,sport:null,entryBand:band},
     {specificity:'concept',profileKey:`concept|${concept}`,conceptName:concept,sourceFeeder:null,sport:null,entryBand:null},
     {specificity:'global',profileKey:'global',conceptName:null,sourceFeeder:null,sport:null,entryBand:null},
-  ];
+  ].map(k=>economicPolicyKey&&economicPolicyKey!=='LEGACY_UNSEPARATED'?{...k,profileKey:`${economicPolicyKey}|${k.profileKey}`} : k);
 }
 
 export function recommendProfitRetentionRatio({totalObservations=0,oneTickPullbacks=0,oneTickRecoveries=0,collapseCount=0,avgPostExitRegretRate=0}={}){
@@ -264,7 +265,7 @@ function initialProfitLearningState(entry, sport='Unknown', now=Date.now(),resea
     actualRealizedNetCents:null,actualExitVwapCents:null,actualExitAtMs:null,closeReason:null,
     terminalNetCents:null,finalResult:null,trackingComplete:false,
     cohort:{conceptName:String(entry?.conceptName||'Unknown'),sourceFeeder:entry?.sourceFeeder||null,sport:String(sport||'Unknown'),entryBand:profitLearningEntryBand(entry?.entryPriceCents)},
-    originalCount,
+    originalCount,economicPolicyKey:entry.economicPolicyKey||capitalEconomicsKey(entry),economicMode:String(entry.mode||''),
   };
   if(!researchDetails)return compactProfitLearningState(state,{copy:false});
   return {...state,observations:[],shadow:{
@@ -1289,7 +1290,7 @@ export class LearningEngine {
     const originalCount=Math.max(1,n(entry.count));
     const trackedCount=Math.max(1,n(entry.remainingCount,originalCount));
     const feePerContract=n(entry?.entryConfig?.simFeeCents,2);
-    const totalEntryFee=n(entry.entryFeeCents)>0||hasKnownZeroLiveEntryFee(entry)?n(entry.entryFeeCents):feePerContract*originalCount;
+    const totalEntryFee=capitalStoredEntryFee(entry)??(n(entry.entryFeeCents)>0||hasKnownZeroLiveEntryFee(entry)?n(entry.entryFeeCents):feePerContract*originalCount);
     const allocatedEntryFee=totalEntryFee*(trackedCount/originalCount);
     const baseRealizedPnlCents=n(entry.pnlCents);
     const trigger=n(triggerPriceCents,n(entry.currentPriceCents));
@@ -1300,7 +1301,7 @@ export class LearningEngine {
       triggerDropCents:Math.max(0,n(entry.entryPriceCents)-trigger),triggerLossCents:Math.max(0,n(triggerLossCents)),dangerLineCents:Math.max(0,n(dangerLineCents)),
       gameMinutesAtEntry,crashBucket:stopGuardCrashBucket(crashState),originalCount,trackedCount,entryFeeCents:allocatedEntryFee,baseRealizedPnlCents,triggerAtMs:n(atMs,Date.now()),
       trackingComplete:false,recovered:false,recoveryAtMs:null,coverageKind:coverage,
-      state:{version:STOP_GUARD_RECOVERY_LEARNING.version,feePerContractCents:feePerContract,coverageKind:coverage,decisionEvidenceEligible:String(entry.mode||'SIMULATION')===STOP_GUARD_RECOVERY_LEARNING.decisionEvidenceMode&&coverage==='causal_from_trigger',crashAtTrigger:{phase:String(crashState?.phase||'UNKNOWN'),lowerLowCount:n(crashState?.lowerLowCount),reboundCents:n(crashState?.reboundCents),upwardTicks:n(crashState?.upwardTicks)},createdAtMs:n(atMs,Date.now())},
+      state:{version:STOP_GUARD_RECOVERY_LEARNING.version,feePerContractCents:feePerContract,economicPolicyKey:entry.economicPolicyKey||capitalEconomicsKey(entry),capitalEconomicPolicy:entry.entryConfig?.capitalEconomicPolicy||null,coverageKind:coverage,decisionEvidenceEligible:String(entry.mode||'SIMULATION')===STOP_GUARD_RECOVERY_LEARNING.decisionEvidenceMode&&coverage==='causal_from_trigger',crashAtTrigger:{phase:String(crashState?.phase||'UNKNOWN'),lowerLowCount:n(crashState?.lowerLowCount),reboundCents:n(crashState?.reboundCents),upwardTicks:n(crashState?.upwardTicks)},createdAtMs:n(atMs,Date.now())},
       updatedAtMs:Date.now(),
     };
     const stored=await this.db.createStopGuardRecoveryEpisode(episode);
@@ -1347,8 +1348,9 @@ export class LearningEngine {
         const exec=fresh?market.executableBid?.(row.ticker,count,1):null;
         const full=Boolean(exec?.full&&n(exec.filled)+1e-9>=count&&Number.isFinite(Number(exec.avgCents)));
         if(full){
-          const bid=n(exec.avgCents);const feePerContract=n(settings?.simFeeCents,n(state?.feePerContractCents,2));
-          const exitFee=feePerContract*count;
+          const bid=n(exec.avgCents);const feePerContract=n(state?.feePerContractCents,n(settings?.simFeeCents,2));
+        const feeEvidenceEntry={executionClass:'CAPITAL',conceptName:row.concept_name,entryConfig:{executionClass:'CAPITAL',capitalEconomicPolicy:state.capitalEconomicPolicy}};
+        const exitFee=capitalExitFee(feeEvidenceEntry,count,bid,exec?.consumedLevels)??feePerContract*count;
           const net=n(row.base_realized_pnl_cents)+(bid-n(row.entry_price_cents))*count-n(row.entry_fee_cents)-exitFee;
           observation={observedAtMs:bookMs,fullExecutable:true,executableBidCents:bid,executableNetCents:net};
         }
@@ -1585,7 +1587,7 @@ export class LearningEngine {
       conceptName:String(meta?.conceptName||entry?.conceptName||'Unknown'),
       sourceFeeder:meta?.sourceFeeder??entry?.sourceFeeder??null,
       sport:String(meta?.sport||deterministic.sportName||'Unknown'),
-      entryPriceCents:n(meta?.entryPriceCents,entry?.entryPriceCents),
+      entryPriceCents:n(meta?.entryPriceCents,entry?.entryPriceCents),economicPolicyKey:entry.economicPolicyKey||capitalEconomicsKey(entry),
     };
     const cold={version:PROFIT_LEARNING_INTELLIGENCE.version,retentionRatio:PROTECTED_RUNNER_INTELLIGENCE.coldStartRetentionRatio,runnerGivebackCents:PROTECTED_RUNNER_INTELLIGENCE.coldStartRunnerGivebackNetPerContractCents,specificity:'cold_start',totalObservations:0,oneTickPullbacks:0,oneTickRecoveries:0,continuationRate:0.5,collapseRate:0.25,avgPeakCaptureRate:0,avgPostExitRegretRate:0,confidence:'low',promoted:false};
     for(const key of profitLearningProfileKeys(cohort)){
@@ -1968,7 +1970,7 @@ export class LearningEngine {
     for(const row of rows||[]){
       const state=row?.state&&typeof row.state==='object'?row.state:{};
       if(state.version!==PROFIT_LEARNING_INTELLIGENCE.version)continue;
-      const keys=profitLearningProfileKeys({conceptName:row.concept_name,sourceFeeder:row.source_feeder,sport:row.sport,entryPriceCents:row.entry_price_cents});
+      const keys=profitLearningProfileKeys({conceptName:row.concept_name,sourceFeeder:row.source_feeder,sport:row.sport,entryPriceCents:row.entry_price_cents,economicPolicyKey:state.economicPolicyKey||'LEGACY_UNSEPARATED'});
       const m=profitEpisodeMetrics(state);
       for(const key of keys){if(!buckets.has(key.profileKey))buckets.set(key.profileKey,{key,metrics:[]});buckets.get(key.profileKey).metrics.push(m);}
     }

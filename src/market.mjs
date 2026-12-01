@@ -5,7 +5,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { isMatchDecisionMarket, MAX_HISTORY } from './doctrine.mjs';
 import { parseMarket, signKalshi } from './kalshi.mjs';
 import {BackgroundBookRecovery} from './backgroundBookRecovery.mjs';
-import {R17_FEED_POLICY,stableR17WatchWindow} from './goldenSaintFeedPolicy.mjs';
+import {R17_FEED_POLICY,stableR17WatchWindow,r17WatchQuoteNeedsRefresh} from './goldenSaintFeedPolicy.mjs';
 import {researchSeriesForMarket} from './gameClock.mjs';
 
 export const MARKET_TRUTH_REVISION = 'R67-MHF5-VERIFIED-SNAPSHOT-ISOLATION-2026-09-06';
@@ -32,6 +32,16 @@ const DERIVATIVE = [
   '-1H','-2H','-1Q','-2Q','-3Q','-4Q','-1P','-2P','-3P','HTOTAL','QTOTAL',
 ];
 const SNAPSHOT_BATCH_SIZE = 250;
+// Only an actual market read may mint this receipt. Cached quotes and book
+// refreshes retain their original price clocks and cannot renew finality.
+function restFinalityQuote(q,ticker,observedAtMs){
+  if(q?.ticker!==ticker||!['settled','finalized'].includes(String(q.status||'').toLowerCase())
+    ||!['yes','no'].includes(String(q.result||'').toLowerCase()))return q;
+  return {...q,lifecycleObservedAtMs:observedAtMs,
+    lifecycleObservation:{version:'R50-MARKET-FINALITY-V1',source:'REST',ticker,
+      eventTicker:String(q.eventTicker||ticker),status:String(q.status).toLowerCase(),
+      result:String(q.result).toLowerCase(),eventAtMs:observedAtMs,observedAtMs}};
+}
 // MWF1: membership commands are serialized and acknowledged. Never replace a
 // live socket merely because the discovery membership changed.
 const MARKET_MEMBERSHIP_CHANNELS = Object.freeze(['orderbook_delta','ticker','trade']);
@@ -63,6 +73,12 @@ const cents = (v) => {
 const validQuote = (q) => q && q.yesBid >= 0 && q.yesAsk > 0 && q.yesAsk <= 100 && q.yesBid <= q.yesAsk;
 const finalStatus = (q) => ['finalized', 'settled'].includes(String(q?.status || '').toLowerCase()) && Boolean(q?.result);
 const terminalMarketEvidence = q => Boolean(q?.result)||['closed','determined','disputed','finalized','settled','amended','canceled','cancelled'].includes(String(q?.status||'').toLowerCase());
+// Snapshot the exact executable quote identity, not a mutable object or
+// volume/size/last-trade metadata. Book sequence and object guards remain
+// separate, and lifecycle revisions/connection epochs are never ignored.
+const recoveryQuoteKey=q=>q?JSON.stringify([q.ticker,q.eventTicker||q.ticker,q.status,q.result,
+  q.yesBid,q.yesAsk,q.bookInvalid===true,quoteObservedAt(q),q.quoteObservation?.epoch,
+  q.quoteObservation?.revision,q.quoteObservation?.receivedAtMs,q.quoteObservation?.connectionEpoch]):null;
 const finiteInt = (v) => ((typeof v==='number'&&Number.isSafeInteger(v))
   ||(typeof v==='string'&&/^\d+$/.test(v)&&Number.isSafeInteger(Number(v))))&&Number(v)>=0?Number(v):null;
 const sidOf = (data, msg) => finiteInt(data?.sid ?? msg?.sid);
@@ -180,9 +196,10 @@ export class MarketHub {
     this.r17WatchCursor=0;
     this.r17WatchWindowAtMs=0;
     this.r17WatchWindow=[];
+    this.r17WatchRefreshPhase=0;this.r17WatchRefreshRank=new Map();
     this.legacyWatchCursor=0;this.legacyWatchWindowAtMs=0;this.legacyWatchWindow=[];
     this.priorityMissingRestCursor=0;this.priorityRestCalls=0;
-    this.priorityRestPending=new Map();this.priorityRestLastAttempt=new Map();
+    this.priorityRestPending=new Map();this.priorityRestLastAttempt=new Map();this.priorityWatchRefreshStarts=[];this.priorityWatchRefreshRequests=new Map();
     this.priorityRestRecoveryStats={started:0,completed:0,timeouts:0,failed:0,skipped:0};
     this.pregameScoutStats={version:'R30-OBSERVATION-ONLY',scans:0};
     this.r17FeedStats={version:'R17-MEGAWAVE-FEED-V1',eligibleWatchTickers:0,
@@ -272,7 +289,7 @@ export class MarketHub {
     return ()=>{listeners.delete(listener);if(!listeners.size)this.quoteObservers.delete(key);};
   }
 
-  publishQuote(q,{source='REST',stream='',sequence=null,requestRevision=null,emit=false}={}) {
+  publishQuote(q,{source='REST',stream='',sequence=null,requestRevision=null,emit=false,observePrices=true}={}) {
     this.quoteEpoch ||= randomUUID();this.quoteRevision ||= 0;
     this.observationStats ||= {accepted:0,stale:0,duplicate:0};
     const old=this.quotes.get(q?.ticker);
@@ -292,9 +309,16 @@ export class MarketHub {
       this.observationStats.duplicate++;return old;
     }
     if(stream && hasSequence)this.quoteStreamSequences.set(streamKey,Number(sequence));
-    const observation={epoch:this.quoteEpoch,liveEpoch:this.quoteEpoch,connectionEpoch:Number(this.connectionEpoch||0),revision:++this.quoteRevision,source,stream:stream||null,sequence:hasSequence?Number(sequence):null,observedAtMs:at,receivedAtMs:Date.now(),
-      downwardRevision:Number(previous?.downwardRevision||0)+(old && Number(q.yesBid)<Number(old.yesBid)?1:0)};
-    const next={...q,quoteObservation:observation};
+    // Volume, last-price and size-only ticker packets are not a new bid/ask
+    // observation. Keep their sequence cursor and metadata, but never renew
+    // the price receipt or revision: that could fabricate a post-parent LINK
+    // witness and reject a genuine in-flight REST price refresh.
+    // Lifecycle changes DO need a new revision to fence older REST results,
+    // while their unchanged prices retain the original receipt timestamp.
+    const observation=observePrices?{epoch:this.quoteEpoch,liveEpoch:this.quoteEpoch,connectionEpoch:Number(this.connectionEpoch||0),revision:++this.quoteRevision,source,stream:stream||null,sequence:hasSequence?Number(sequence):null,observedAtMs:at,receivedAtMs:source==='LIFECYCLE'?Number(previous?.receivedAtMs||0):Date.now(),
+      downwardRevision:Number(previous?.downwardRevision||0)+(old && Number(q.yesBid)<Number(old.yesBid)?1:0)}:previous;
+    const next={...q,quoteObservation:observation,
+      ...(source==='LIFECYCLE'?{lifecycleRevision:Number(observation?.revision||0)}:{})};
     this.quotes.set(q.ticker,next);this.observationStats.accepted++;
     for(const fn of this.quoteObservers?.get(q.ticker)||[])fn(next);
     if(emit)this.onQuote(next);
@@ -304,7 +328,34 @@ export class MarketHub {
   seed(q, options={}) {
     if (!q?.ticker) return;
     const old=this.quotes.get(q.ticker);
-    if(old && quoteObservedAt(old)>quoteObservedAt(q))return old;
+    // A final market read proves lifecycle, independently of the response's
+    // last traded price. Merge only that receipt; an old price or a newer
+    // price-only WS revision must not discard it or refresh executable data.
+    if(old && q.lifecycleObservation?.source==='REST'){
+      const final=q.lifecycleObservation,eventAt=Number(final.eventAtMs),observedAt=Number(final.observedAtMs),now=Date.now();
+      const status=String(q.status||'').toLowerCase(),result=String(q.result||'').toLowerCase();
+      if(final.version!=='R50-MARKET-FINALITY-V1'||final.ticker!==q.ticker
+        ||String(q.eventTicker||q.ticker)!==String(old.eventTicker||old.ticker)
+        ||String(final.eventTicker)!==String(old.eventTicker||old.ticker)
+        ||!['settled','finalized'].includes(status)||final.status!==status
+        ||!['yes','no'].includes(result)||final.result!==result
+        ||eventAt!==Number(q.lifecycleObservedAtMs)
+        ||!Number.isSafeInteger(eventAt)||!Number.isSafeInteger(observedAt)
+        ||eventAt<=0||observedAt<=0||eventAt>observedAt||eventAt>now||observedAt>now
+        ||eventAt<Number(old.lifecycleObservedAtMs||0)
+        ||observedAt<Number(old.lifecycleObservation?.observedAtMs||0)
+        ||(options.requestRevision!=null&&Number(old.lifecycleRevision||0)>Number(options.requestRevision))
+        ||(terminalMarketEvidence(old)&&old.result&&String(old.result).toLowerCase()!==result))return old;
+      // Re-reading already witnessed finality is idempotent and cannot renew
+      // its timeline. A later WS lifecycle event fences an in-flight REST
+      // result; a subsequent read under the new revision may reconcile it.
+      if(finalStatus(old)&&old.lifecycleObservation)return old;
+      return this.publishQuote({...old,status,result,lifecycleObservedAtMs:eventAt,
+        lifecycleObservation:{...final}},{source:'LIFECYCLE',emit:options.emit===true});
+    }
+    if(old && (quoteObservedAt(old)>quoteObservedAt(q)
+      ||(options.strictRequestRevision===true&&options.requestRevision!=null
+        &&Number(old.quoteObservation?.revision||0)>Number(options.requestRevision))))return old;
     const merged={...(old||{}),...q,recentTrades:Math.max(old?.recentTrades||0,q.recentTrades||0)};
     const quoteAtMs=quoteObservedAt(q);
     const normalized={...merged,quoteAtMs,updatedAtMs:quoteAtMs,bookInvalid:finalStatus(merged)?false:!validQuote(merged)||Boolean(merged.bookInvalid)};
@@ -315,13 +366,43 @@ export class MarketHub {
   // lane. The Kalshi transport still owns real deadline and 429 pacing.
   // One in-flight job per ticker, bounded total slots and per-ticker
   // cooldown. A hung provider cannot hold the foreground scanner.
-  schedulePriorityMarketRecovery(tickers,requestRevision){
+  schedulePriorityMarketRecovery(tickers,requestRevision,{requireFresh=false,armedAtMs=0}={}){
     const cap=R17_FEED_POLICY.priorityRestRecoveryConcurrency;
-    for(const ticker of tickers){
+    const queue=this.priorityWatchRefreshRequests;
+    if(requireFresh){
+      const now=Date.now();
+      // Only current subscribed R17 tickers can enter the queue. It is bounded
+      // by the existing watch cohort, and repeated demand cannot jump ahead.
+      for(const ticker of tickers){
+        if(!this.r17WatchTickers?.has(ticker)||!this.wanted?.has(ticker)||this.priorityRestPending.has(ticker))continue;
+        const minimum=Math.max(Number(queue.get(ticker)||0),Number(armedAtMs||0));
+        if(r17WatchQuoteNeedsRefresh(this.quotes.get(ticker),{armedAtMs:minimum,liveEpoch:this.quoteEpoch,now}))
+          queue.set(ticker,minimum);
+      }
+      this.priorityWatchRefreshStarts=this.priorityWatchRefreshStarts.filter(at=>now-at<R17_FEED_POLICY.priorityWatchRefreshIntervalMs);
+    }
+    // The native scanner rotates cohorts. Its returning tail must not lose
+    // every optional read to the same leading tickers after queue pruning.
+    // Reuse the bounded cooldown history. A native traversal phase rotates
+    // ties within the current cohort even when older history was evicted.
+    const ordered=requireFresh?[...queue.keys()].sort((a,b)=>
+      Number(this.priorityRestLastAttempt.get(a)||0)-Number(this.priorityRestLastAttempt.get(b)||0)
+      ||Number(this.r17WatchRefreshRank.get(a)??R17_FEED_POLICY.maximumWatchedTickers)
+        -Number(this.r17WatchRefreshRank.get(b)??R17_FEED_POLICY.maximumWatchedTickers)):tickers;
+    for(const ticker of ordered){
       if(this.priorityRestPending.size>=cap)break;
-      if(this.priorityRestPending.has(ticker)||this.quotes.has(ticker))continue;
+      if(this.priorityRestPending.has(ticker)){if(requireFresh)queue.delete(ticker);continue;}
       const now=Date.now(),last=this.priorityRestLastAttempt.get(ticker)||0;
+      const cached=this.quotes.get(ticker);
+      if(requireFresh){
+        if(!this.r17WatchTickers?.has(ticker)||!this.wanted?.has(ticker)
+          ||!r17WatchQuoteNeedsRefresh(cached,{armedAtMs:queue.get(ticker),liveEpoch:this.quoteEpoch,now})){
+          queue.delete(ticker);continue;
+        }
+        if(this.priorityWatchRefreshStarts.length>=R17_FEED_POLICY.priorityWatchRefreshBudget)break;
+      }else if(cached)continue;
       if(now-last<15_000)continue;
+      if(requireFresh){this.priorityWatchRefreshStarts.push(now);queue.delete(ticker);}
       this.priorityRestLastAttempt.set(ticker,now);
       // Prevent an unbounded lifetime of cooldown records as market sets rotate.
       if(this.priorityRestLastAttempt.size>1024)
@@ -345,7 +426,7 @@ export class MarketHub {
           timer.unref?.();
         });
         try{
-          const response=provider.then(q=>({quote:q}),error=>({error}));
+          const response=provider.then(q=>({quote:restFinalityQuote(q,ticker,Date.now())}),error=>({error}));
           const result=await Promise.race([response,timeout]);
           if(result?.timedOut){this.priorityRestRecoveryStats.timeouts++;return;}
           if(result?.error){this.priorityRestRecoveryStats.failed++;return;}
@@ -354,7 +435,7 @@ export class MarketHub {
           const wanted=this.wanted?.has(ticker)||this.protectionPriority?.open?.has(ticker)
             ||this.r17WatchTickers?.has(ticker);
           if(!wanted){this.priorityRestRecoveryStats.skipped++;return;}
-          if(result?.quote?.ticker===ticker)this.seed(result.quote,{requestRevision});
+          if(result?.quote?.ticker===ticker)this.seed(result.quote,{requestRevision,strictRequestRevision:true,emit:this.r17WatchTickers?.has(ticker)===true});
           this.priorityRestRecoveryStats.completed++;
         }finally{
           clearTimeout(timer);
@@ -998,13 +1079,33 @@ export class MarketHub {
   // Only the R17 scanner owns this list. It consists of live, enabled,
   // matching-fingerprint WATCHING authorization tickers (not historical rows).
   // Unlike discoveryWanted it is NOT cleared by unrelated full-scan research.
-  setR17WatchTickers(tickers){
+  setR17WatchTickers(tickers,{refreshPhase=this.r17WatchRefreshPhase}={}){
     const next=new Set(Array.from(tickers||[]).filter(t=>typeof t==='string'&&t.length>0));
+    const maximum=R17_FEED_POLICY.maximumWatchedTickers;
+    const phase=Number.isSafeInteger(refreshPhase)?((refreshPhase%maximum)+maximum)%maximum:this.r17WatchRefreshPhase;
+    const phaseChanged=phase!==this.r17WatchRefreshPhase;
     const changed=next.size!==this.r17WatchTickers.size||[...next].some(t=>!this.r17WatchTickers.has(t));
-    if(changed)this.r17WatchTickers=next;
+    if(changed||phaseChanged){
+      // Only the current <=48 native page receives rank state. No departed
+      // ticker or historical cohort remains in a second fairness cache.
+      const cohort=[...next].slice(0,maximum),start=cohort.length?phase%cohort.length:0;
+      this.r17WatchRefreshPhase=phase;
+      this.r17WatchRefreshRank=new Map(cohort.map((ticker,i)=>[ticker,(i-start+cohort.length)%cohort.length]));
+    }
+    if(changed){
+      this.r17WatchTickers=next;
+      for(const ticker of this.priorityWatchRefreshRequests.keys())
+        if(!next.has(ticker))this.priorityWatchRefreshRequests.delete(ticker);
+    }
     const rotationDue=next.size>R17_FEED_POLICY.maximumWatchedTickers
       &&Date.now()-this.r17WatchWindowAtMs>=R17_FEED_POLICY.rotationIntervalMs;
-    if(changed||rotationDue)this.setWanted([...this.discoveryWanted]);
+    if(changed||rotationDue||phaseChanged){
+      this.setWanted([...this.discoveryWanted]);
+      const missing=[...next].filter(t=>this.wanted.has(t)&&!this.quotes.has(t))
+        .sort((a,b)=>Number(this.priorityRestLastAttempt.get(a)||0)-Number(this.priorityRestLastAttempt.get(b)||0)
+          ||Number(this.r17WatchRefreshRank.get(a)??maximum)-Number(this.r17WatchRefreshRank.get(b)??maximum));
+      this.schedulePriorityMarketRecovery(missing,this.quoteRevision);
+    }
   }
 
   plannedWanted(tickers) {
@@ -1152,7 +1253,29 @@ export class MarketHub {
     const retryIncomplete=requireComplete===true&&incomplete
       &&now>=Number(cached?.retryAtMs||Number(cached?.atMs||0)+ENTRY_SNAPSHOT_RECOVERY.initialRetryMs);
     if(cached&&cached.epoch===requestEpoch&&!lifecycleChanged&&cacheAge>=0&&cacheAge<ttl
-      &&(!limited||cacheAge<=limit)&&evidenceWithinLimit&&!retryIncomplete)return project(cached.value);
+      &&(!limited||cacheAge<=limit)&&evidenceWithinLimit&&!retryIncomplete){
+      const v=cached.value;
+      // A canonical-derived cached proof is an immutable snapshot, not a
+      // promise that later WS depth still exists. Re-project genuinely newer
+      // coherent WS evidence without extending the REST/cache lease. A known
+      // depleted or invalid current book never inherits the old permission.
+      if(v.verificationSource==='newer_canonical'&&completeEntrySnapshot(v)){
+        const current=this.books.get(ticker);
+        const coherent=latest&&current?.sequenceValid!==false&&current?.updatedAtMs&&!latest.bookInvalid
+          &&Number(current.yesBids?.[0]?.priceCents)===Number(latest.yesBid)
+          &&Number(100-current.noBids?.[0]?.priceCents)===Number(latest.yesAsk);
+        if(!coherent)return project({...v,quote:latest?structuredClone(latest):null,book:null,
+          marketFresh:false,bookFresh:false,bookObservedAtMs:0});
+        if(newerCanonical||current.updatedAtMs!==v.bookObservedAtMs||current.seq!==v.book?.seq||current.sid!==v.book?.sid
+          ||current.source!==v.book?.source){
+          const quote=structuredClone(latest),book=structuredClone(current);
+          // Mutate the cache record, not its earlier evidence object or TTL.
+          cached.value={...v,quote,book,marketObservedAtMs:quoteObservedAt(quote),bookObservedAtMs:book.updatedAtMs};
+          return project(cached.value);
+        }
+      }
+      return project(v);
+    }
     // Share the original verification only inside its connection epoch. A
     // reconnect fences both completed cache entries and in-flight responses.
     const flightKey=`${requestEpoch}:${ticker}`;
@@ -1198,7 +1321,9 @@ export class MarketHub {
     const requestRevision=this.quoteRevision;
     const [marketResult,bookResult]=await Promise.allSettled([
       Promise.resolve().then(()=>this.kalshi.getMarket(ticker,
-        {protectiveRead:this.protectionPriority?.open?.has(ticker)===true})).then(value=>({value,observedAtMs:Date.now()})),
+        {protectiveRead:this.protectionPriority?.open?.has(ticker)===true})).then(value=>{
+          const observedAtMs=Date.now();return {value:restFinalityQuote(value,ticker,observedAtMs),observedAtMs};
+        }),
       this.sharedRestOrderbook(ticker).then(value=>({value,observedAtMs:Date.now()})),
     ]);
     const marketQuote=marketResult.status==='fulfilled'?marketResult.value.value:null;
@@ -1215,7 +1340,12 @@ export class MarketHub {
       const coherent=latestBook?.sequenceValid!==false && latestBook?.updatedAtMs && !latest.bookInvalid
         && Number(latestBook.yesBids?.[0]?.priceCents)===Number(latest.yesBid)
         && Number(100-latestBook.noBids?.[0]?.priceCents)===Number(latest.yesAsk);
-      const value={quote:latest,book:coherent?latestBook:null,marketFresh:!latest.bookInvalid,bookFresh:Boolean(coherent),marketObservedAtMs:quoteObservedAt(latest),bookObservedAtMs:coherent?latestBook.updatedAtMs:0,canonicalBookMutated:false,requestRevision,requestEpoch,verificationSource:'newer_canonical'};
+      // Canonical WS books are mutated in place by applyDeltaToBook. Do not
+      // cache their live object with a fixed attestation timestamp: a later
+      // delta otherwise changes the book but not bookObservedAtMs. Capture
+      // both quote and executable book synchronously from the same revision.
+      const capturedQuote=structuredClone(latest),capturedBook=coherent?structuredClone(latestBook):null;
+      const value={quote:capturedQuote,book:capturedBook,marketFresh:!capturedQuote.bookInvalid,bookFresh:Boolean(capturedBook),marketObservedAtMs:quoteObservedAt(capturedQuote),bookObservedAtMs:capturedBook?.updatedAtMs||0,canonicalBookMutated:false,requestRevision,requestEpoch,verificationSource:'newer_canonical'};
       // An old connection's slow result cannot seed the new epoch cache.
       // The public verification wrapper also withdraws its freshness flags.
       this.cacheVerifiedSnapshot(ticker,requestEpoch,value);
@@ -1231,7 +1361,7 @@ export class MarketHub {
     const verified=await this.verifyTickerSnapshot(ticker,options);
     if(verified.marketFresh&&verified.quote)this.seed({...verified.quote,restMarketObservedAtMs:verified.marketObservedAtMs},{requestRevision:verified.requestRevision});
     let mutated=false;
-    if(verified.verificationSource!=='newer_canonical' && verified.bookFresh&&verified.book && Number(this.books.get(ticker)?.updatedAtMs||0)<=Number(verified.book.updatedAtMs||0)){this.books.set(ticker,verified.book);this.applyBook(ticker);mutated=true;}
+    if(verified.verificationSource!=='newer_canonical' && verified.bookFresh&&verified.book && Number(this.books.get(ticker)?.updatedAtMs||0)<=Number(verified.book.updatedAtMs||0)){this.books.set(ticker,structuredClone(verified.book));this.applyBook(ticker);mutated=true;}
     return {...verified,quote:this.quotes.get(ticker)||verified.quote||null,canonicalBookMutated:mutated};
   }
 
@@ -1278,10 +1408,10 @@ export class MarketHub {
         // queue. Never substitute queued elapsed time for market freshness.
         recovery.restNextAtMs=dispatchedAt+RECOVERY_SNAPSHOT_TIMEOUT_MS;
         const oldQuote=this.quotes.get(ticker),oldBook=this.books.get(ticker),epoch=this.connectionEpoch;
-        const oldSeq=oldBook?.seq,oldTime=oldBook?.updatedAtMs;
+        const oldSeq=oldBook?.seq,oldTime=oldBook?.updatedAtMs,oldQuoteKey=recoveryQuoteKey(oldQuote);
         const raw=await this.sharedRestOrderbook(ticker),b=this.trustedRestBook(raw);
         if(!b)return null;
-        if(epoch!==this.connectionEpoch||this.quotes.get(ticker)!==oldQuote||this.books.get(ticker)!==oldBook
+        if(epoch!==this.connectionEpoch||recoveryQuoteKey(this.quotes.get(ticker))!==oldQuoteKey||this.books.get(ticker)!==oldBook
           ||oldBook?.seq!==oldSeq||oldBook?.updatedAtMs!==oldTime)return null;
         this.books.set(ticker,b);this.applyBook(ticker);return b;
       }});
@@ -2083,7 +2213,7 @@ export class MarketHub {
         void this.resyncBook(ticker);
         return;
       }
-      this.publishQuote(q,{source:'WS_TICKER',stream:`${this.connectionEpoch}:${sidOf(data,msg)??'ticker'}`,sequence:(data.seq??msg.seq)!=null?seqOf(data,msg):null,emit:true});
+      this.publishQuote(q,{source:'WS_TICKER',stream:`${this.connectionEpoch}:${sidOf(data,msg)??'ticker'}`,sequence:(data.seq??msg.seq)!=null?seqOf(data,msg):null,emit:true,observePrices:directQuoteTruth});
       return;
     }
 
@@ -2175,6 +2305,14 @@ export class MarketHub {
         else if (e === 'determined') { q.status = 'determined'; q.result = msg.result || q.result; }
         else if (e === 'settled' || e === 'finalized') { q.status = 'finalized'; q.result = msg.result || q.result; }
         q.lifecycleObservedAtMs = Number(msg.ts_ms) || Date.now();
+        // Finality is durable market evidence, independent of the last traded
+        // bid/ask. Retain its own exact-market receipt so shadow settlement can
+        // close after trading has stopped without renewing price freshness.
+        if ((e === 'settled' || e === 'finalized') && ['yes','no'].includes(String(q.result).toLowerCase())) {
+          q.lifecycleObservation = {version:'R50-MARKET-FINALITY-V1',source:'WS',
+            ticker:String(ticker),eventTicker:String(q.eventTicker||ticker),status:'finalized',
+            result:String(q.result).toLowerCase(),eventAtMs:q.lifecycleObservedAtMs,observedAtMs:Date.now()};
+        }
         // Lifecycle is not bid/ask freshness and cannot heal an invalid book.
         this.publishQuote(q,{source:'LIFECYCLE',emit:true});
       }

@@ -5,6 +5,39 @@ import { isShadowSaintEntry, isShadowSaintConcept, SHADOW_SAINT_ARCHITECTURE,
   SHADOW_SAINT_QUOTE_MAX_AGE_MS, AURORA_EXECUTION, kalshiGeneralTakerFeeEstimateCents } from './doctrine.mjs';
 
 export const SHADOW_PROTOCOL = 'MW1-R3-DURABLE-SHADOW';
+export const ATHENA_VIRTUAL_ECONOMICS_POLICY = 'ATHENA_VIRTUAL_ECONOMICS_R42_V1';
+
+// Only the virtual Athena lifecycle owns this policy. The actual execution
+// mode remains part of the sealed entry, authority scope and database fence.
+export function athenaVirtualFeeModel(settings) {
+  const raw=settings?.simFeeCents??0;
+  const fee=Number(raw);
+  if(typeof raw==='boolean'||(typeof raw==='string'&&!raw.trim())||!Number.isFinite(fee)||fee<0)throw new Error('athena_virtual_fee_invalid');
+  return {kind:'SIM_PER_CONTRACT',simFeeCents:fee,policyVersion:ATHENA_VIRTUAL_ECONOMICS_POLICY};
+}
+
+// Null means legacy/unrelated, including every real capital position. Zero is
+// a valid frozen value. A marked but invalid virtual entry is never re-priced.
+export function r42AthenaVirtualFeePerContract(entry) {
+  const model=entry?.entryConfig?.shadowSaint?.feeModel;
+  if(model?.policyVersion===undefined)return null;
+  if(entry?.conceptName!=='Athena Exclamation'||entry.executionClass!=='SHADOW_SAINT'
+    ||entry.entryConfig?.executionClass!=='SHADOW_SAINT'
+    ||entry.entryConfig?.shadowSaint?.parentConcept!=='Athena Exclamation'
+    ||entry.entryConfig?.shadowSaint?.version!==SHADOW_PROTOCOL
+    ||entry.entryConfig.shadowSaint.brokerOrderAuthority!==false
+    ||entry.entryConfig.shadowSaint.portfolioCapitalAuthority!==false
+    ||entry.entryOrderId||entry.exitOrderId||entry.entryClientOrderId||entry.exitClientOrderId
+    ||model.policyVersion!==ATHENA_VIRTUAL_ECONOMICS_POLICY||model.kind!=='SIM_PER_CONTRACT'
+    ||!Number.isFinite(model.simFeeCents)||model.simFeeCents<0
+    ||entry.entryConfig.simFeeCents!==model.simFeeCents
+    ||!Number.isSafeInteger(entry.count)||entry.count<1
+    ||!Number.isFinite(entry.entryFeeCents)
+    ||!Number.isFinite(model.simFeeCents*entry.count)
+    ||Math.abs(entry.entryFeeCents-model.simFeeCents*entry.count)>1e-9)
+    throw new Error('athena_virtual_economic_policy_invalid');
+  return model.simFeeCents;
+}
 export const SHADOW_RUNTIME_LOCK = 'MW-R25-SAVED-RUNTIME-CARD';
 // Two durable generations. Never reinterpret an existing legacy hash as a new
 // identity or silently migrate a previously BLOCKED/watch claim. Legacy rows
@@ -13,7 +46,7 @@ export const SHADOW_RUNTIME_LOCK = 'MW-R25-SAVED-RUNTIME-CARD';
 // reset scope, owner, mode or any canonical trading knob still invalidate them.
 const LEGACY_EXECUTION_KEYS=Object.freeze([...new Set([...CANONICAL_NUMERIC_SETTINGS,
   ...CANONICAL_BOOLEAN_SETTINGS,'systemName','ownerId','mode','resetTimestampMs',
-  'andromedaThunderWaveLevel'])].sort());
+  'andromedaThunderWaveLevel'])].filter(k=>k!=='athenaExclamationRealTradeEnabled').sort());
 const EXECUTION_V2_EXCLUDED_REPORTING_KEYS=new Set(['liveDashboardStartMs','simulationDashboardStartMs']);
 const EXECUTION_V2_KEYS=Object.freeze(LEGACY_EXECUTION_KEYS.filter(k=>!EXECUTION_V2_EXCLUDED_REPORTING_KEYS.has(k)));
 // R13: immutable attack-scoped execution contract. A settings PATCH on a
@@ -142,6 +175,14 @@ export function shadowAdmissionId(entry, seat = 1) {
   return `SHADOW:${authorityHash({scope:shadowScope({...entry,resetEpoch:c.shadowSaint?.resetEpoch}),
     concept:entry.conceptName,ticker:entry.ticker,source:String(source),seat:Number(seat)})}`;
 }
+// A legacy funded no-send row may occupy the original virtual admission ID.
+// Its immutable financial history is retained; the virtual execution has a
+// deterministic, separate identity and still owns that same source entitlement.
+export function shadowNoSendAdmissionId(sourceAdmissionId) {
+  if(typeof sourceAdmissionId!=='string'||!/^SHADOW:[0-9a-f]{64}$/.test(sourceAdmissionId))
+    throw new Error('shadow_source_admission_identity_invalid');
+  return `SHADOW:R50:${authorityHash({sourceAdmissionId,executionClass:'SHADOW_SAINT'})}`;
+}
 export function consumeAskDepth(book,count,limit=99){
   const levels=book?.yesAsks || book?.noBids?.map(l=>({priceCents:100-Number(l.priceCents),count:l.count}));
   if(!Array.isArray(levels)||!Number.isSafeInteger(count)||count<=0)return null;
@@ -170,13 +211,22 @@ export function validateShadowEntryWitness(entry,now=Date.now()){
     || Math.round(execution.avgCents)!==entry.entryPriceCents)return 'shadow_entry_execution_not_proven';
   return null;
 }
-export function validateShadowEntry(entry) {
+export function validateShadowEntry(entry,now=Date.now()) {
   if (!isShadowSaintEntry(entry) || !isShadowSaintConcept(entry.conceptName)) return 'shadow_class_or_concept_invalid';
   const s=entry.entryConfig?.shadowSaint, config=entry.entryConfig || {};
   if(entry.executionClass !== 'SHADOW_SAINT' || config.executionClass !== 'SHADOW_SAINT') return 'shadow_classification_conflict';
   try { shadowScope({...entry,resetEpoch:s?.resetEpoch}); } catch { return 'shadow_entry_scope_invalid'; }
   if (s?.version !== SHADOW_PROTOCOL || s.brokerOrderAuthority !== false || s.portfolioCapitalAuthority !== false)
     return 'shadow_entry_protocol_invalid';
+  if(s.sourceAdmissionId!==undefined){
+    try{
+      if(entry.conceptName!=='Athena Exclamation'||!Number.isSafeInteger(s.sourceAdmissionSeat)
+        ||s.sourceAdmissionSeat<1||s.sourceAdmissionSeat>20
+        ||entry.id!==shadowNoSendAdmissionId(s.sourceAdmissionId)
+        ||shadowAdmissionId(entry,s.sourceAdmissionSeat)!==s.sourceAdmissionId)
+        return 'shadow_source_admission_identity_invalid';
+    }catch{return 'shadow_source_admission_identity_invalid';}
+  }
   if (!entry.id || !entry.ticker || !entry.eventTicker || entry.status !== 'open'
       || !Number.isSafeInteger(entry.count) || entry.count < 1 || entry.remainingCount !== entry.count
       || !(entry.entryPriceCents > 0 && entry.entryPriceCents < 100)
@@ -213,8 +263,11 @@ export function validateShadowEntry(entry) {
   if (!s.feeModel || !['SIM_PER_CONTRACT','KALSHI_TAKER_ESTIMATE'].includes(s.feeModel.kind))
     return 'shadow_fee_model_missing';
   if(entry.mode==='SIMULATION' && (s.feeModel.kind!=='SIM_PER_CONTRACT' || !Number.isFinite(s.feeModel.simFeeCents) || s.feeModel.simFeeCents<0))return 'shadow_sim_fee_model_invalid';
-  if(entry.mode==='LIVE' && s.feeModel.kind!=='KALSHI_TAKER_ESTIMATE')return 'shadow_live_fee_model_invalid';
-  return validateShadowEntryWitness(entry);
+  let commonFee;
+  try { commonFee=r42AthenaVirtualFeePerContract(entry); }
+  catch(error){return error.message;}
+  if(entry.mode==='LIVE' && s.feeModel.kind!=='KALSHI_TAKER_ESTIMATE' && commonFee===null)return 'shadow_live_fee_model_invalid';
+  return validateShadowEntryWitness(entry,now);
 }
 
 export function consumeBidDepth(book, count, limit = 1) {
@@ -237,7 +290,9 @@ export function consumeBidDepth(book, count, limit = 1) {
     lowestConsumedCents:consumedLevels.at(-1)?.priceCents || 0,consumedLevels};
 }
 export function shadowExitFee(entry, execution, settlement=false) {
+  const commonFee=r42AthenaVirtualFeePerContract(entry);
   if(settlement)return 0;
+  if(commonFee!==null)return commonFee*Number(execution.filled);
   const model=entry.entryConfig?.shadowSaint?.feeModel;
   if(model?.kind==='SIM_PER_CONTRACT')return Number(model.simFeeCents)*Number(execution.filled);
   if(model?.kind==='KALSHI_TAKER_ESTIMATE')return execution.consumedLevels.reduce((sum,l)=>sum+
@@ -250,13 +305,34 @@ export function validateShadowObservation(entry, observation, now=Date.now(), {a
   if (!q || String(q.ticker)!==String(entry.ticker) || String(q.eventTicker||q.ticker)!==String(entry.eventTicker||entry.ticker))
     return reject('shadow_quote_identity_mismatch');
   const quoteAt=Number(q.quoteAtMs), bookAt=Number(b?.updatedAtMs);
+  const state=entry.shadowState || {};
+  const status=String(q.status||'').toLowerCase(), result=String(q.result||'').toLowerCase();
+  // A verified terminal outcome cannot expire like an IOC price. The receipt
+  // is minted by MarketHub from a final lifecycle event and sealed into the
+  // native close proof. It must match this exact market, outcome and timeline;
+  // an old, future or contradictory event is never substituted for finality.
+  if(['settled','finalized'].includes(status) && ['yes','no'].includes(result) && q.lifecycleObservation){
+    const final=q.lifecycleObservation,eventAt=Number(final.eventAtMs),observedAt=Number(final.observedAtMs);
+    if(final.version!=='R50-MARKET-FINALITY-V1'||!['WS','REST'].includes(final.source)
+      ||String(final.ticker)!==String(entry.ticker)
+      ||String(final.eventTicker)!==String(entry.eventTicker||entry.ticker)
+      ||!['settled','finalized'].includes(final.status)||final.result!==result
+      ||eventAt!==Number(q.lifecycleObservedAtMs)
+      ||!Number.isSafeInteger(eventAt)||!Number.isSafeInteger(observedAt)
+      ||eventAt<Number(entry.openedAtMs)||eventAt>observedAt||eventAt>now||observedAt<Number(entry.openedAtMs)||observedAt>now
+      ||eventAt<Number(state.lifecycleEventAtMs||0)||observedAt<Number(state.lifecycleObservedAtMs||0))
+      return reject('shadow_terminal_evidence_invalid');
+    if(!Number.isSafeInteger(entry.remainingCount)||entry.remainingCount<1)
+      return reject('shadow_remaining_quantity_invalid');
+    return {ok:true,settlement:true,exitPriceCents:result==='yes'?100:0,
+      quoteAtMs:Number.isFinite(quoteAt)?quoteAt:0,bookAtMs:0,
+      lifecycleEventAtMs:eventAt,lifecycleObservedAtMs:observedAt};
+  }
   if (!(quoteAt>0) || !Number.isFinite(quoteAt) || quoteAt>now || now-quoteAt>SHADOW_SAINT_QUOTE_MAX_AGE_MS)
     return reject('shadow_quote_stale_or_future');
-  const state=entry.shadowState || {};
   if(quoteAt<Number(state.quoteAtMs||0))return reject('shadow_quote_out_of_order');
   const sameAdapter=q.quoteObservation?.epoch && q.quoteObservation.epoch===state.quoteObservation?.epoch;
   if(sameAdapter && Number(q.quoteObservation.revision)<Number(state.quoteObservation.revision))return reject('shadow_quote_revision_regressed');
-  const status=String(q.status||'').toLowerCase(), result=String(q.result||'').toLowerCase();
   if(['settled','finalized'].includes(status) && ['yes','no'].includes(result))
     return {ok:true,settlement:true,exitPriceCents:result==='yes'?100:0,quoteAtMs:quoteAt,bookAtMs:0};
   if(status!=='active' || result)return reject('shadow_market_not_active_or_finality_unknown');
@@ -305,9 +381,42 @@ export function buildShadowCloseProof(entry, observation, decision, now=Date.now
     expectedRevision:Number(entry.shadowRevision),count,entryPriceCents:entry.entryPriceCents,
     exitPriceCents:execution.avgCents,exitFeeCents,pnlCents,closedAtMs:now,closeReason:reason,
     full:true,filled:count,quoteAtMs:valid.quoteAtMs,bookAtMs:valid.bookAtMs,
+    ...(valid.lifecycleObservedAtMs?{evidenceType:'MARKET_FINALITY',
+      lifecycleEventAtMs:valid.lifecycleEventAtMs,lifecycleObservedAtMs:valid.lifecycleObservedAtMs}:{}),
     quoteObservation:structuredClone(observation.quote.quoteObservation||null),
     evidenceHash:authorityHash(observation),observation:structuredClone(observation),
     decision:structuredClone(decision),brokerOrderAuthority:false};
+}
+/** R47: consume the immutable shadow close already committed by the
+ * virtual guard. Only Athena's downstream permission changes; no shadow exit
+ * strategy, modeled fee, or broker-order authority changes. */
+export function verifyAthenaShadowNetLoss(parent,proof,proofHash,scope,now=Date.now()){
+  try{
+    if(!parent||parent.conceptName!=='Athena Exclamation'||parent.executionClass!=='SHADOW_SAINT'||parent.entryConfig?.executionClass!=='SHADOW_SAINT'
+      ||parent.archived===true||parent.status!=='closed'||!entryMatchesShadowScope(parent,scope)
+      ||parent.entryOrderId||parent.entryClientOrderId||parent.exitOrderId||parent.exitClientOrderId
+      ||parent.remainingCount!==0||!Number.isSafeInteger(parent.count)||parent.count<1||parent.exitFilledCount!==parent.count
+      ||!Number.isSafeInteger(parent.closedAtMs)||parent.closedAtMs<parent.openedAtMs||parent.closedAtMs>now
+      ||!Number.isFinite(parent.pnlCents)||!(parent.pnlCents<0)||parent.shadowEntryHash!==shadowEntryHash(parent)
+      ||!proof||proof.version!==SHADOW_PROTOCOL||proof.parentEntryId!==parent.id||proof.entryHash!==parent.shadowEntryHash
+      ||proof.brokerOrderAuthority!==false||proof.full!==true||!sameShadowScope(proof.scope,scope)
+      ||proof.count!==parent.count||proof.filled!==parent.count||proof.entryPriceCents!==parent.entryPriceCents
+      ||proof.closeReason!==parent.closeReason||proof.closedAtMs!==parent.closedAtMs||proof.exitFeeCents!==parent.exitFeeCents||proof.pnlCents!==parent.pnlCents
+      ||!Number.isFinite(proof.exitPriceCents)||proof.exitPriceCents<0||proof.exitPriceCents>100||Math.round(proof.exitPriceCents)!==parent.exitPriceCents
+      ||!Number.isFinite(parent.exitNotionalCents)||Math.abs(proof.exitPriceCents*proof.count-parent.exitNotionalCents)>1e-6
+      ||!Number.isFinite(parent.entryFeeCents)||parent.entryFeeCents<0||!Number.isFinite(parent.exitFeeCents)||parent.exitFeeCents<0
+      ||Math.abs(parent.exitNotionalCents-parent.entryPriceCents*parent.count-parent.entryFeeCents-parent.exitFeeCents-parent.pnlCents)>1e-6
+      ||authorityHash(proof)!==proofHash||parent.shadowState?.closeProofHash!==proofHash
+      ||authorityHash(parent.shadowState?.closeProof)!==proofHash)return false;
+    if(proof.authorization==='VALID_SHADOW_HARD_STOP'&&parent.closeReason==='hard_stop_loss')return true;
+    // Existing shadow guard only permits negative market-final exits in
+    // addition to proven stops. Recompute its original settlement proof;
+    // do not fabricate a stop trigger or reinterpret a profitable exit.
+    if(proof.authorization!==null||!['settlement_loss','settlement_win'].includes(parent.closeReason))return false;
+    const source={...parent,status:'open',remainingCount:parent.count,pnlCents:0,shadowRevision:proof.expectedRevision};
+    if(validateShadowEntry(source,parent.openedAtMs))return false;
+    return authorityHash(buildShadowCloseProof(source,proof.observation,proof.decision,proof.closedAtMs))===proofHash;
+  }catch{return false;}
 }
 export function shadowWatchFromProof(entry, proof, settings) {
   const wait=Math.max(0,Math.min(1000,Math.round(Number(settings.crashRecoveryHunterObservationMinutes)||0)))*60_000;

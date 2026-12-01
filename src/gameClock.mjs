@@ -21,7 +21,7 @@ export const GAME_CLOCK_AUTHORITY = Object.freeze({
   seriesMilestoneCacheMs: 60 * 1000,
   milestoneForceRefreshMinIntervalMs: 30 * 1000,
   milestoneFailureBackoffMs: 30 * 1000,
-  policyRevision: 'GCA2-R5-R38-DURABLE-PROOF-FRESH-ENTRY-CAUSAL-EVIDENCE',
+  policyRevision: 'GCA2-R5-R48-SEPARATE-SPORTING-MARKET-AUTHORITY',
   scheduleReferenceMaximumAgeMs: 6 * 60 * 60 * 1000,
   boundedStartMaximumSpanMs: 12 * 60 * 1000,
   boundedProviderRequestMaximumMs: 2500,
@@ -30,6 +30,10 @@ export const GAME_CLOCK_AUTHORITY = Object.freeze({
   liveDataCacheMs: 20 * 1000,
   gameStatsCacheMs: 30 * 1000,
   entryAuthorizationMaxAgeMs: 10 * 1000,
+  // A non-authorizing slow/delayed response is not a positive cache hit.
+  // Recover once promptly, then back off to the normal entry refresh cadence.
+  liveRecoveryInitialDelayMs: 2 * 1000,
+  liveRecoveryMaximumDelayMs: 10 * 1000,
   maxConcurrency: 12,
   maximumCacheEntries: 2048,
 });
@@ -66,9 +70,6 @@ const SAFE_CONTAINER_KEYS = new Set([
   'game', 'match', 'event', 'fixture', 'scoreboard', 'details',
 ]);
 
-const TERMINAL_MARKET_STATUSES = new Set([
-  'closed', 'determined', 'disputed', 'finalized', 'settled', 'amended',
-]);
 
 // Provider epochs may be Unix seconds or milliseconds. Never let Date.parse
 // reinterpret numeric strings as years, dates or relative sporting clock values.
@@ -217,6 +218,21 @@ function unusableScanLive(record,id){
   return true;
 }
 
+function liveRecoveryReason(record,id){
+  if(!record||record.error||!record.value)return null;
+  const requested=Number(record.requestedAtMs),received=Number(record.observedAtMs);
+  if(!Number.isSafeInteger(requested)||!Number.isSafeInteger(received)
+    ||requested<=0||received<requested)return null;
+  const cls=classifyLiveData(record.value?.live_data||record.value);
+  // Recovery changes pacing only. Do not retry away a genuine lifecycle or
+  // identity denial, and do not turn activity/partial payloads into authority.
+  if(cls.milestoneId!==String(id)||cls.classification!=='live'
+    ||directWholeGameStatus(record.value)!=='live')return null;
+  if(cls.delayed)return 'provider_live_data_delayed';
+  return received-requested>GAME_CLOCK_AUTHORITY.boundedProviderRequestMaximumMs
+    ?'provider_response_duration_exceeded':null;
+}
+
 function explicitActualStart(value){
   if(!value||typeof value!=='object')return null;
   // These names assert *actual* start. Do not accept start_date,
@@ -332,8 +348,47 @@ export function clockSourceObservationMs(raw){
   return Math.max(0,...candidates.map(value=>valid(Number(value))?Number(value):0));
 }
 
+// Old releases persisted individual contract closure as event-wide FINAL.
+// Only explicit provenance from that path, or an exclusively provisional
+// schedule conflict, is eligible for recovery. Never turn a repaired row into
+// entry permission; retain causal ordering and require a new provider read.
+function recoverLegacyClockKnowledge(raw){
+  if(!raw||typeof raw!=='object')return raw;
+  const reason=String(raw.reason||''),terminal=String(raw.terminalReason||reason),conflict=String(raw.conflictReason||reason);
+  const marketOnly=raw.phase==='FINAL'&&terminal==='market_terminal';
+  const provisional=raw.phase==='CONFLICT'
+    &&['official_schedule_reference_changed','official_pregame_after_confirmed_start'].includes(conflict)
+    &&[conflict,'persisted_conflict_requires_proven_start','persisted_conflict_retained'].includes(reason)
+    &&raw.actualStartConfidence==='scheduled_estimate'
+    &&raw.source==='kalshi_milestone_schedule_fresh_live_reference'
+    &&Boolean(raw.milestoneId)&&!Number(raw.actualStartMs||0)&&!Number(raw.startTimeMs||0)
+    &&!Number(raw.boundedStartLowerMs||0)&&!Number(raw.boundedStartUpperMs||0)
+    &&!raw.evidence?.expectedMilestoneId&&!raw.evidence?.receivedMilestoneId
+    &&!raw.evidence?.statsIdentity&&!raw.evidence?.occurrenceTimes;
+  if(!marketOnly&&!provisional)return raw;
+  const sourceObservationAtMs=clockSourceObservationMs(raw);
+  // A previously proven kickoff is historical knowledge, not permission.
+  const retainedActual=marketOnly&&raw.actualStartConfidence==='proven'
+    &&Number(raw.actualStartMs)>0&&Number(raw.actualStartLastVerifiedMs)>0
+    &&Number(raw.actualStartLastVerifiedMs)<=Number(raw.lastCheckedAtMs)+2000
+    &&Boolean(raw.actualStartEvidenceSource)&&Boolean(raw.milestoneId);
+  const {terminalReason,conflictReason,...rest}=raw;
+  return {...rest,phase:retainedActual?'CONFIRMED':'LIVE_START_UNKNOWN',confirmed:Boolean(retainedActual),
+    actualStartMs:retainedActual?Number(raw.actualStartMs):null,
+    actualStartConfidence:retainedActual?'proven':'unknown',
+    actualStartEvidenceSource:retainedActual?raw.actualStartEvidenceSource:null,
+    actualStartLastVerifiedMs:retainedActual?raw.actualStartLastVerifiedMs:null,
+    startTimeMs:retainedActual?Number(raw.actualStartMs):null,
+    boundedStartLowerMs:null,boundedStartUpperMs:null,boundedStartEvidenceSource:null,boundedProofObservedAtMs:null,
+    scheduleReferenceMilestoneId:null,pregameObservationAccepted:false,pregameObservedAtMs:null,pregameMilestoneId:null,pregameProofObservedAtMs:null,
+    sportingStatus:null,liveStatus:null,entryAuthorized:false,evidenceObservedAtMs:null,
+    authorizationReason:null,authorizationSource:null,sourceObservationAtMs,
+    r48RecoveryPending:{cause:marketOnly?'legacy_market_terminal':conflict,sourceObservationAtMs,milestoneId:raw.milestoneId||null,
+      pregameCorrectionAtMs:provisional&&conflict==='official_pregame_after_confirmed_start'?sourceObservationAtMs:null},
+    reason:'r48_historical_clock_recovery_requires_fresh_provider'};
+}
 export function normalizeGameClockState(raw, eventTicker = '') {
-  raw = migrateLegacyClockState(raw);
+  raw = recoverLegacyClockKnowledge(migrateLegacyClockState(raw));
   const version = String(raw?.version || '');
   if (!raw || typeof raw !== 'object' || (version !== GAME_CLOCK_AUTHORITY.version && !GAME_CLOCK_AUTHORITY.legacyVersions.includes(version))) return null;
   const phase = ['UNKNOWN', 'CONFIRMED', 'BOUNDED', 'SCHEDULE_LIVE', 'FINAL', 'CONFLICT', 'LIVE_START_UNKNOWN'].includes(String(raw.phase)) ? String(raw.phase) : 'UNKNOWN';
@@ -433,6 +488,15 @@ export function latestSameEventClockState(event,...values){
     if(state.phase==='FINAL'&&selected.phase!=='FINAL'){selected=state;continue;}
     const selectedSource=clockSourceObservationMs(selected),nextSource=clockSourceObservationMs(state);
     if(nextSource<selectedSource)continue;
+    // A cached positive from before a historical repair may not reauthorize
+    // the event at the same source timestamp. Likewise a late legacy poison
+    // cannot replace a newer genuine official FINAL or CONFLICT.
+    if(selected.r48RecoveryPending&&!state.r48RecoveryPending&&state.phase!=='CONFLICT'&&nextSource<=selectedSource)continue;
+    if(state.r48RecoveryPending&&!selected.r48RecoveryPending&&nextSource===selectedSource&&selected.phase!=='CONFLICT'){selected=state;continue;}
+    if(nextSource===selectedSource){
+      if(selected.sportingStatus==='pregame'&&state.sportingStatus==='live')continue;
+      if(state.sportingStatus==='pregame'&&selected.sportingStatus==='live'){selected=state;continue;}
+    }
     if(selected.phase==='CONFLICT'&&state.phase!=='CONFLICT'){
       const newExplicitProof=state.phase==='CONFIRMED'&&state.confirmed===true
         &&state.actualStartConfidence==='proven'&&nextSource>selectedSource
@@ -638,10 +702,6 @@ export function selectEventMilestone(milestones, eventTicker) {
     };
   }
   return { milestone: best.milestone, reason: 'selected', candidates: scored.length };
-}
-
-function marketTerminal(quotes = []) {
-  return quotes.some((q) => Boolean(q?.result) || TERMINAL_MARKET_STATUSES.has(String(q?.status || '').toLowerCase()));
 }
 
 function broadLive(quotes = []) {
@@ -858,6 +918,7 @@ export class GameClockAuthority {
     this.statsCache = new Map();
     this.livePromises = new Map();
     this.statsPromises = new Map();
+    this.liveRecoveryStats={requests:0,nonAuthorizingResponses:0,recoveredResponses:0};
   }
 
   setBoundedCache(cache, key, record) {
@@ -883,11 +944,14 @@ export class GameClockAuthority {
       liveLookupsInFlight:this.livePromises.size,
       statsLookupsInFlight:this.statsPromises.size,
       maximumEntriesPerCache:this.maximumCacheEntries,
+      liveRecovery:{...this.liveRecoveryStats,
+        initialDelayMs:GAME_CLOCK_AUTHORITY.liveRecoveryInitialDelayMs,
+        maximumDelayMs:GAME_CLOCK_AUTHORITY.liveRecoveryMaximumDelayMs},
       bounded:true,
     };
   }
 
-  async cached(cache, key, ttlMs, fn, { forceFresh = false, inFlight = null, forceRefreshMinAgeMs = ttlMs, clockPriority=null, retryUnusable=null } = {}) {
+  async cached(cache, key, ttlMs, fn, { forceFresh = false, inFlight = null, forceRefreshMinAgeMs = ttlMs, clockPriority=null, retryUnusable=null, annotateRecord=null } = {}) {
     const checkAtMs = Number(this.now());
     const hit = cache.get(key);
     if (hit && checkAtMs - hit.observedAtMs >= -2000 && checkAtMs - hit.observedAtMs <= ttlMs
@@ -897,7 +961,7 @@ export class GameClockAuthority {
     }
     if (inFlight?.has(key)) {
       const shared=await joinClockWork(inFlight.get(key),clockPriority,forceFresh);
-      if(forceFresh&&retryUnusable?.(shared,key))return this.cached(cache,key,ttlMs,fn,{forceFresh,inFlight,forceRefreshMinAgeMs,clockPriority,retryUnusable});
+      if(forceFresh&&retryUnusable?.(shared,key))return this.cached(cache,key,ttlMs,fn,{forceFresh,inFlight,forceRefreshMinAgeMs,clockPriority,retryUnusable,annotateRecord});
       return shared;
     }
     const signal=new ClockPriority(forceFresh),detach=inheritClockPriority(clockPriority,signal);
@@ -907,6 +971,7 @@ export class GameClockAuthority {
       try { value = await fn(signal); } catch (e) { error = cleanString(e?.message || e, 240); }
       const observedAtMs = Number(this.now());
       const record = { value, error, requestedAtMs:checkAtMs, observedAtMs, fromCache: false,entryQuality:forceFresh===true };
+      annotateRecord?.(record,hit,key);
       this.setBoundedCache(cache, key, record);
       return record;
     })().finally(() => {detach();inFlight?.delete(key);});
@@ -969,7 +1034,7 @@ export class GameClockAuthority {
     return at+GAME_CLOCK_AUTHORITY.milestoneForceRefreshMinIntervalMs;
   }
 
-  async milestoneForEvent(eventTicker, { seriesTicker = '', forceFresh = false, directOnSeriesMiss = false, clockPriority=null } = {}) {
+  async milestoneForEvent(eventTicker, { seriesTicker = '', forceFresh = false, refreshSchedule=false, directOnSeriesMiss = false, clockPriority=null } = {}) {
     const event = String(eventTicker || '');
     const series = String(seriesTicker || '');
     const cacheKey = `${event}|${series}`;
@@ -1000,7 +1065,7 @@ export class GameClockAuthority {
         &&hit.value?.reason!=='ambiguous_atomic_milestone'
         &&age>=GAME_CLOCK_AUTHORITY.milestoneForceRefreshMinIntervalMs);
       if (age <= ttl && !eligibleScoutEscalation && !entryEscalation
-        &&(!forceFresh || hit.value?.milestone || age < GAME_CLOCK_AUTHORITY.milestoneForceRefreshMinIntervalMs))
+        &&(!forceFresh || (hit.value?.milestone&&!refreshSchedule) || age < GAME_CLOCK_AUTHORITY.milestoneForceRefreshMinIntervalMs))
         return hit.value;
       this.milestoneCache.delete(cacheKey);
     }
@@ -1008,7 +1073,7 @@ export class GameClockAuthority {
       const shared=await joinClockWork(this.milestonePromises.get(cacheKey),clockPriority,forceFresh);
       // A scan-only result did not perform the exact-event lookup. Promote
       // once after joining that weaker request, never bypass an ambiguity.
-      if(forceFresh&&scanOnlyMiss(shared))return this.milestoneForEvent(event,{seriesTicker:series,forceFresh,directOnSeriesMiss,clockPriority});
+      if(forceFresh&&scanOnlyMiss(shared))return this.milestoneForEvent(event,{seriesTicker:series,forceFresh,refreshSchedule,directOnSeriesMiss,clockPriority});
       return shared;
     }
 
@@ -1087,14 +1152,58 @@ export class GameClockAuthority {
     return promise;
   }
 
+  // Scheduling evidence only. Re-read the exact cached response so an evicted,
+  // replaced or invalid record cannot leave a detached retry deadline behind.
+  nextLiveRecoveryAtMs(id){
+    const record=this.liveCache.get(String(id));
+    const at=Number(record?.liveRecoveryAtMs||0);
+    if(!Number.isSafeInteger(at)||at<=Number(record?.observedAtMs||0)
+      ||at-Number(record.observedAtMs)>GAME_CLOCK_AUTHORITY.liveRecoveryMaximumDelayMs)return 0;
+    return liveRecoveryReason(record,id)?at:0;
+  }
+
   async liveForMilestone(id, { forceFresh = false,clockPriority=null } = {}) {
+    const key=String(id),prior=this.liveCache.get(key);
+    const recoveryAt=this.nextLiveRecoveryAtMs(key);
     return this.cached(
       this.liveCache,
-      String(id),
+      key,
       GAME_CLOCK_AUTHORITY.liveDataCacheMs,
-      async signal => this.kalshi?.getLiveData?.(id,{entryIntent:forceFresh,clockPriority:signal}),
+      async signal => {
+        if(forceFresh&&recoveryAt)this.liveRecoveryStats.requests++;
+        return this.kalshi?.getLiveData?.(id,{entryIntent:forceFresh,clockPriority:signal});
+      },
       { forceFresh, inFlight: this.livePromises,clockPriority,retryUnusable:unusableScanLive,
-        forceRefreshMinAgeMs: GAME_CLOCK_AUTHORITY.entryAuthorizationMaxAgeMs },
+        // cached() uses an inclusive freshness age. Subtract one millisecond
+        // so the recovery deadline itself is eligible, with no polling race.
+        forceRefreshMinAgeMs:recoveryAt
+          ?recoveryAt-Number(prior.observedAtMs)-1
+          :GAME_CLOCK_AUTHORITY.entryAuthorizationMaxAgeMs,
+        annotateRecord:(record,previous)=>{
+          const reason=liveRecoveryReason(record,key);
+          if(reason){
+            const attempts=liveRecoveryReason(previous,key)
+              ?Math.min(4,Math.max(0,Number(previous.liveRecoveryAttempts)||0)+1):1;
+            const delay=Math.min(GAME_CLOCK_AUTHORITY.liveRecoveryMaximumDelayMs,
+              GAME_CLOCK_AUTHORITY.liveRecoveryInitialDelayMs*2**(attempts-1));
+            const previousNormal=Number(previous?.liveRecoveryNormalRefreshAtMs||0);
+            // An early failed retry must not move the pre-existing normal
+            // refresh deadline later. If a single in-flight request crosses
+            // it, retry once on completion; never run a parallel provider read.
+            const normalAt=liveRecoveryReason(previous,key)
+              &&Number.isSafeInteger(previousNormal)&&previousNormal>record.requestedAtMs
+              ?previousNormal:record.observedAtMs+GAME_CLOCK_AUTHORITY.entryAuthorizationMaxAgeMs;
+            record.liveRecoveryAttempts=attempts;
+            record.liveRecoveryNormalRefreshAtMs=normalAt;
+            record.liveRecoveryAtMs=Math.max(record.observedAtMs+1,
+              Math.min(record.observedAtMs+delay,normalAt));
+            record.liveRecoveryReason=reason;
+            this.liveRecoveryStats.nonAuthorizingResponses++;
+          }else if(liveRecoveryReason(previous,key)
+            &&boundedObservation(record,classifyLiveData(record.value?.live_data||record.value),'live',record.observedAtMs)){
+            this.liveRecoveryStats.recoveredResponses++;
+          }
+        } },
     );
   }
 
@@ -1159,9 +1268,9 @@ export class GameClockAuthority {
     const occurrenceTimeMs = occurrence.value || null;
     const decisionNow = () => Math.max(Number(now) || 0, Number(this.now()) || 0);
 
-    if (marketTerminal(quotes)) {
-      return makeTerminal(event, decisionNow(), prior, 'market_terminal', { occurrenceTimeMs });
-    }
+    // A contract ending is not proof that the sporting event ended. All
+    // individual market lifecycle gates remain mandatory at admission and
+    // dispatch. Sporting FINAL must originate in matched provider evidence.
     // FINAL is terminal for new-exposure authority. A transient downstream API
     // recovery can never reopen a real-world event that we already proved ended.
     if (prior?.phase === 'FINAL') {
@@ -1185,7 +1294,7 @@ export class GameClockAuthority {
     let pbpCount = 0;
     let statsError = null;
     try {
-      milestoneSelection = await this.milestoneForEvent(event, { seriesTicker, forceFresh, directOnSeriesMiss,clockPriority });
+      milestoneSelection = await this.milestoneForEvent(event, { seriesTicker, forceFresh, refreshSchedule:!prior?.confirmed&&prior?.phase!=='BOUNDED', directOnSeriesMiss,clockPriority });
       milestone = milestoneSelection?.milestone || null;
     } catch {
       milestoneSelection = { milestone: null, reason: 'milestone_lookup_failed', candidates: 0 };
@@ -1214,7 +1323,7 @@ export class GameClockAuthority {
     if (milestone) {
       // Restart-safe event identity: an old proven or bounded game cannot
       // silently migrate to a different provider game milestone.
-      if((prior?.confirmed||prior?.phase==='BOUNDED'||prior?.phase==='SCHEDULE_LIVE')&&prior?.milestoneId
+      if((prior?.confirmed||prior?.phase==='BOUNDED'||prior?.phase==='SCHEDULE_LIVE'||prior?.r48RecoveryPending)&&prior?.milestoneId
         &&String(prior.milestoneId)!==String(milestone.id))
         return makeConflict(event,decisionNow(),prior,'provider_milestone_changed',{
           ...milestoneMeta,occurrenceTimeMs,entryAuthorized:false});
@@ -1230,6 +1339,8 @@ export class GameClockAuthority {
         // later sporting observation, even if this local check finished last.
         return expireGameClockAuthorization({...prior,lastCheckedAtMs:decisionNow()},event,decisionNow());
       }
+      if(prior?.r48RecoveryPending&&liveObservedAtMs<=clockSourceObservationMs(prior))
+        return expireGameClockAuthorization({...prior,lastCheckedAtMs:decisionNow()},event,decisionNow());
       if (liveClass.milestoneId && liveClass.milestoneId !== expectedMilestoneId) {
         return makeConflict(event, decisionNow(), prior, 'official_live_data_milestone_mismatch', {
           ...milestoneMeta,
@@ -1262,7 +1373,7 @@ export class GameClockAuthority {
             ...milestoneMeta,occurrenceTimeMs,
             evidenceObservedAtMs:pregameAt?liveObservedAtMs:null,
             evidence:{liveData:liveClass}});
-        if ((prior?.confirmed||prior?.phase==='BOUNDED'||prior?.phase==='SCHEDULE_LIVE')&&pregameAt) {
+        if ((prior?.confirmed||prior?.phase==='BOUNDED')&&pregameAt) {
           return makeConflict(event, decisionNow(), prior, 'official_pregame_after_confirmed_start', {
             ...milestoneMeta,
             occurrenceTimeMs,
@@ -1270,7 +1381,7 @@ export class GameClockAuthority {
             evidence: { liveData: liveClass },
           });
         }
-        if(prior?.confirmed||prior?.phase==='BOUNDED'||prior?.phase==='SCHEDULE_LIVE'){
+        if(prior?.confirmed||prior?.phase==='BOUNDED'||(prior?.phase==='SCHEDULE_LIVE'&&!pregameAt)){
           return {...prior,entryAuthorized:false,evidenceObservedAtMs:null,
             authorizationReason:null,authorizationSource:null,
             liveStatus:liveClass.classification,liveDataDelayed:Boolean(liveClass.delayed),
@@ -1408,15 +1519,14 @@ export class GameClockAuthority {
         const withinReferenceAge=Number.isSafeInteger(scheduledAt)
           &&scheduledAt>=946684800000&&scheduledAt<=decisionAtMs
           &&decisionAtMs-scheduledAt<=GAME_CLOCK_AUTHORITY.scheduleReferenceMaximumAgeMs;
-        if(prior?.phase==='SCHEDULE_LIVE'&&Number(prior.scheduledStartMs||0)>0
-          &&scheduledAt>0&&Number(prior.scheduledStartMs)!==scheduledAt)
-          return makeConflict(event,decisionAtMs,prior,'official_schedule_reference_changed',{
-            ...milestoneMeta,occurrenceTimeMs,...liveInfo,entryAuthorized:false});
+        // Schedule estimates may be revised by the SAME identified milestone.
+        // The checks below still require fresh whole-game LIVE and reject
+        // contradictory verified pregame bounds. Proven starts never use this path.
         // R38 candidate: historical absence/untrusted observations are not
         // a contradictory sporting fact. Preserve an actually VERIFIED
         // same-milestone pregame that occurred AFTER the schedule reference.
         // A wide pregame interval BEFORE scheduled start is not a conflict.
-        const verifiedPregameAfterReference=lower>scheduledAt && scheduledAt>0;
+        const verifiedPregameAfterReference=Math.max(lower,Number(prior?.r48RecoveryPending?.pregameCorrectionAtMs||0))>scheduledAt && scheduledAt>0;
         const referenceDecisionAtMs=decisionNow();
         const referenceStillFresh=Boolean(boundedObservation(liveRecord,liveClass,'live',referenceDecisionAtMs));
         if(liveFresh&&liveObservationAccepted&&referenceStillFresh&&officialWholeGameLive&&withinReferenceAge
@@ -1439,6 +1549,9 @@ export class GameClockAuthority {
             liveDataDelayed:Boolean(liveClass.delayed),liveStatusObservedAtMs:liveObservedAtMs||null,
             lastCheckedAtMs:referenceDecisionAtMs,reason:'scheduled_reference_retained_live_refresh_required'};
         }
+        if(prior?.r48RecoveryPending)return {...prior,entryAuthorized:false,evidenceObservedAtMs:null,
+          authorizationReason:null,authorizationSource:null,lastCheckedAtMs:referenceDecisionAtMs,
+          reason:'r48_historical_clock_recovery_requires_fresh_provider'};
         return makeLiveUnknown(event,referenceDecisionAtMs,'official_live_without_actual_start',{
           ...milestoneMeta,...retainedPregame,occurrenceTimeMs,...liveInfo,
           pregameObservedAtMs:lower||null,
@@ -1537,6 +1650,8 @@ export class GameClockAuthority {
       };
     }
 
+    if(prior?.r48RecoveryPending)return {...prior,entryAuthorized:false,evidenceObservedAtMs:null,
+      authorizationReason:null,authorizationSource:null,lastCheckedAtMs:currentNow};
     if(prior?.phase==='SCHEDULE_LIVE'){
       // Retain schedule provenance across a missing milestone, but never its
       // old short-lived entry authorization. A future refresh must reprove it.

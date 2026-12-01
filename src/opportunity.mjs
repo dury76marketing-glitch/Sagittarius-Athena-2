@@ -1,3 +1,4 @@
+import {selectedAthenaTarget} from './r50ExecutionContract.mjs';
 import { randomUUID, createHash } from 'node:crypto';
 import { ATOMIC_THUNDER_BOLT, ATOMIC_THUNDER_PATTERN_GUARDIAN, COSMO_SHADOW_TRADING, INFINITY_BREAK, ATHENA_EXCLAMATION, EXECUTION_ATTACK_DISPLAY, kalshiGeneralTakerFeeEstimateCents } from './doctrine.mjs';
 
@@ -127,12 +128,13 @@ export function atomicThunderDangerPattern({history=[],now=Date.now(),windowMs=A
   return{contaminated:reasons.length>0,reasons:[...new Set(reasons)],points:points.length,turns:turns.slice(-12),windowMs};
 }
 
-function economicTargetForAttack({askCents=0,stakeCents=0,settings={}}={}){
+function economicTargetForAttack({askCents=0,stakeCents=0,settings={},concept=null}={}){
   const ask=Math.max(1,finite(askCents,0)),stake=Math.max(1,finite(stakeCents,0));
-  const target=Math.max(0.01,finite(settings.infinityBreakMinNetPerOriginalContractCents,INFINITY_BREAK.defaultMinimumNetPerOriginalContractCents));
+  const target=concept==='Athena Exclamation'?selectedAthenaTarget(settings):Math.max(0.01,finite(settings.infinityBreakMinNetPerOriginalContractCents,INFINITY_BREAK.defaultMinimumNetPerOriginalContractCents));
   const count=Math.max(1,Math.floor(stake/ask));
   let entryFeePerContract=0,exitFeePerContract=0,targetBid=ask+target;
-  if(String(settings.mode||'SIMULATION').toUpperCase()==='LIVE'){
+  // R42: Athena's direct ATB card remains virtual even in LIVE.
+  if(concept!=='Athena Exclamation' && String(settings.mode||'SIMULATION').toUpperCase()==='LIVE'){
     const entryFee=kalshiGeneralTakerFeeEstimateCents({count,priceCents:ask});entryFeePerContract=entryFee/count;
     for(let i=0;i<3;i+=1){
       const px=Math.max(1,Math.min(99,Math.ceil(targetBid)));
@@ -165,7 +167,7 @@ function enabledAttackBands(settings={},askCents=0,{recoveryContext=null,fieldCo
     return true;
   }).map(([concept,flag,min,max,stake])=>{
     const minEntryCents=finite(settings[min],0),maxEntryCents=finite(settings[max],100),stakeCents=finite(settings[stake],0);
-    const target=economicTargetForAttack({askCents,stakeCents,settings});
+    const target=economicTargetForAttack({askCents,stakeCents,settings,concept});
     return{concept,display:EXECUTION_ATTACK_DISPLAY[concept]?.name||concept,minEntryCents,maxEntryCents,stakeCents,delayedEntry:false,plannedEntryCents:askCents,...target};
   });
 }
@@ -243,7 +245,7 @@ export function atomicThunderBoltFeatures({q,history=[],settings={},cosmos=[],cr
     crashEpisodeId:externalCrash?.episodeId||null,gameMinutes,cosmoSources:cosmosNames,cosmoCount:cosmosNames.length,
     cosmoShadowTrades:cosmoShadows,greenSources,greenSourceCount:greenSources.length,greenTriggerCents,strongestGreenMoveCents,
     recoveryContext:recoveryContext||null,fieldContext:structuralFieldContext,eligibleAttacks:eligibleBands,sourceScore,
-    targetNetPerOriginalContractCents:Math.max(0.01,finite(settings.infinityBreakMinNetPerOriginalContractCents,INFINITY_BREAK.defaultMinimumNetPerOriginalContractCents)),minimumRequiredGrossMoveCents:minimumGross,targetFeasibilityScore,
+    targetNetPerOriginalContractCents:feasibleBands.length?Math.min(...feasibleBands.map(b=>b.targetNetPerOriginalContractCents)):Math.max(0.01,finite(settings.infinityBreakMinNetPerOriginalContractCents,INFINITY_BREAK.defaultMinimumNetPerOriginalContractCents)),minimumRequiredGrossMoveCents:minimumGross,targetFeasibilityScore,
     marketObservedAtMs:finite(q?.quoteAtMs,finite(q?.updatedAtMs,now)),calculatedAtMs:now,
   };
 }
@@ -278,7 +280,7 @@ export function boltEconomicEntryWindow(settings={}) {
     const min=Math.max(1,Math.ceil(finite(settings[low],1))),max=Math.min(99,Math.floor(finite(settings[high],99)));
     const all=[];
     for(let ask=min;ask<=max;ask++){
-      const economic=economicTargetForAttack({askCents:ask,stakeCents:settings[stake],settings});
+      const economic=economicTargetForAttack({askCents:ask,stakeCents:settings[stake],settings,concept});
       all.push({askCents:ask,requiredTargetBidCents:economic.requiredTargetBidCents,feasible:economic.targetFeasible});
     }
     const feasible=all.filter(x=>x.feasible);
@@ -286,8 +288,8 @@ export function boltEconomicEntryWindow(settings={}) {
       feasibleMinEntryCents:feasible.length?feasible[0].askCents:null,
       feasibleMaxEntryCents:feasible.length?feasible.at(-1).askCents:null,
       unreachableEntryPrices:all.filter(x=>!x.feasible).map(x=>x.askCents),
-      targetNetPerOriginalContractCents:Math.max(0.01,finite(settings.infinityBreakMinNetPerOriginalContractCents,INFINITY_BREAK.defaultMinimumNetPerOriginalContractCents)),
-      accountingBasis:String(settings.mode||'SIMULATION').toUpperCase()==='LIVE'?'live_taker_estimate':'configured_sim_entry_and_exit_fees',
+      targetNetPerOriginalContractCents:concept==='Athena Exclamation'?selectedAthenaTarget(settings):Math.max(0.01,finite(settings.infinityBreakMinNetPerOriginalContractCents,INFINITY_BREAK.defaultMinimumNetPerOriginalContractCents)),
+      accountingBasis:concept!=='Athena Exclamation'&&String(settings.mode||'SIMULATION').toUpperCase()==='LIVE'?'live_taker_estimate':'configured_sim_entry_and_exit_fees',
       note:'Economic feasibility only; all original source, clock, market, topology and execution protections still apply'};
   });
 }
@@ -366,7 +368,7 @@ export class AtomicThunderBoltEngine{
       }
       const best=ep?.athenaDecision?.ranking?.[0]||null,ask=finite(ep?.boltSnapshot?.features?.askCents,0);
       if(!best||!(ask>0))continue;
-      const econ=economicTargetForAttack({askCents:ask,stakeCents:Math.max(1,finite(best.stakeCents,0)),settings});
+      const econ=economicTargetForAttack({askCents:ask,stakeCents:Math.max(1,finite(best.stakeCents,0)),settings,concept:best.concept});
       const targetBid=finite(best.requiredTargetBidCents,econ.requiredTargetBidCents),gross=Math.max(1,targetBid-ask);
       const count=Math.max(1,Math.floor(Math.max(1,finite(best.stakeCents,0))/ask)),bid=finite(ep?.boltSnapshot?.features?.bidCents,ask);
       if(targetBid>99)continue;
@@ -427,7 +429,7 @@ export class AtomicThunderBoltEngine{
     if(!bolt?.id||decision?.decision==='FIRE')return;
     const settings=this.getSettings();const best=decision?.ranking?.[0]||null;if(!best)return;
     const ask=finite(bolt?.features?.askCents,0);if(!(ask>0))return;
-    const econ=economicTargetForAttack({askCents:ask,stakeCents:Math.max(1,finite(best.stakeCents,0)),settings});
+    const econ=economicTargetForAttack({askCents:ask,stakeCents:Math.max(1,finite(best.stakeCents,0)),settings,concept:best.concept});
     const targetBid=finite(best.requiredTargetBidCents,econ.requiredTargetBidCents),gross=Math.max(1,targetBid-ask);if(targetBid>99)return;
     const stake=Math.max(1,finite(best.stakeCents,0)),count=Math.max(1,Math.floor(stake/ask));
     this.indexShadowEpisode({id:String(bolt.id),ticker:String(bolt.ticker),startedAtMs:Number(decision.decidedAtMs||Date.now()),decision:String(decision.decision||'REJECT'),attackSelected:best.concept||null,entryAskCents:ask,targetBidCents:targetBid,grossTargetCents:gross,count,minBidCents:finite(bolt?.features?.bidCents,ask),maxBidCents:finite(bolt?.features?.bidCents,ask)});

@@ -170,6 +170,18 @@ export class BoundedCoalescingQueue {
 
 // Bounded waiting with explicit rejection. A timed-out queued request never starts
 // later; an already-started mutation is NEVER aborted/retried by this scheduler.
+// Only RequestLane-created refusals can prove that a waiting callback never
+// started. A thrown error with the same message must not mint retry authority.
+const requestLaneRefusals=new WeakMap();
+function requestLaneRefusal(reason,phase){
+  const error=new Error(reason);
+  requestLaneRefusals.set(error,Object.freeze({source:'REQUEST_LANE',phase,
+    reason,transportStarted:false,submissions:0}));
+  return error;
+}
+export const requestLaneNoSendEvidence=error=>error&&typeof error==='object'
+  ?requestLaneRefusals.get(error)||null:null;
+
 export class RequestLane {
   constructor(concurrency,pending,{reservedConcurrency=0,reservedPending=0,entryReservedConcurrency=0}={}){
     this.concurrency=concurrency;this.maximumPending=pending;
@@ -186,14 +198,14 @@ export class RequestLane {
   }
   run(fn,deadline=performance.now()+OPS_LIMITS.requestBudgetMs,{critical=false,owner='request',priority='normal',clockPriority=null}={}){
     if(!critical&&clockPriority?.entry===true)priority='clock';
-    if(!Number.isFinite(deadline)||performance.now()>=deadline){this.rejected++;return Promise.reject(new Error('broker_request_queue_expired'));}
+    if(!Number.isFinite(deadline)||performance.now()>=deadline){this.rejected++;return Promise.reject(requestLaneRefusal('broker_request_queue_expired','QUEUE_ADMISSION'));}
     const normalPending=this.queue.reduce((n,j)=>n+(j.critical?0:1),0);
     const backgroundPending=this.queue.reduce((n,j)=>n+(!j.critical&&j.priority!=='clock'?1:0),0);
     if(this.queue.length>=this.maximumPending
       ||(!critical&&normalPending>=this.maximumPending-this.reservedPending)
       ||(!critical&&priority!=='clock'
         &&backgroundPending>=this.maximumPending-this.reservedPending-this.entryReservedPending)){
-      this.rejected++;return Promise.reject(new Error('broker_request_backpressure'));
+      this.rejected++;return Promise.reject(requestLaneRefusal('broker_request_backpressure','QUEUE_ADMISSION'));
     }
     return new Promise((resolve,reject)=>{
       const job={fn,resolve,reject,deadline,timer:null,critical:critical===true,
@@ -203,7 +215,7 @@ export class RequestLane {
       job.timer=setTimeout(()=>{
         const at=this.queue.indexOf(job);if(at<0)return;
         this.queue.splice(at,1);job.timer=null;job.detachPriority?.();this.rejected++;
-        reject(new Error('broker_request_queue_expired'));this.pump();
+        reject(requestLaneRefusal('broker_request_queue_expired','QUEUE_WAIT'));this.pump();
       },Math.max(1,Math.ceil(deadline-performance.now())));
       job.timer.unref?.();
       this.queue.push(job);this.peakPending=Math.max(this.peakPending,this.queue.length);
@@ -240,7 +252,7 @@ export class RequestLane {
         ?normal:critical>=0?critical:normal;
       if(index<0)return;
       const [job]=this.queue.splice(index,1);clearTimeout(job.timer);job.timer=null;job.detachPriority?.();
-      if(performance.now()>=job.deadline){this.rejected++;job.reject(new Error('broker_request_queue_expired'));continue;}
+      if(performance.now()>=job.deadline){this.rejected++;job.reject(requestLaneRefusal('broker_request_queue_expired','QUEUE_START_DEADLINE'));continue;}
       this.active++;if(!job.critical){this.activeNormal++;if(job.priority!=='clock')this.activeBackground++;this.normalTurn=nextTurn;}
       job.startedAt=performance.now();this.activeJobs.set(job.id,job);
       const waited=Math.max(0,job.startedAt-job.queuedAt);this.queueWaitTotalMs+=waited;this.queueWaitMaxMs=Math.max(this.queueWaitMaxMs,waited);

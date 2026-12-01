@@ -172,8 +172,8 @@ function capitalCombinedPerformance(s){
   result.financialComplete=result.unreconciled===0&&rows.every(r=>r.financialComplete===true);
   result.realizedCents=result.financialComplete?result.knownRealizedCents:null;
   result.valuationComplete=rows.every(r=>r.valuationComplete===true);
-  result.unrealizedCents=result.valuationComplete
-    ?rows.reduce((sum,r)=>sum+Number(r.unrealizedCents),0):null;
+  result.knownUnrealizedCents=rows.reduce((sum,r)=>sum+Number(r.knownUnrealizedCents??r.unrealizedCents??0),0);
+  result.unrealizedCents=result.valuationComplete?result.knownUnrealizedCents:null;
   for(const period of capitalPeriods){
     const key=period+'RealizedCents';
     const knownKey='known'+period[0].toUpperCase()+period.slice(1)+'RealizedCents';
@@ -199,11 +199,11 @@ function renderCapitalCombined(s){
   setFinancialPnl('capitalCombinedYear',show(c.yearRealizedCents,c.knownYearRealizedCents));
   setFinancialPnl('capitalCombinedFees',valid?c.knownFeesCents:null);
   setText('capitalCombinedFinancialStatus',valid
-    ?'R17: ten independent Golden Saints plus Aquarius and Pisces, same owner, system, mode, reset and snapshot. Historical capital and virtual Athena are excluded from these twelve strategy totals. '+
+    ?'R17: ten independent Golden Saints plus Aquarius and Pisces, same owner, system, mode, reset and snapshot. Funded Athena is included; virtual Athena and retired capital are excluded. '+
       (s.health?.brokerPositionsAtMs?`Broker inventory observed ${duration(Date.now()-Number(s.health.brokerPositionsAtMs))} ago. `:'Broker inventory observation time unavailable. ')+
       (c.financialComplete===false?`${c.unreconciled} funded position(s) still require broker reconciliation. Recorded realized amounts: ${financialMoney(c.knownRealizedCents)}; final results are pending. `:'')+
       (c.pending>0?`${c.pending} LOCAL pending BUY intents require exact authenticated broker-order reconciliation; ${c.unverifiedBuyIntents} have no verified broker order ID. These are NOT evidence of resting orders at Kalshi. `:'')+
-      (c.valuationComplete?'Open counts are ledger positions, not a live broker-inventory confirmation; bid marks do not guarantee liquidation.':'Unrealized P/L is unavailable because one or more capital marks are incomplete.')
+      (c.valuationComplete?'Open counts are ledger positions, not a live broker-inventory confirmation; bid marks do not guarantee liquidation.':'Unrealized P/L is incomplete; only known current marks are shown.')
     :'Combined capital results unavailable: '+c.reason+' No cross-scope or legacy total is substituted.');
 }
 function actualAccountBalances(s){
@@ -269,10 +269,12 @@ function attackControlsHtml(s,a){
   h+=`<label>Profit model<span><button type="button" class="model-toggle ${x1?'enabled':'disabled'}"
     data-model-key="${esc(a.x1)}" data-model-name="Athena X1" data-enabled="${x1}">
     ${x1?'ATHENA X1':'INFINITY'}</button></span></label>`;
+  const real=s.settings?.athenaExclamationRealTradeEnabled===true;
+  h+=`<label>Real Capital<span><button type="button" class="model-toggle ${real?'enabled':'disabled'}" data-model-key="athenaExclamationRealTradeEnabled" data-model-name="Athena Real Capital" data-enabled="${real}">${real?'ON':'OFF'}</button></span></label>`;
   return `<div class="model-settings">${h}<button type="button" class="btn light model-save"
     data-model-save="Athena Exclamation">Save Athena</button></div>
     <div class="attack-authority-note">UPSTREAM — Athena Exclamation's existing
-    SHADOW intelligence and verified-loss authority are preserved.</div>`;
+    intelligence and verified-loss authority are preserved. ${real?'CAPITAL in global SIM/LIVE mode.':'Virtual execution; existing funded positions remain protected.'}</div>`;
 }
 function cosmoControlsHtml(s,c){const fields=c.fields||[];const controls=fields.length?`<div class="model-settings">${fields.map(([k,l,u])=>inputHtml(k,l,s.settings?.[k],u,1)).join('')}<button class="btn light model-save" data-model-save="${esc(c.name)}">Save</button></div>`:'';const note=c.legacy==='Gemini'?'GEMINI UNIVERSE · ANOTHER DIMENSION ATTACK · no broker order · no real/simulation portfolio capital': 'SHADOW TRADE ONLY · no broker order · no real portfolio capital';return `${controls}<div class="attack-authority-note">${note}</div>`;}
 function statFor(s,name){return (s.conceptStats||[]).find(x=>x.name===name)||{};}
@@ -328,6 +330,11 @@ function attackDisplayMetrics(s,a){
   if(a.legacy==='Athena Exclamation'){
     // Athena is SHADOW ONLY: its verified virtual measurements are the main
     // attack-card statistics. They never enter the capital performance report.
+    if(s.settings?.athenaExclamationRealTradeEnabled===true){
+      const p=capitalAttackTableReport(s,'Athena Exclamation','ATHENA','performance');
+      if(!p.available)return {avg:'Unavailable',entries:'Unavailable',open:'Unavailable',closed:'Unavailable',wl:'Unavailable',rate:'Unavailable',pnl:'Unavailable',pnlClass:'muted'};
+      return {available:true,classification:'CAPITAL',avg:pc(p.avgEntryCents),entries:String(p.total),open:String(p.open),closed:String(p.closed),wl:`${p.wins} / ${p.losses}`,rate:p.closed?pct01(p.wins/p.closed):'-',pnl:recordedMoney(p.realizedCents,p.knownRealizedCents),pnlClass:pnlClass(p.realizedCents??p.knownRealizedCents)};
+    }
     const m=shadowAttackDisplayMetrics(s,a);
     return {...m,classification:m.available?'VIRTUAL_ONLY':'UNAVAILABLE'};
   }
@@ -559,6 +566,7 @@ function capitalHistoryIds(kind){return kind==='open'
 function capitalHistoryVisible(kind){return kind==='open'||!!$('closedPositionsFold')?.open;}
 function capitalHistoryDate(v){return Number(v)>0&&Number.isFinite(Number(v))?new Date(Number(v)).toLocaleString():'-';}
 const CAPITAL_ATTACK_LABELS={
+  'Athena Exclamation':'Athena Exclamation',
   'Lightning Plasma':'Lightning Plasma','Great Horn Recovery':'Great Horn',
   'Crystal Wall Recovery':'Crystal Wall Recovery',
   'Sagittarius Arrow Recovery':'Sagittarius Arrow',
@@ -619,8 +627,8 @@ function renderCapitalHistoryStatus(kind,s){
   const n=kind==='closed'&&verified&&numericReportValue(combined.closedHistory)?Number(combined.closedHistory):null;
   setText(ids.count,kind==='open'?`(${h.rows.length.toLocaleString()} loaded${h.hasMore?' +':''})`:n===null?'(total unavailable)':`(${n.toLocaleString()} history rows${combined.unresolvedClosed?' · '+combined.unresolvedClosed+' unresolved':''})`);
   if(kind==='open')setText('hunterSummary',verified
-    ?`${combined.open} current-session Golden Saint open positions. This risk table also includes earlier-session protected capital exposure; historical positions are not erased.`
-    :'Golden Saint capital total unavailable until matching reports verify; trade history remains separately scope-checked.');
+    ?`${combined.open} current-session Athena and Golden Saint open positions. This risk table also includes earlier-session protected capital exposure; historical positions are not erased.`
+    :'Athena and Golden Saint capital total unavailable until matching reports verify; trade history remains separately scope-checked.');
   const count=h.rows.length,summary=`${count.toLocaleString()} loaded${n===null?'':` of ${n.toLocaleString()}`}`;
   const freshnessWarning=financialSnapshotUnavailable
     ?'Stale — current state snapshot unavailable. ':operatorStreamDisconnected
@@ -799,12 +807,12 @@ function renderTrades(s){
 
 // All twelve R17 capital rows use one authoritative scoped snapshot.
 // This table and the combined KPIs NEVER accept shadow Starlight as capital.
-const CAPITAL_ATTACK_REPORT_ROWS=R17_SAINTS.map((name,i)=>[
- name,`R17:${name}`,i<10?'REGULAR':i===10?'RECOVERY_1':'RECOVERY_2','performance']);
+const CAPITAL_ATTACK_REPORT_ROWS=[['Athena Exclamation','Athena Exclamation','ATHENA','performance'],...R17_SAINTS.map((name,i)=>[
+ name,`R17:${name}`,i<10?'REGULAR':i===10?'RECOVERY_1':'RECOVERY_2','performance'])];
 function capitalAttackTableReport(s,concept,code,key){
  const p=s?.performance,scope=p?.scope,settings=s?.settings,r=p?.byAttack?.[concept];
  if(!p||!financialScopeMatches(scope,settings)||!Number.isSafeInteger(Number(p.asOfMs))
-  ||Number(p.asOfMs)<=0||!R17_SAINTS.includes(String(concept||'').slice(4))
+  ||Number(p.asOfMs)<=0||(concept!=='Athena Exclamation'&&!R17_SAINTS.includes(String(concept||'').slice(4)))
   ||!r||r.name!==concept)return {available:false,reason:'R17 scoped capital snapshot unavailable'};
  if(!capitalCounts.every(k=>Number.isSafeInteger(Number(r[k]))&&Number(r[k])>=0)
   ||!['total','unreconciled','unresolvedClosed'].every(k=>Number.isSafeInteger(Number(r[k]))&&Number(r[k])>=0)
@@ -846,7 +854,7 @@ function renderCapitalAttackResults(s){
   const valid=records.filter(({report})=>report.available===true).length;
   const combined=capitalCombinedPerformance(s);
   setText('capitalAttackResultsStatus',valid===CAPITAL_ATTACK_REPORT_ROWS.length&&combined.available===true
-    ?(combined.financialComplete===false?`${combined.unreconciled} funded position(s) await broker reconciliation. Recorded results remain incomplete until those positions reconcile. `:'')+'All twelve Golden Saint capital reports use the same scoped snapshot. Profit periods show recorded realized net P/L; unrealized marks do not guarantee liquidation proceeds.'
+    ?(combined.financialComplete===false?`${combined.unreconciled} funded position(s) await broker reconciliation. Recorded results remain incomplete until those positions reconcile. `:'')+'Athena capital and all twelve Golden Saint capital reports use the same scoped snapshot. Profit periods show recorded realized net P/L; unrealized marks do not guarantee liquidation proceeds.'
     :`${valid} of ${CAPITAL_ATTACK_REPORT_ROWS.length} independently scoped capital reports available. ${combined.available===true?'':'Combined totals require matching snapshots; unavailable values are not replaced with zeros.'}`);
 }
 

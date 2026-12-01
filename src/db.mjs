@@ -1,5 +1,15 @@
+import {modeledExitProofRequired,recordModeledExitProof} from './r50ModeledExitProof.mjs';
+import {verifySettlementOwnerMembership} from './settlementOwnership.mjs';
+import {ci1EpochSql,scopedCi1EntryConsumes} from './r50ExecutionContract.mjs';
+import {isRecoveryEvidenceCapitalEntry,verifyLiveRecoveryParentExit} from './liveParentEntryProof.mjs';
+import {reserveAthenaCapitalGroup,athenaCapitalIdentity,athenaCapitalSelected,verifyAthenaCapitalAdmission} from './athenaCapital.mjs';
+import {isAthenaCapitalEntry,ATHENA_CAPITAL_VERSION} from './doctrine.mjs';
+import {r44PositiveNoSend,r44LocalNoSendReceipt} from './r44CapitalContinuity.mjs';
+import {capitalPolicyForEntry,capitalExitFee,CAPITAL_ECONOMIC_VERSION} from './capitalEconomicContinuity.mjs';
+import {consumeSimDepth,simLiquidityScope} from './simulatedLiquidity.mjs';
 import {isLegacyFundedQuarantine} from './liveSettlementReconciliation.mjs';
 import {GoldenSaintRepository,GOLDEN_SAINT_SCHEMA_SQL} from './goldenSaintPersistence.mjs';
+import {r44ExitIdentityOwnership,r44StoredExitIdentityOwnership} from './r44NativeSchema.mjs';
 import {R17_RETIRED_NEW_CAPITAL_CONCEPTS,R17_GOLDEN_CAPITAL_CONCEPTS} from './doctrine.mjs';
 import {q17LivePendingReserveDecision} from './q17LiveCapitalAdmissibility.mjs';
 import {createLiveFundingStore,LIVE_FUNDING_JOURNAL_SQL} from './liveFundingJournal.mjs';
@@ -31,12 +41,19 @@ import {CW_SIM_VERSION,CW_LIVE_VERSION,crystalWallRecoverySettingsFingerprint} f
 import {ACTUAL_OPEN_SQL,UNVALUED_LIVE_PENDING_SQL,UNRESOLVED_FUNDED_SQL,unresolvedFundedSql,financialHistoryState,EXECUTION_REPORT_MIGRATION_SQL,EXECUTION_ATTACKS,EXECUTION_REPORT_VERSION} from './executionReporting.mjs';
 import {RESEARCH_GENERATION_SCHEMA_SQL,RESEARCH_INPUT_FAMILIES,PROFIT_EPISODE_COMPACT_PROJECTION,postExitResearchPatch,POST_EXIT_RESEARCH_UPDATE_SQL} from './researchPersistence.mjs';
 import pg from 'pg';
+import {goldenEyeConfigFromNativeJson,projectGoldenEyeConfig} from './goldenEyeObservationJson.mjs';
 import { ShadowStore, SHADOW_SCHEMA_SQL } from './shadowStore.mjs';
 import { SHADOW_PROTOCOL, SHADOW_RUNTIME_LOCK, executionSettingsHashMatches, validateShadowEntryWitness, CAPITAL_SQL, SHADOW_SQL, STARLIGHT_SQL } from './shadowProtocol.mjs';
 import { isShadowSaintEntry, isShadowSaintConcept, starlightParentLossMayArmRecovery , kalshiGeneralTakerFeeEstimateCents } from './doctrine.mjs';
 import { decryptSecret, encryptSecret, sanitizeRuntimeSettings } from './config.mjs';
 import { PORTFOLIO_CONCEPTS, FEEDER_CONCEPTS } from './doctrine.mjs';
 const { Pool } = pg;
+// This override is private to the Golden Eye observation query. Scalar parsers
+// stay native; discarded JSON columns never become allocated object graphs.
+const goldenEyeRawJsonText=value=>value;
+const GOLDEN_EYE_OBSERVATION_TYPES=Object.freeze({getTypeParser(oid,format){
+  return format==='text'&&(oid===114||oid===3802)?goldenEyeRawJsonText:pg.types.getTypeParser(oid,format);
+}});
 
 const n = (v, d=0) => Number.isFinite(Number(v)) ? Number(v) : d;
 const PORTFOLIO_CONCEPT_NAMES = Object.freeze([...PORTFOLIO_CONCEPTS]);
@@ -178,6 +195,7 @@ const rowEntry = (r) => ({
 
 const AUTHORIZED_STARLIGHT_INSERTS = new WeakSet();
 const AUTHORIZED_GOLDEN_SAINT_INSERTS = new WeakSet();
+const AUTHORIZED_ATHENA_CAPITAL_INSERTS = new WeakSet();
 // Independent Athena-loss capital requires a separate transaction-scoped capability.
 const AUTHORIZED_INDEPENDENT_RECOVERY_INSERTS = new WeakSet();
 const AUTHORIZED_GH_SIM_INSERTS = new WeakSet();
@@ -1907,7 +1925,7 @@ export class Database {
           and (${UNRESOLVED_FUNDED_SQL}) group by concept_name`,args);
       const closed=await client.query(`select ${this.dashboardEntryProjectionSql()} from sag_entries
         where ${scope} and opened_at_ms>=$4 and concept_name=any($5::text[]) and status='closed' and count>0
-        order by closed_at_ms desc nulls last,id limit $6`,[...args.slice(0,4),['Lightning Plasma',...R17_GOLDEN_CAPITAL_CONCEPTS],Math.max(1,Math.min(5000,Number(limit)||150))]);
+        order by closed_at_ms desc nulls last,id limit $6`,[...args.slice(0,4),['Lightning Plasma','Athena Exclamation',...R17_GOLDEN_CAPITAL_CONCEPTS],Math.max(1,Math.min(5000,Number(limit)||150))]);
       const greatHornClosed=await client.query(`select ${this.dashboardEntryProjectionSql()} from sag_entries
         where ${scope} and opened_at_ms>=$4 and concept_name='Great Horn Recovery' and status='closed' and count>0
         order by closed_at_ms desc nulls last,id limit $5`,[...args.slice(0,4),Math.max(1,Math.min(5000,Number(limit)||150))]);
@@ -2056,14 +2074,14 @@ export class Database {
   shadowProofDiagnostic(parentId,scope){return this.shadowStore.proofDiagnostic(parentId,scope);}
   async shadowTickerEntries(scope,ticker){
     const r=await this.pool.query(`select * from sag_entries where system_name=$1 and owner_id=$2 and mode=$3
-      and shadow_epoch=$4 and execution_class='SHADOW_SAINT' and ticker=$5 and archived=false
+      and shadow_epoch=$4 and (execution_class='SHADOW_SAINT' or (execution_class='CAPITAL' and concept_name='Athena Exclamation' and entry_config#>>'{athenaCapital,version}'='R45-ATHENA-CAPITAL-V1')) and ticker=$5 and archived=false
       and status in ('open','entry_pending','exit_pending','pending_recovery')`,
       [scope.systemName,scope.ownerId,scope.mode,scope.resetEpoch,ticker]);return r.rows.map(rowEntry);
   }
   async shadowEventPolicySnapshot(scope,eventTicker){
     const r=await this.pool.query(`select concept_name,count(*) filter(where status in ('open','entry_pending','exit_pending','pending_recovery'))::int as active,
       max(opened_at_ms) filter(where status<>'rejected') as latest from sag_entries
-      where system_name=$1 and owner_id=$2 and mode=$3 and shadow_epoch=$4 and execution_class='SHADOW_SAINT'
+      where system_name=$1 and owner_id=$2 and mode=$3 and shadow_epoch=$4 and (execution_class='SHADOW_SAINT' or (execution_class='CAPITAL' and concept_name='Athena Exclamation' and entry_config#>>'{athenaCapital,version}'='R45-ATHENA-CAPITAL-V1'))
       and coalesce(nullif(event_ticker,''),ticker)=$5 and archived=false group by concept_name`,
       [scope.systemName,scope.ownerId,scope.mode,scope.resetEpoch,eventTicker]);
     return {activeEntries:r.rows.reduce((a,x)=>a+Number(x.active||0),0),
@@ -3797,14 +3815,14 @@ export class Database {
   shadowProofDiagnostic(parentId,scope){return this.shadowStore.proofDiagnostic(parentId,scope);}
   async shadowTickerEntries(scope,ticker){
     const r=await this.pool.query(`select * from sag_entries where system_name=$1 and owner_id=$2 and mode=$3
-      and shadow_epoch=$4 and execution_class='SHADOW_SAINT' and ticker=$5 and archived=false
+      and shadow_epoch=$4 and (execution_class='SHADOW_SAINT' or (execution_class='CAPITAL' and concept_name='Athena Exclamation' and entry_config#>>'{athenaCapital,version}'='R45-ATHENA-CAPITAL-V1')) and ticker=$5 and archived=false
       and status in ('open','entry_pending','exit_pending','pending_recovery')`,
       [scope.systemName,scope.ownerId,scope.mode,scope.resetEpoch,ticker]);return r.rows.map(rowEntry);
   }
   async shadowEventPolicySnapshot(scope,eventTicker){
     const r=await this.pool.query(`select concept_name,count(*) filter(where status in ('open','entry_pending','exit_pending','pending_recovery'))::int as active,
       max(opened_at_ms) filter(where status<>'rejected') as latest from sag_entries
-      where system_name=$1 and owner_id=$2 and mode=$3 and shadow_epoch=$4 and execution_class='SHADOW_SAINT'
+      where system_name=$1 and owner_id=$2 and mode=$3 and shadow_epoch=$4 and (execution_class='SHADOW_SAINT' or (execution_class='CAPITAL' and concept_name='Athena Exclamation' and entry_config#>>'{athenaCapital,version}'='R45-ATHENA-CAPITAL-V1'))
       and coalesce(nullif(event_ticker,''),ticker)=$5 and archived=false group by concept_name`,
       [scope.systemName,scope.ownerId,scope.mode,scope.resetEpoch,eventTicker]);
     return {activeEntries:r.rows.reduce((a,x)=>a+Number(x.active||0),0),
@@ -5187,7 +5205,60 @@ export class Database {
     return decision;
   }
 
+  async insertAthenaCapitalGroup(shadows,scope,options){
+    return reserveAthenaCapitalGroup(this,shadows,scope,{...options,readEntry:rowEntry,writeEntry:async(e,c)=>{
+      if(c===this.pool||!verifyAthenaCapitalAdmission(e,scope))throw Error('r45_athena_native_admission_invalid');
+      // Exact entry-scoped SQL capability, created only inside the existing
+      // locked admission transaction. Transaction rollback clears it on error.
+      await c.query("select set_config('sag.r45_athena_capital_writer',$1,true)",[`${e.id}:${e.entryConfig.athenaCapital.sourceProofHash}`]);
+      AUTHORIZED_ATHENA_CAPITAL_INSERTS.add(c);
+      try{
+        const saved=await this.insertEntry(e,c);
+        await c.query("select set_config('sag.r45_athena_capital_writer','',true)");
+        return saved;
+      }finally{AUTHORIZED_ATHENA_CAPITAL_INSERTS.delete(c);}
+    }});
+  }
+  async beginAthenaCapitalDispatch(entry,scope,{isCurrent,token}){
+    if(!isAthenaCapitalEntry(entry)||entry.mode!=='LIVE'||!token||entry.entryConfig.athenaCapital.seat!==1||entry.entryConfig.athenaCapital.maximumSeats!==1)throw Error('r45_athena_dispatch_identity_invalid');
+    return this.shadowStore.transaction(scope,async(c,settings)=>{
+      if(!athenaCapitalSelected(settings)||settings.athenaExclamationEnabled!==true||settings.liveArmed!==true||settings.liveOwnerAuthorized!==true||!executionSettingsHashMatches(entry.entryConfig.executionSettingsHash,settings,entry.conceptName))throw Error('r45_athena_dispatch_authority_changed');
+      const r=await c.query(`select * from sag_entries where id=$1 and system_name=$2 and owner_id=$3 and mode='LIVE' and shadow_epoch=$4 and archived=false for update`,[entry.id,scope.systemName,scope.ownerId,scope.resetEpoch]);
+      const x=r.rows[0]?rowEntry(r.rows[0]):null;
+      if(!isAthenaCapitalEntry(x)||x.status!=='entry_pending'||x.entryOrderId||x.entryClientOrderId!==entry.entryClientOrderId||x.entryConfig?.entryFillProof?.authoritative===true||x.entryConfig.athenaCapital.dispatchState!=='RESERVED'||authorityHash(x.entryConfig)!==authorityHash(entry.entryConfig)||!isCurrent())throw Error('r45_athena_dispatch_claim_conflict');
+      const config={...x.entryConfig,athenaCapital:{...x.entryConfig.athenaCapital,dispatchState:'INTENT',dispatchToken:token,dispatchAtMs:Date.now()}};
+      const u=await c.query('update sag_entries set entry_config=$2,updated_at_ms=$3 where id=$1',[x.id,config,Date.now()]);
+      if(u.rowCount!==1)throw Error('r45_athena_dispatch_claim_missing');
+      return token;
+    },{isCurrent,requireActive:true});
+  }
+  async rejectAthenaCapitalNoSend(entry,receipt,{abandoned=false}={}){
+    if(!isAthenaCapitalEntry(entry)||entry.mode!=='LIVE'||!r44PositiveNoSend(receipt,athenaCapitalIdentity(entry)))return false;
+    const c=await this.pool.connect();try{
+      await c.query('begin');
+      const r=await c.query('select * from sag_entries where id=$1 for update',[entry.id]);
+      const x=r.rows[0]?rowEntry(r.rows[0]):null,a=x?.entryConfig?.athenaCapital;
+      const permitted=isAthenaCapitalEntry(x)&&x.mode==='LIVE'&&x.status==='entry_pending'&&!x.entryOrderId&&x.entryConfig?.entryFillProof?.authoritative!==true&&x.entryClientOrderId===entry.entryClientOrderId&&x.systemName===entry.systemName&&x.ownerId===entry.ownerId&&!x.archived&&r44PositiveNoSend(receipt,athenaCapitalIdentity(x))&&(
+        a.dispatchState==='RESERVED'&&(!abandoned||Date.now()-x.openedAtMs>=45000)||
+        !abandoned&&a.dispatchState==='INTENT'&&receipt.transportEvidence?.dispatchToken===a.dispatchToken);
+      if(!permitted){await c.query('rollback');return false;}
+      const config={...x.entryConfig,athenaCapital:{...a,dispatchState:'DENIED_NO_SEND',noSendProof:receipt.transportEvidence,deniedAtMs:Date.now()}};
+      await c.query(`update sag_entries set status='rejected',remaining_count=0,entry_config=$2,updated_at_ms=$3,close_reason='r45_athena_proven_no_send' where id=$1`,[x.id,config,Date.now()]);
+      await c.query('commit');return true;
+    }catch(e){await c.query('rollback').catch(()=>{});throw e;}finally{c.release();}
+  }
+  async retireUndispatchedAthenaEntry(entry){
+    if(!isAthenaCapitalEntry(entry)||entry.entryConfig.athenaCapital.dispatchState!=='RESERVED'||Date.now()-entry.openedAtMs<45000)return false;
+    return this.rejectAthenaCapitalNoSend(entry,r44LocalNoSendReceipt(athenaCapitalIdentity(entry),'r45_athena_abandoned_reservation',{source:'NATIVE_DISPATCH_RECOVERY',phase:'DURABLE_INTENT_ABSENT'}),{abandoned:true});
+  }
+  async recordAthenaCapitalOrderReceipt(entry,orderId){
+    // Never promote a POST receipt to a fill. Reconciliation owns economics.
+    if(!isAthenaCapitalEntry(entry)||typeof orderId!=='string'||!orderId)return false;
+    const r=await this.pool.query(`update sag_entries set entry_order_id=$2,updated_at_ms=$3 where id=$1 and mode='LIVE' and status='entry_pending' and entry_order_id is null and entry_client_order_id=$4 and execution_class='CAPITAL' and entry_config#>>'{athenaCapital,version}'=$5 and entry_config#>>'{athenaCapital,dispatchState}'='INTENT'`,[entry.id,orderId,Date.now(),entry.entryClientOrderId,ATHENA_CAPITAL_VERSION]);
+    return r.rowCount===1;
+  }
   async insertEntry(e,queryClient=this.pool){
+    if(e?.conceptName==='Athena Exclamation'&&!isShadowSaintEntry(e)&&(!isAthenaCapitalEntry(e)||!AUTHORIZED_ATHENA_CAPITAL_INSERTS.has(queryClient)))throw Error('r45_athena_direct_capital_insert_forbidden');
   // R17 root replacement boundary: legacy capital authorizers are retired.
   // This does not touch existing broker-funded positions or their SELL/settlement
   // reconciliation. Old SHADOW scans needed by Athena are still permitted.
@@ -5230,6 +5301,7 @@ export class Database {
     if(this.shadowArchitectureRequired && e.conceptName==='Lightning Plasma' && e.entryConfig?.lightningPlasmaScaleIn && !isShadowSaintEntry(e) && !AUTHORIZED_STARLIGHT_INSERTS.has(queryClient))
       return this.insertLightningPlasmaScaleInEntry(e);
     if(this.shadowArchitectureRequired && PORTFOLIO_CONCEPTS.has(e.conceptName) && !isShadowSaintEntry(e)
+      && !(isAthenaCapitalEntry(e) && AUTHORIZED_ATHENA_CAPITAL_INSERTS.has(queryClient))
       && !(R17_GOLDEN_CAPITAL_CONCEPTS.includes(e.conceptName) && AUTHORIZED_GOLDEN_SAINT_INSERTS.has(queryClient))
       && (e.conceptName!=='Crash Recovery Hunter' || !e.entryConfig?.starlightCapital || !AUTHORIZED_STARLIGHT_INSERTS.has(queryClient))
       && (e.conceptName!=='Lightning Plasma' || !(((e.entryConfig?.lightningPlasmaScaleIn || e.entryConfig?.starlightModelClone===true) && AUTHORIZED_STARLIGHT_INSERTS.has(queryClient))
@@ -5264,7 +5336,78 @@ export class Database {
     await queryClient.query(`insert into sag_entries(${cols.join(',')}) values(${marks})`,vals);
     return e;
   }
-  async updateEntry(id,patch,expectedExitReceipt=null,expectedEntryReceipt=null){
+  async updateSimCapitalExit(expected,patch,{depth=null,settlementPayout=null,settlementObservation=null}={}){
+    if(expected?.mode!=='SIMULATION'||!capitalPolicyForEntry(expected)||expected.archived===true
+      ||!['open','exit_pending'].includes(expected.status)||expected.entryClientOrderId||expected.exitClientOrderId)
+      throw Error('r43_sim_exit_identity_invalid');
+    if(Boolean(depth)===(settlementPayout!==null))throw Error('r43_sim_exit_authority_invalid');
+    return this.goldenSaintStore.transaction(async c=>{
+      const r=await c.query(`select * from sag_entries where id=$1 and system_name=$2 and owner_id=$3 and mode='SIMULATION' and archived=false for update`,[expected.id,expected.systemName,expected.ownerId]);
+      const current=r.rows?.[0]?rowEntry(r.rows[0]):null;
+      if(!current||!capitalPolicyForEntry(current)||current.entryClientOrderId||current.exitClientOrderId
+        ||['id','systemName','ownerId','mode','ticker','conceptName','status','shadowEpoch','count','remainingCount','entryPriceCents','entryFeeCents','exitFilledCount','exitNotionalCents','exitFeeCents','pnlCents'].some(k=>current[k]!==expected[k])
+        ||authorityHash(current.entryConfig)!==authorityHash(expected.entryConfig))throw Error('r43_sim_exit_concurrent_change');
+      let fill,price,fee,execution=null;
+      if(depth){
+        const obs=depth.observation,at=Number(obs?.atMs||0);
+        if(obs?.side!=='SELL'||!Number.isSafeInteger(at)||at<=0||at>Date.now()+2000||Date.now()-at>5000||obs.requestedCount!==current.remainingCount)
+          throw Error('r43_sim_exit_depth_invalid');
+        const x=await consumeSimDepth(c,simLiquidityScope(current),current.ticker,obs,depth.expected);
+        execution=x;fill=x.filled;price=x.avgCents;fee=capitalExitFee(current,fill,price,x.consumedLevels);
+      }else{
+        if(![0,100].includes(settlementPayout))throw Error('r43_sim_settlement_payout_invalid');
+        fill=current.remainingCount;price=settlementPayout;fee=0;
+      }
+      const remaining=Math.max(0,current.remainingCount-fill),filled=current.exitFilledCount+fill;
+      const notional=current.exitNotionalCents+price*fill,fees=current.exitFeeCents+fee;
+      const pnl=current.pnlCents+(price-current.entryPriceCents)*fill-current.entryFeeCents*fill/current.count-fee;
+      const exact=(a,b)=>Number.isFinite(Number(a))&&Math.abs(Number(a)-b)<=1e-7;
+      if(!(fill>=0)||fill>current.remainingCount+1e-9||!exact(patch.remainingCount,remaining)
+        ||!exact(patch.exitFilledCount??current.exitFilledCount,filled)||!exact(patch.exitNotionalCents??current.exitNotionalCents,notional)
+        ||!exact(patch.exitFeeCents??current.exitFeeCents,fees)||!exact(patch.pnlCents??current.pnlCents,pnl)
+        ||(filled>0&&!exact(patch.exitPriceCents??current.exitPriceCents,notional/filled))
+        ||patch.status!==(remaining<=1e-9?'closed':'exit_pending'))throw Error('r43_sim_exit_economics_invalid');
+      if(modeledExitProofRequired(current)){
+        // Provenance is derived from the same locked native economics. A
+        // diagnostic failure cannot strand an already valid financial exit.
+        try{patch.exitExecutionState=recordModeledExitProof(current,patch,{depth,execution,settlementObservation,fill,price,fee});}
+        catch{patch.exitExecutionState={...(current.exitExecutionState||{}),...(patch.exitExecutionState||{}),r50ModeledExitProofIncomplete:{reason:'modeled_exit_audit_recording_failed',atMs:Date.now()}};}
+      }
+      await this.updateEntry(current.id,patch,null,null,c);
+      return {ok:true};
+    });
+  }
+  // R46 evidence-only reconciliation for historical closed R17 positions.
+  // Never re-open an exposure, recalculate P&L, or submit an order. The
+  // existing R44 identity trigger atomically owns every recovered SELL ID.
+  async persistClosedSaintExitEvidence(expected,state){
+    if(!isRecoveryEvidenceCapitalEntry(expected)||expected.mode!=='LIVE'||expected.status!=='closed'||expected.archived===true)
+      return {ok:false,reason:'r46_saint_historical_scope_invalid'};
+    const scope={systemName:expected.systemName,ownerId:expected.ownerId,mode:expected.mode,resetEpoch:expected.shadowEpoch};
+    return this.goldenSaintStore.transaction(async c=>{
+      await this.goldenSaintStore.lockedSettings(c,scope);
+      const row=await c.query(`select * from sag_entries where id=$1 and system_name=$2 and owner_id=$3
+        and mode='LIVE' and shadow_epoch=$4 and archived=false for update`,[expected.id,scope.systemName,scope.ownerId,scope.resetEpoch]);
+      const current=row.rows?.[0]?rowEntry(row.rows[0]):null;
+      if(!current||!isRecoveryEvidenceCapitalEntry(current)||current.status!=='closed'
+        ||['id','systemName','ownerId','mode','ticker','eventTicker','conceptName','shadowEpoch','sourceTradeId','status','openedAtMs','closedAtMs','closeReason','entryOrderId','entryClientOrderId','exitOrderId','exitClientOrderId','count','remainingCount','entryPriceCents','entryFeeCents','exitFilledCount','exitNotionalCents','exitPriceCents','exitFeeCents','pnlCents'].some(k=>current[k]!==expected[k])
+        ||authorityHash(current.entryConfig)!==authorityHash(expected.entryConfig)
+        ||authorityHash(current.exitExecutionState)!==authorityHash(expected.exitExecutionState)
+        ||authorityHash(current.postExitState)!==authorityHash(expected.postExitState))return {ok:false,reason:'r46_saint_historical_evidence_changed'};
+      const proof=verifyLiveRecoveryParentExit({...current,exitExecutionState:state});
+      if(!proof.ok)return proof;
+      await this.updateEntry(current.id,{exitExecutionState:state,updatedAtMs:Date.now()},null,null,c);
+      const owned=await r44StoredExitIdentityOwnership(c,current.id);
+      if(!owned.ok)throw Error('r17_recovery_parent_exit_identity_conflict');
+      return {ok:true,reason:'r46_saint_exit_evidence_recovered'};
+    });
+  }
+  async validateLiveExitIdentityOwnership(entryId,clientOrderId=null,orderId=null){
+    const stored=await r44StoredExitIdentityOwnership(this.pool,entryId);
+    if(!stored.ok)return stored;
+    return r44ExitIdentityOwnership(this.pool,entryId,{clientOrderIds:[clientOrderId],orderIds:[orderId]});
+  }
+  async updateEntry(id,patch,expectedExitReceipt=null,expectedEntryReceipt=null,queryClient=this.pool){
     const col={status:'status',entryPriceCents:'entry_price_cents',exitPriceCents:'exit_price_cents',currentPriceCents:'current_price_cents',peakPriceCents:'peak_price_cents',stopPriceCents:'stop_price_cents',stopLossCents:'stop_loss_cents',count:'count',remainingCount:'remaining_count',pnlCents:'pnl_cents',entryFeeCents:'entry_fee_cents',profitHarvestPeakPnlCents:'profit_harvest_peak_pnl_cents',exitFeeCents:'exit_fee_cents',exitFilledCount:'exit_filled_count',exitNotionalCents:'exit_notional_cents',exitAttemptBookMs:'exit_attempt_book_ms',entryOrderId:'entry_order_id',entryClientOrderId:'entry_client_order_id',exitOrderId:'exit_order_id',exitClientOrderId:'exit_client_order_id',closeReason:'close_reason',updatedAtMs:'updated_at_ms',closedAtMs:'closed_at_ms',archived:'archived',volume24h:'volume_24h',gameStartTimeMs:'game_start_time_ms',lowestPriceAfterEntryCents:'lowest_price_after_entry_cents',maeCents:'mae_cents',maeAtMs:'mae_at_ms',recoveryToEntryAtMs:'recovery_to_entry_at_ms',recoveryToGreenAtMs:'recovery_to_green_at_ms',recoveryGreenPriceCents:'recovery_green_price_cents',researchTrackingComplete:'research_tracking_complete',entryConfig:'entry_config',feederState:'feeder_state',stopGuardState:'stop_guard_state',profitGuardState:'profit_guard_state',apexProfitGuardState:'apex_profit_guard_state',postExitState:'post_exit_state',exitExecutionState:'exit_execution_state'};
     const jsonFields=new Set(['entryConfig','feederState','stopGuardState','profitGuardState','apexProfitGuardState','postExitState','exitExecutionState']);
     const sets=[],vals=[];for(const[k,v]of Object.entries(patch))if(col[k]){const value=jsonFields.has(k)?(v||{}):entryStorageValue(k,v);vals.push(value);sets.push(`${col[k]}=$${vals.length}`);}if(!sets.length)return;
@@ -5333,7 +5476,7 @@ export class Database {
       }
       vals.push(e.entryConfig||{});where+=` and entry_config=$${vals.length}::jsonb`;
     }
-    const result=await this.pool.query(`update sag_entries set ${sets.join(',')} where ${where}`,vals);
+    const result=await queryClient.query(`update sag_entries set ${sets.join(',')} where ${where}`,vals);
     if(expectedEntryReceipt&&result?.rowCount!==1)throw new Error('sag_entry_receipt_concurrent_change');
     if(expectedExitReceipt&&result?.rowCount!==1)throw new Error('sag_exit_receipt_concurrent_change');
     if(result?.rowCount===0)throw new Error('sag_entry_update_missing');
@@ -5387,19 +5530,24 @@ export class Database {
     const r=await this.pool.query("select count(*)::int as memory_open_count from sag_entries where system_name=$1 and archived=false and (coalesce(execution_class,'CAPITAL') <> 'SHADOW_SAINT' and coalesce(entry_config->>'executionClass','CAPITAL') <> 'SHADOW_SAINT') and concept_name = any($2::text[]) and status in ('open','entry_pending','exit_pending','pending_recovery')",[systemName,PORTFOLIO_CONCEPT_NAMES]);
     return Number(r.rows[0]?.memory_open_count||0);
   }
-  async openProtectionIndex(systemName,{ticker=null,reference=false}={}){
+  async openProtectionIndex(systemName,{ticker=null,reference=false,identityOnly=false}={}){
     // Compact identity/economic projection preserves full-set pruning and
     // Infinity wake registration before any position is protected. Full entry
     // authority is NEVER reconstructed from this projection: pages read it fresh.
-    const r=await this.pool.query(`select id,system_name,owner_id,ticker,concept_name,mode,status,opened_at_ms,
+    // Quote/reference traversal consumes only IDs from this first snapshot.
+    // Full-sweep wake registration and pruning still require economic fields.
+    // Keep the original selection, ordering, page boundaries and fresh reads.
+    const columns=identityOnly?'id':`id,system_name,owner_id,ticker,concept_name,mode,status,opened_at_ms,
       count,remaining_count,entry_price_cents,entry_fee_cents,pnl_cents,
-      jsonb_build_object('infinityBreak',entry_config->'infinityBreak') as entry_config
+      jsonb_build_object('infinityBreak',entry_config->'infinityBreak') as entry_config`;
+    const r=await this.pool.query(`select ${columns}
       from sag_entries where system_name=$1 and archived=false
       and concept_name=any($2::text[]) and ($3::text is null or ticker=$3)
       and ($4::boolean or (coalesce(execution_class,'CAPITAL') <> 'SHADOW_SAINT' and coalesce(entry_config->>'executionClass','CAPITAL') <> 'SHADOW_SAINT'))
       and status in ('open','entry_pending','exit_pending','pending_recovery') order by opened_at_ms asc,id asc`,
       [systemName,reference?FEEDER_CONCEPT_NAMES:PORTFOLIO_CONCEPT_NAMES,ticker,Boolean(reference)]);
     this.memoryReadStats||={};this.memoryReadStats.protectionIndexRows=r.rows.length;
+    if(identityOnly)return r.rows.map(x=>({id:x.id}));
     return r.rows.map(x=>({id:x.id,ticker:x.ticker,conceptName:x.concept_name,mode:x.mode,status:x.status,
       count:n(x.count),remainingCount:n(x.remaining_count),entryPriceCents:n(x.entry_price_cents),entryFeeCents:n(x.entry_fee_cents),pnlCents:n(x.pnl_cents),entryConfig:x.entry_config||{}}));
   }
@@ -5412,6 +5560,64 @@ export class Database {
       this.memoryReadStats.maxProtectionPageRows=Math.max(this.memoryReadStats.maxProtectionPageRows||0,r.rows.length);
       yield r.rows.map(rowEntry);
     }
+  }
+  async *openProtectionSelectorPages(systemName,index,{pageSize=64}={}){
+    // Traversal needs fresh lifecycle/identity and both shadow classifications.
+    // protect() reloads the full native row inside its owned entry lock before
+    // any quote or decision. Keep the original page snapshots, filters/order.
+    const size=Math.max(1,Math.min(128,Math.floor(Number(pageSize)||64)));
+    for(let start=0;start<index.length;start+=size){
+      const ids=index.slice(start,start+size).map(x=>String(x.id));
+      const r=await this.pool.query("select id,system_name,owner_id,ticker,concept_name,mode,status,opened_at_ms,execution_class,entry_config->'executionClass' as config_execution_class from sag_entries where system_name=$1 and id=any($2::text[]) and archived=false and status in ('open','entry_pending','exit_pending','pending_recovery') order by opened_at_ms asc,id asc",[systemName,ids]);
+      this.memoryReadStats||={};this.memoryReadStats.lastProtectionPageRows=r.rows.length;
+      this.memoryReadStats.maxProtectionPageRows=Math.max(this.memoryReadStats.maxProtectionPageRows||0,r.rows.length);
+      yield r.rows.map(x=>({id:x.id,systemName:x.system_name,ownerId:x.owner_id,ticker:x.ticker,conceptName:x.concept_name,
+        mode:x.mode,status:x.status,openedAtMs:n(x.opened_at_ms),executionClass:x.execution_class??x.config_execution_class??null,
+        entryConfig:{executionClass:x.config_execution_class}}));
+    }
+  }
+  async openEntryContext(systemName,{tickers=[],concepts=[]}={}){
+    // Private Athena context contract: every feeder is a complete fresh
+    // rowEntry for cross-event fields and causal source ownership. Non-feeders
+    // contribute only ticker/status and the fingerprint's concept multiset;
+    // their financial/protection JSON is never consumed by this caller.
+    // Authoritative execution/protection readers remain complete and separate.
+    const tickerNames=[...new Set(Array.from(tickers,ticker=>String(ticker||'')))];
+    const conceptNames=[...new Set(Array.from(concepts,concept=>String(concept)))];
+    const r=await this.pool.query({text:`select
+      id,system_name,owner_id,concept_name,source_feeder,source_trade_id,ticker,event_ticker,market_title,watchdog_model,mode,status,
+      entry_price_cents,exit_price_cents,current_price_cents,peak_price_cents,stop_price_cents,stop_loss_cents,count,remaining_count,
+      volume_24h,spread_at_entry_cents,pnl_cents,entry_fee_cents,profit_harvest_peak_pnl_cents,exit_fee_cents,exit_filled_count,
+      exit_notional_cents,exit_attempt_book_ms,entry_order_id,entry_client_order_id,exit_order_id,exit_client_order_id,close_reason,
+      game_start_time_ms,opened_at_ms,updated_at_ms,closed_at_ms,archived,lowest_price_after_entry_cents,mae_cents,mae_at_ms,
+      recovery_to_entry_at_ms,recovery_to_green_at_ms,recovery_green_price_cents,research_tracking_complete,
+      case when concept_name=any($2::text[]) then entry_config end as entry_config,
+      case when concept_name=any($2::text[]) then feeder_state end as feeder_state,
+      case when concept_name=any($2::text[]) then stop_guard_state end as stop_guard_state,
+      case when concept_name=any($2::text[]) then profit_guard_state end as profit_guard_state,
+      case when concept_name=any($2::text[]) then apex_profit_guard_state end as apex_profit_guard_state,
+      case when concept_name=any($2::text[]) then post_exit_state end as post_exit_state,
+      case when concept_name=any($2::text[]) then exit_execution_state end as exit_execution_state,
+      execution_class,shadow_epoch,shadow_revision,shadow_entry_hash,
+      case when concept_name=any($2::text[]) then shadow_state end as shadow_state,shadow_last_evaluated_at_ms
+      from sag_entries where system_name=$1 and archived=false
+      and status in ('open','entry_pending','exit_pending','pending_recovery')
+      and (concept_name=any($2::text[]) or coalesce(ticker,'')=any($3::text[]))
+      order by opened_at_ms asc`,values:[systemName,conceptNames,tickerNames],rowMode:'array'});
+    const columns=Object.fromEntries(r.fields.map((field,index)=>[field.name,index]));
+    const entries=r.rows.map(values=>conceptNames.includes(values[columns.concept_name])
+      ?rowEntry(Object.fromEntries(r.fields.map((field,index)=>[field.name,values[index]])))
+      :{ticker:values[columns.ticker],conceptName:values[columns.concept_name],status:values[columns.status]});
+    const feederTimes=new Set();
+    // Feeder order can select the first equal-ranked source. The original
+    // reader leaves equal opened_at_ms order unspecified, so retain that exact
+    // reader for ambiguous feeder ties instead of imposing a new tie-break.
+    for(const entry of entries){
+      if(!conceptNames.includes(entry.conceptName))continue;
+      if(feederTimes.has(entry.openedAtMs))return this.openEntries(systemName);
+      feederTimes.add(entry.openedAtMs);
+    }
+    return entries;
   }
   async openEntries(systemName){const r=await this.pool.query("select * from sag_entries where system_name=$1 and archived=false and status in ('open','entry_pending','exit_pending','pending_recovery') order by opened_at_ms asc",[systemName]);return r.rows.map(rowEntry);}
   // R68/OPI1: dashboard/log readers intentionally project only the scalar
@@ -5428,6 +5634,10 @@ export class Database {
       'profitAuthority',entry_config->'profitAuthority',
       'greatHornRecovery',coalesce(entry_config->'greatHornRecovery','{}'::jsonb),
       'simFeeCents',entry_config->'simFeeCents','entryFillProof',entry_config->'entryFillProof',
+      'athenaCapital',(entry_config->'athenaCapital')-'sourceWitness',
+      'capitalEconomicPolicy',case when concept_name='Athena Exclamation' then entry_config->'capitalEconomicPolicy' else null end,
+      'athenaExit',case when concept_name='Athena Exclamation' then entry_config->'athenaExit' else null end,
+      'freezingCoffin',case when concept_name='Athena Exclamation' then entry_config->'freezingCoffin' else null end,
       'virtualInfinity',coalesce(entry_config->'virtualInfinity','{}'::jsonb),
       'dragonSource',case when entry_config#>'{dragonSource,signalPriceCents}' is null then '{}'::jsonb else jsonb_build_object('signalPriceCents',entry_config#>'{dragonSource,signalPriceCents}') end,
       'phoenixSource',case when entry_config#>'{phoenixSource,signalAskCents}' is null then '{}'::jsonb else jsonb_build_object('signalAskCents',entry_config#>'{phoenixSource,signalAskCents}') end,
@@ -5608,7 +5818,7 @@ export class Database {
       coalesce(sum(pnl_cents) filter(where mode='SIMULATION' and concept_name = any($2::text[])
         and ($5::bigint=0 or opened_at_ms >= $5)),0)::double precision as realized_cents,
       coalesce(sum((entry_price_cents*greatest(0,remaining_count)) +
-        case when count>0 then (case when entry_fee_cents>0 then entry_fee_cents else $3::double precision*count end)*(greatest(0,remaining_count)/count) else 0 end)
+        case when count>0 then (case when entry_fee_cents>0 or entry_config#>>'{capitalEconomicPolicy,version}'='R43-CAPITAL-ECONOMICS-V1' or (concept_name like 'R17:%' and entry_fee_cents=0 and entry_config#>>'{aurora,frozen}'='true' and entry_config#>>'{aurora,entryFeeCents}'='0') then entry_fee_cents else $3::double precision*count end)*(greatest(0,remaining_count)/count) else 0 end)
         filter(where mode='SIMULATION' and concept_name = any($2::text[]) and status in ('open','entry_pending','exit_pending','pending_recovery')),0)::double precision as reserved_cents
       from sag_entries where system_name=$1 and archived=false
        and ($4::text is null or owner_id=$4)
@@ -5750,15 +5960,81 @@ export class Database {
 
   async openEntriesByTicker(systemName,ticker){const r=await this.pool.query("select * from sag_entries where system_name=$1 and ticker=$2 and archived=false and status in ('open','entry_pending','exit_pending','pending_recovery') order by opened_at_ms asc",[systemName,ticker]);return r.rows.map(rowEntry);}
   async openHunterEntries(systemName){const r=await this.pool.query("select * from sag_entries where system_name=$1 and archived=false and (coalesce(execution_class,'CAPITAL') <> 'SHADOW_SAINT' and coalesce(entry_config->>'executionClass','CAPITAL') <> 'SHADOW_SAINT') and concept_name = any($2::text[]) and status in ('open','entry_pending','exit_pending','pending_recovery') order by opened_at_ms asc",[systemName,PORTFOLIO_CONCEPT_NAMES]);return r.rows.map(rowEntry);}
+  async openGoldenEyeObservationEntries(systemName){
+    // Keep the exact openHunterEntries SQL and values: even tied row order can
+    // affect Golden Eye's fractional profit sum. rowMode changes only pg's
+    // client-side container. Scalar fields retain native parsers; only the
+    // two consumed config roots are decoded from fresh, valid native JSON.
+    // Execution independently reloads complete rows through manualCashout.
+    const r=await this.pool.query({text:"select * from sag_entries where system_name=$1 and archived=false and (coalesce(execution_class,'CAPITAL') <> 'SHADOW_SAINT' and coalesce(entry_config->>'executionClass','CAPITAL') <> 'SHADOW_SAINT') and concept_name = any($2::text[]) and status in ('open','entry_pending','exit_pending','pending_recovery') order by opened_at_ms asc",values:[systemName,PORTFOLIO_CONCEPT_NAMES],rowMode:'array',types:GOLDEN_EYE_OBSERVATION_TYPES});
+    const columns=Object.fromEntries(r.fields.map((field,index)=>[field.name,index]));
+    const {id,concept_name,ticker,status,mode,entry_price_cents,count,remaining_count,entry_fee_cents,entry_config}=columns;
+    const configField=r.fields[entry_config];
+    const textJsonConfig=configField?.format==='text'&&(configField.dataTypeID===114||configField.dataTypeID===3802);
+    // A differently typed table must still use its native consumed values.
+    // The current scalar schema takes the empty fast path; binary config keeps
+    // the original parsed-object projection, including native string/Buffer.
+    let restoreJsonScalars=null;
+    for(const index of [id,concept_name,ticker,status,mode,entry_price_cents,count,remaining_count,entry_fee_cents]){
+      const field=r.fields[index];
+      if(field?.format==='text'&&(field.dataTypeID===114||field.dataTypeID===3802))
+        (restoreJsonScalars??=[]).push([index,pg.types.getTypeParser(field.dataTypeID,'text')]);
+    }
+    return r.rows.map(x=>{
+      if(restoreJsonScalars)for(const[index,parse]of restoreJsonScalars)if(x[index]!==null)x[index]=parse(x[index]);
+      const entryConfig=textJsonConfig?goldenEyeConfigFromNativeJson(x[entry_config]):projectGoldenEyeConfig(x[entry_config]);
+      return{id:x[id],conceptName:x[concept_name],ticker:x[ticker],status:x[status],mode:x[mode],
+        entryPriceCents:n(x[entry_price_cents]),count:n(x[count]),remainingCount:n(x[remaining_count]),entryFeeCents:n(x[entry_fee_cents]),
+        entryConfig};
+    });
+  }
   async openHunterEntriesByTicker(systemName,ticker){const r=await this.pool.query("select * from sag_entries where system_name=$1 and ticker=$2 and archived=false and (coalesce(execution_class,'CAPITAL') <> 'SHADOW_SAINT' and coalesce(entry_config->>'executionClass','CAPITAL') <> 'SHADOW_SAINT') and concept_name = any($3::text[]) and status in ('open','entry_pending','exit_pending','pending_recovery') order by opened_at_ms asc",[systemName,ticker,PORTFOLIO_CONCEPT_NAMES]);return r.rows.map(rowEntry);}
   async openFeederEntries(systemName){const r=await this.pool.query("select * from sag_entries where system_name=$1 and archived=false and concept_name = any($2::text[]) and status in ('open','entry_pending','exit_pending','pending_recovery') order by opened_at_ms asc",[systemName,FEEDER_CONCEPT_NAMES]);return r.rows.map(rowEntry);}
   async entriesByConcept(systemName,conceptName,{limit=200,includeArchived=false}={}){const lim=Math.max(1,Math.min(2000,Math.floor(Number(limit)||200)));const r=await this.pool.query(`select * from sag_entries where system_name=$1 and concept_name=$2 ${includeArchived?'':'and archived=false'} order by opened_at_ms desc limit $3`,[String(systemName),String(conceptName),lim]);return r.rows.map(rowEntry);}
 
-  async listCi1ConsumedEpisodes(systemName, mode){
-    const r=await this.pool.query("select concept_name, source_trade_id from sag_entries where system_name=$1 and mode=$2 and archived=false and source_trade_id like 'CRASH:%' and status not in ('rejected','entry_ioc_unfilled')",[String(systemName),String(mode)]);
-    return r.rows.map(x=>({conceptName:x.concept_name,sourceTradeId:x.source_trade_id}));
+  async listCi1ConsumedEpisodes(systemName, mode,{ownerId,resetEpoch}={}){
+    if(!ownerId||!['LIVE','SIMULATION'].includes(mode)||!Number.isSafeInteger(resetEpoch)||resetEpoch<0)throw Error('r50_ci1_scope_required');
+    // Include terminal Athena attempts: rejected is a transport disposition,
+    // not proof that the source is unconsumed. Archival is a reporting action;
+    // exact-scope Athena financial history retains its entitlement. Keep the fields
+    // required by the same exact no-send reader used at admission.
+    const r=await this.pool.query(`select id,system_name,owner_id,mode,concept_name,execution_class,
+      source_trade_id,source_feeder,ticker,event_ticker,shadow_epoch,entry_config,status,archived,
+      opened_at_ms,closed_at_ms,remaining_count,count,exit_filled_count,exit_notional_cents,
+      entry_price_cents,entry_fee_cents,exit_fee_cents,pnl_cents,close_reason,
+      entry_order_id,entry_client_order_id,exit_order_id,exit_client_order_id
+      from sag_entries where system_name=$1 and mode=$2 and owner_id=$3 and (archived=false or (concept_name='Athena Exclamation' and execution_class='CAPITAL'
+        and entry_config#>>'{athenaCapital,version}'='R45-ATHENA-CAPITAL-V1'))
+      and source_trade_id like 'CRASH:%' and (status not in ('rejected','entry_ioc_unfilled')
+        or (concept_name='Athena Exclamation' and execution_class='CAPITAL'
+          and entry_config#>>'{athenaCapital,version}'='R45-ATHENA-CAPITAL-V1'))
+      and ${ci1EpochSql('$4')}`,[String(systemName),String(mode),String(ownerId),resetEpoch]);
+    return r.rows.map(rowEntry).filter(x=>scopedCi1EntryConsumes(x,{systemName,ownerId,mode,resetEpoch},x.conceptName,x.sourceTradeId));
   }
-  async entryByConceptSourceTradeId(systemName,conceptName,sourceTradeId,{ownerId=null,mode=null,resetEpoch=null}={}){
+  async entryByConceptSourceTradeId(systemName,conceptName,sourceTradeId,{ownerId=null,mode=null,resetEpoch=null,consumedOnly=false}={}){
+    if(consumedOnly&&(!ownerId||!['LIVE','SIMULATION'].includes(mode)||!Number.isSafeInteger(resetEpoch)||resetEpoch<0))throw Error('r50_ci1_scope_required');
+    if(consumedOnly){
+      const scope={systemName,ownerId,mode,resetEpoch};
+      // Validate before choosing a result: a newer certified no-send must not
+      // hide an older consumed attempt. Keyset pages bound hydration without
+      // imposing a retry quota or truncating the durable entitlement history.
+      let before=null;
+      for(;;){
+        const r=await this.pool.query(`select * from sag_entries where system_name=$1 and concept_name=$2 and source_trade_id=$3
+          and (archived=false or (concept_name='Athena Exclamation' and execution_class='CAPITAL'
+        and entry_config#>>'{athenaCapital,version}'='R45-ATHENA-CAPITAL-V1')) and owner_id=$4 and mode=$5 and (status not in ('rejected','entry_ioc_unfilled')
+            or (concept_name='Athena Exclamation' and execution_class='CAPITAL'
+              and entry_config#>>'{athenaCapital,version}'='R45-ATHENA-CAPITAL-V1'))
+          and ${ci1EpochSql('$6')} and ($7::bigint is null or (opened_at_ms,id)<($7::bigint,$8::text))
+          order by opened_at_ms desc,id desc limit 64`,
+          [String(systemName),String(conceptName),String(sourceTradeId),String(ownerId),String(mode),resetEpoch,before?.at??null,before?.id??null]);
+        for(const row of r.rows){const entry=rowEntry(row);if(scopedCi1EntryConsumes(entry,scope,conceptName,sourceTradeId))return entry;}
+        if(r.rows.length<64)return null;
+        const last=r.rows.at(-1),at=Number(last.opened_at_ms);
+        if(!Number.isSafeInteger(at)||typeof last.id!=='string'||!last.id)throw Error('r50_ci1_history_cursor_invalid');
+        before={at,id:last.id};
+      }
+    }
     // Legacy callers remain unchanged. A recovery caller must supply its
     // COMPLETE parent scope so an unrelated child cannot consume its watch.
     const r=await this.pool.query(`select * from sag_entries where system_name=$1
@@ -5768,7 +6044,8 @@ export class Database {
         (case when coalesce(execution_class,entry_config->>'executionClass')='SHADOW_SAINT'
           then shadow_epoch else coalesce(
             (entry_config#>>'{starlightRecovery,resetEpoch}')::bigint,
-            (entry_config#>>'{independentRecovery,resetEpoch}')::bigint
+            (entry_config#>>'{independentRecovery,resetEpoch}')::bigint,
+            (entry_config#>>'{athenaCapital,resetEpoch}')::bigint
           ) end)=$6)
       order by opened_at_ms desc,id desc limit 1`,
       [String(systemName),String(conceptName),String(sourceTradeId),
@@ -5778,15 +6055,37 @@ export class Database {
   }
   // Settlement attribution needs the entire retained ticker history, not
   // merely the open seats. Keep prior closures for idempotent restart recovery.
+  async completeFinancialSnapshot(sql,args,mapRow=rowEntry){
+    // A transport page is not a financial eligibility limit. Small histories
+    // keep the single-query path; larger histories use one read-only snapshot.
+    const first=await this.pool.query(`${sql} limit 257`,args);
+    if(first.rows.length<=256)return first.rows.map(mapRow);
+    const client=await this.pool.connect();let releaseError;
+    try{
+      await client.query('begin isolation level repeatable read read only');
+      await client.query(`declare sag_financial_history no scroll cursor for ${sql}`,args);
+      const entries=[];
+      for(;;){
+        const page=await client.query('fetch forward 256 from sag_financial_history');
+        for(const row of page.rows)entries.push(mapRow(row));
+        if(page.rows.length<256)break;
+      }
+      await client.query('close sag_financial_history');
+      await client.query('commit');
+      return entries;
+    }catch(error){
+      try{await client.query('rollback');}catch(rollbackError){releaseError=rollbackError;}
+      throw error;
+    }finally{client.release(releaseError);}
+  }
   async liveCapitalTickerHistory(ownerId,ticker){
     if(!ownerId||typeof ticker!=='string'||!ticker.trim())throw Error('invalid_live_ticker_history_scope');
-    const r=await this.pool.query(`select * from sag_entries where owner_id=$1 and ticker=$2
+    const sql=`select * from sag_entries where owner_id=$1 and ticker=$2
       and mode='LIVE' and ${CAPITAL_SQL} and concept_name=any($3::text[])
       and (count>0 or status in ('open','exit_pending','entry_pending','pending_recovery'))
       and status not in ('rejected','cancelled','canceled','entry_rejected')
-      order by opened_at_ms asc,id asc limit 2001`,[ownerId,ticker,PORTFOLIO_CONCEPT_NAMES]);
-    if(r.rows.length>2000)throw Error('live_ticker_history_limit_exceeded');
-    return r.rows.map(rowEntry);
+      order by opened_at_ms asc,id asc`;
+    return this.completeFinancialSnapshot(sql,[ownerId,ticker,PORTFOLIO_CONCEPT_NAMES]);
   }
   // Historical funded quarantines are NOT active BUY/SELL inventory, but
   // cannot be treated as financially closed until exact broker proof arrives.
@@ -5797,21 +6096,25 @@ export class Database {
 
   // Read-only. Account settlement proofs already stored on any clone for this
   // owner. Used only to attribute sibling broker-flat rows. Never writes.
-  async liveAccountSettlementProofs(ownerId,{limit=100}={}){
-    if(!ownerId)throw Error('invalid_account_settlement_scope');
-    const cap=Math.max(1,Math.min(100,Math.floor(Number(limit)||100)));
-    const r=await this.pool.query(`select ticker, exit_execution_state->'brokerSettlementProof' as proof
-      from sag_entries where owner_id=$1 and mode='LIVE' and archived=false
+  async liveAccountSettlementProofs(ownerId,{tickers=null}={}){
+    if(!ownerId||tickers!==null&&(!Array.isArray(tickers)||tickers.some(t=>typeof t!=='string'||!t.trim())))
+      throw Error('invalid_account_settlement_scope');
+    if(tickers?.length===0)return [];
+    const markets=tickers===null?null:[...new Set(tickers)];
+    // Closed archived rows remain paid accounting witnesses. They cannot be
+    // payout targets: the unresolved reader and final native CAS exclude them.
+    return this.completeFinancialSnapshot(`select ticker, exit_execution_state->'brokerSettlementProof' as proof
+      from sag_entries where owner_id=$1 and mode='LIVE' and ${CAPITAL_SQL}
+      and concept_name=any($3::text[]) and status='closed' and remaining_count=0 and count>0
+      and ($2::text[] is null or ticker=any($2::text[]))
       and exit_execution_state ? 'brokerSettlementProof'
       and jsonb_typeof(exit_execution_state->'brokerSettlementProof')='object'
-      order by closed_at_ms desc nulls last limit $2`,[ownerId,cap]);
-    return r.rows.map(row=>({ticker:row.ticker,proof:row.proof}));
+      order by closed_at_ms desc nulls last,id asc`,[ownerId,markets,PORTFOLIO_CONCEPT_NAMES],row=>({ticker:row.ticker,proof:row.proof}));
   }
 
-  async liveUnresolvedBrokerFlatEntries(ownerId,systemName,{limit=200}={}){
+  async liveUnresolvedBrokerFlatEntries(ownerId,systemName){
     if(!ownerId||!systemName)throw Error('invalid_closed_broker_flat_scope');
-    const cap=Math.max(1,Math.min(200,Math.floor(Number(limit)||200)));
-    const r=await this.pool.query(`select * from sag_entries where owner_id=$1
+    return this.completeFinancialSnapshot(`select * from sag_entries where owner_id=$1
       and system_name=$2 and mode='LIVE' and archived=false and ${CAPITAL_SQL}
       and concept_name=any($3::text[]) and status='closed'
       and close_reason='broker_zero_inventory_closed' and count>0
@@ -5820,8 +6123,7 @@ export class Database {
       and coalesce(post_exit_state#>>'{brokerZeroInventoryClose,economicClosure}','')='false'
       and coalesce(post_exit_state#>>'{brokerZeroInventoryClose,pnlInferred}','')='false'
       and coalesce(post_exit_state#>>'{brokerZeroInventoryClose,exitPriceInferred}','')='false'
-      order by opened_at_ms asc,id asc limit $4`,[ownerId,systemName,PORTFOLIO_CONCEPT_NAMES,cap]);
-    return r.rows.map(rowEntry);
+      order by opened_at_ms asc,id asc`,[ownerId,systemName,PORTFOLIO_CONCEPT_NAMES]);
   }
 
   // Fenced, idempotent and accounting-only rehabilitation of a BOR1 broker-flat
@@ -5830,12 +6132,23 @@ export class Database {
   // unverified economic state and no SELL receipt before one atomic SQL write.
   // It never makes a closed seat open or grants order authority.
   async finalizeBrokerFlatEconomics(entry,proof){
+    // This final native writer accepts explicit finite broker amounts only.
+    // Number(null), Number('') and NaN comparisons must never create evidence.
+    // Canonical decimal strings preserve authenticated fixed-point receipts.
+    const amount=value=>(typeof value==='number'&&Number.isFinite(value)&&value>=0
+      ||typeof value==='string'&&/^(?:0|[1-9]\d*)(?:\.\d+)?$/.test(value)&&Number.isFinite(Number(value)))?Number(value):NaN;
+    const text=value=>typeof value==='string'&&value.trim().length>0;
+    const near=(a,b,tolerance=0.021)=>Number.isFinite(a)&&Number.isFinite(b)&&Math.abs(a-b)<=tolerance;
+    const qty=amount(entry?.count),price=amount(entry?.entryPriceCents),entryFee=amount(entry?.entryFeeCents),
+      openedAtMs=amount(entry?.openedAtMs),shard=amount(entry?.entryConfig?.brokerRouting?.exchangeIndex);
     if(!entry||entry.mode!=='LIVE'||entry.status!=='closed'||entry.archived===true
-      ||entry.closeReason!=='broker_zero_inventory_closed'||Number(entry.count)<=0
-      ||Number(entry.remainingCount)!==0||Number(entry.exitFilledCount||0)!==0
-      ||Number(entry.exitNotionalCents||0)!==0||Number(entry.exitFeeCents||0)!==0
-      ||Number(entry.pnlCents||0)!==0||entry.exitPriceCents!=null
-      ||entry.exitClientOrderId||entry.exitOrderId||!entry.entryOrderId||!entry.entryClientOrderId
+      ||entry.closeReason!=='broker_zero_inventory_closed'||!(qty>0)||!(price>0&&price<100)||!Number.isFinite(entryFee)
+      ||!Number.isSafeInteger(openedAtMs)||openedAtMs<=0||!Number.isSafeInteger(shard)
+      ||amount(entry.remainingCount)!==0||amount(entry.exitFilledCount)!==0
+      ||amount(entry.exitNotionalCents)!==0||amount(entry.exitFeeCents)!==0
+      ||amount(entry.pnlCents)!==0||entry.exitPriceCents!=null
+      ||entry.exitClientOrderId||entry.exitOrderId
+      ||![entry.id,entry.systemName,entry.ownerId,entry.ticker,entry.entryOrderId,entry.entryClientOrderId].every(text)
       ||entry.postExitState?.brokerZeroInventoryClose?.version!=='BOR1'
       ||entry.postExitState?.brokerZeroInventoryClose?.economicClosure!==false
       ||entry.postExitState?.brokerZeroInventoryClose?.pnlInferred!==false
@@ -5844,43 +6157,58 @@ export class Database {
     const ep=entry.entryConfig?.entryFillProof;
     if(ep?.authoritative!==true||ep.orderId!==entry.entryOrderId
       ||ep.clientOrderId!==entry.entryClientOrderId
-      ||Math.abs(Number(ep.filledCount)-Number(entry.count))>1e-7)
+      ||!near(amount(ep.filledCount),qty,1e-7)
+      ||!near(amount(ep.averageFillPriceCents),price,0.02)
+      ||!near(amount(ep.feePaidCents),entryFee,0.011))
       throw Error('broker_flat_entry_fill_authority_missing');
-    const qty=Number(entry.count),n=Number(proof?.grossProceedsCents),fee=Number(proof?.exitFeeCents),
-      receiptAtMs=Number(proof?.receiptAtMs),type=String(proof?.type||'');
-    if(!['exact_sell','settlement'].includes(type)||!Number.isFinite(n)||n<0||n>qty*100+0.021
-      ||!Number.isFinite(fee)||fee<0||!Number.isSafeInteger(receiptAtMs)
-      ||receiptAtMs<Number(entry.openedAtMs)||receiptAtMs>Date.now()+30000
-      ||!proof?.provenance||typeof proof.provenance!=='object'
-      ||(type==='exact_sell'&&(proof.provenance.version!=='LIVE-EXACT-SELL-FILL-RECOVERY-V1'
-        ||proof.provenance.orderId==null||proof.provenance.clientOrderId==null
-        ||proof.provenance.sellQuantity!==qty
-        ||Math.abs(Number(proof.provenance.sellNotionalCents)-n)>0.021
-        ||Math.abs(Number(proof.provenance.sellFeeCents)-fee)>0.021
-        ||Number(proof.provenance.lastSellAtMs)!==receiptAtMs))
-      ||(type==='settlement'&&(proof.provenance.version!=='LIVE-BROKER-FLAT-ECONOMIC-REPLAY-V1'
-        ||Number(proof.provenance.settledAtMs)!==receiptAtMs
-        ||proof.provenance.entryOrderId!==entry.entryOrderId
-        ||proof.provenance.entryClientOrderId!==entry.entryClientOrderId
-        ||Number(proof.provenance.quantity)+Number(proof.provenance.soldCount||0)!==qty
-        ||Math.abs(Number(proof.provenance.soldProceedsCents||0)
-          +Number(proof.provenance.revenueCents)-n)>0.021
-        ||Math.abs(Number(proof.provenance.soldFeeCents||0)-fee)>0.021))
-      ||!Number.isFinite(Number(entry.entryPriceCents))||!Number.isFinite(Number(entry.entryFeeCents)))
+    const n=amount(proof?.grossProceedsCents),fee=amount(proof?.exitFeeCents),
+      receiptAtMs=amount(proof?.receiptAtMs),type=proof?.type,p=proof?.provenance;
+    if(!['exact_sell','settlement'].includes(type)||!Number.isFinite(n)||n>qty*100+0.021
+      ||!Number.isFinite(fee)||!Number.isSafeInteger(receiptAtMs)
+      ||receiptAtMs<openedAtMs||receiptAtMs>Date.now()+30000
+      ||!p||typeof p!=='object'||Array.isArray(p)||p.ticker!==entry.ticker
+      ||!Number.isSafeInteger(amount(p.exchangeIndex))||amount(p.exchangeIndex)!==shard)
       throw Error('broker_flat_verified_economics_invalid');
-    const pnl=n-Number(entry.entryPriceCents)*qty-Number(entry.entryFeeCents)-fee;
+    let provenance;
+    if(type==='exact_sell'){
+      if(p.version!=='LIVE-EXACT-SELL-FILL-RECOVERY-V1'||!text(p.orderId)||!text(p.clientOrderId)
+        ||p.orderId===entry.entryOrderId||p.clientOrderId===entry.entryClientOrderId
+        ||!near(amount(p.sellQuantity),qty,1e-7)||!(n>0)
+        ||!near(amount(p.sellNotionalCents),n)||!near(amount(p.sellFeeCents),fee)
+        ||amount(p.lastSellAtMs)!==receiptAtMs)
+        throw Error('broker_flat_verified_economics_invalid');
+      provenance={...p,exchangeIndex:shard,sellQuantity:amount(p.sellQuantity),sellNotionalCents:amount(p.sellNotionalCents),
+        sellFeeCents:amount(p.sellFeeCents),lastSellAtMs:receiptAtMs};
+    }else{
+      const quantity=amount(p.quantity),sold=amount(p.soldCount),proceeds=amount(p.soldProceedsCents),
+        soldFee=amount(p.soldFeeCents),revenue=amount(p.revenueCents),payout=p.marketResult==='yes'?100:p.marketResult==='no'?0:NaN;
+      const owned=p.version==='LIVE-BROKER-FLAT-ECONOMIC-REPLAY-V2'
+        ?verifySettlementOwnerMembership(entry.id,p.ownerSeatProof)
+        :p.version==='LIVE-BROKER-FLAT-ECONOMIC-REPLAY-V1'&&Array.isArray(p.ownerSeatIds)
+          &&p.ownerSeatIds.every(text)&&p.ownerSeatIds.includes(entry.id)&&new Set(p.ownerSeatIds).size===p.ownerSeatIds.length;
+      if(!owned||amount(p.settledAtMs)!==receiptAtMs||p.entryOrderId!==entry.entryOrderId
+        ||p.entryClientOrderId!==entry.entryClientOrderId||!(quantity>0)||quantity>qty+1e-7
+        ||!near(quantity+sold,qty,1e-7)||!Number.isFinite(proceeds)||!Number.isFinite(soldFee)
+        ||(sold===0?(proceeds!==0||soldFee!==0):!(proceeds>0&&proceeds<=sold*100+0.021))
+        ||!near(revenue,payout*quantity,1e-6)||!near(proceeds+revenue,n)||!near(soldFee,fee))
+        throw Error('broker_flat_verified_economics_invalid');
+      provenance={...p,exchangeIndex:shard,quantity,soldCount:sold,soldProceedsCents:proceeds,soldFeeCents:soldFee,
+        revenueCents:revenue,settledAtMs:receiptAtMs};
+    }
+    const pnl=n-price*qty-entryFee-fee;
+    if(!Number.isFinite(pnl))throw Error('broker_flat_verified_economics_invalid');
     const post={...(entry.postExitState||{}),brokerZeroInventoryClose:{
       ...(entry.postExitState?.brokerZeroInventoryClose||{}),economicClosure:true,
       financialRecoveredAtMs:Date.now(),verifiedReceiptAtMs:receiptAtMs,
-      disposition:type,brokerProof:proof.provenance,pnlInferred:false,exitPriceInferred:false}};
+      disposition:type,brokerProof:provenance,pnlInferred:false,exitPriceInferred:false}};
     const exit={...(entry.exitExecutionState||{}),terminal:true,
-      ...(type==='settlement'?{brokerSettlementProof:proof.provenance,
+      ...(type==='settlement'?{brokerSettlementProof:provenance,
         settlementConfirmed:true,settlementConfirmedAtMs:receiptAtMs}:{}),
       brokerFlatFinancialReconciliation:{version:'BOR1-HISTORICAL-FINANCIAL-RECEIPT-V1',
-        type,receiptAtMs,provenance:proof.provenance}};
+        type,receiptAtMs,provenance}};
     const values=[entry.id,entry.systemName,entry.ownerId,entry.ticker,entry.entryOrderId,
       entry.entryClientOrderId,qty,entry.entryConfig||{},entry.postExitState||{},
-      n/qty,qty,n,fee,pnl,post,exit];
+      n/qty,qty,n,fee,pnl,post,exit,entry.exitExecutionState||{},price,entryFee];
     const r=await this.pool.query(`update sag_entries set
       exit_price_cents=$10,exit_filled_count=$11,exit_notional_cents=$12,
       exit_fee_cents=$13,pnl_cents=$14,updated_at_ms=(extract(epoch from clock_timestamp())*1000)::bigint,
@@ -5888,6 +6216,7 @@ export class Database {
       where id=$1 and system_name=$2 and owner_id=$3 and ticker=$4
       and entry_order_id=$5 and entry_client_order_id=$6 and count=$7
       and entry_config=$8::jsonb and post_exit_state=$9::jsonb
+      and exit_execution_state=$17::jsonb and entry_price_cents=$18 and entry_fee_cents=$19
       and mode='LIVE' and status='closed' and archived=false
       and close_reason='broker_zero_inventory_closed' and remaining_count=0
       and exit_filled_count=0 and exit_notional_cents=0 and exit_fee_cents=0
@@ -5902,13 +6231,11 @@ export class Database {
 
   async liveFundedOrphanEntries(ownerId,systemName){
     if(!ownerId||!systemName)throw Error('invalid_live_funded_orphan_scope');
-    const r=await this.pool.query(`select * from sag_entries where owner_id=$1
+    return this.completeFinancialSnapshot(`select * from sag_entries where owner_id=$1
       and system_name=$2 and mode='LIVE' and archived=false and ${CAPITAL_SQL}
       and concept_name=any($3::text[]) and status='reconciliation_orphaned'
       and count>0 and entry_order_id is not null
-      order by opened_at_ms asc,id asc limit 201`,[ownerId,systemName,PORTFOLIO_CONCEPT_NAMES]);
-    if(r.rows.length>200)throw Error('live_funded_orphan_limit_exceeded');
-    return r.rows.map(rowEntry);
+      order by opened_at_ms asc,id asc`,[ownerId,systemName,PORTFOLIO_CONCEPT_NAMES]);
   }
   async liveOpenHunterEntries(ownerId,systemName=null){
     const scoped=typeof systemName==='string'&&systemName.length>0;
@@ -6734,7 +7061,7 @@ export class Database {
   async profitProfileEpisodes(systemName,{limit=10000}={}){
     const lim=Math.max(1,Math.min(10000,Math.floor(Number(limit)||10000)));
     const r=await this.pool.query(`select id,concept_name,source_feeder,sport,entry_price_cents,
-      jsonb_build_object('version',state->'version','maxExecutableNetCents',state->'maxExecutableNetCents',
+      jsonb_build_object('version',state->'version','economicPolicyKey',state->'economicPolicyKey','economicMode',state->'economicMode','maxExecutableNetCents',state->'maxExecutableNetCents',
        'postExitMaxExecutableNetCents',state->'postExitMaxExecutableNetCents',
        'postExitMinExecutableNetCents',state->'postExitMinExecutableNetCents',
        'terminalNetCents',state->'terminalNetCents','actualRealizedNetCents',state->'actualRealizedNetCents',

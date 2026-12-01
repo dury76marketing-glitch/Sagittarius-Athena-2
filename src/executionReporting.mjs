@@ -1,3 +1,4 @@
+import {capitalStoredEntryFee,capitalExitFee} from './capitalEconomicContinuity.mjs';
 import {R17_GOLDEN_CAPITAL_CONCEPTS} from './doctrine.mjs';
 /** V3 financial READ model. Never used for entry, exit, sizing or stop authority. */
 import {PORTFOLIO_CONCEPTS,isShadowSaintEntry,kalshiGeneralTakerFeeEstimateCents} from './doctrine.mjs';
@@ -9,7 +10,7 @@ export const CRYSTAL_WALL_RECOVERY_CONCEPT='Crystal Wall Recovery';
 export const crystalWallRecoveryCapital=(e)=>e?.conceptName===CRYSTAL_WALL_RECOVERY_CONCEPT&&!isShadowSaintEntry(e);
 export const greatHornCapital=(e)=>e?.conceptName===GREAT_HORN_CONCEPT&&!isShadowSaintEntry(e);
 export const lightningCapital=(e)=>e?.conceptName==='Lightning Plasma'&&!isShadowSaintEntry(e);
-export const EXECUTION_ATTACKS=Object.freeze([...R17_GOLDEN_CAPITAL_CONCEPTS,'Crash Recovery Hunter','Lightning Plasma','Great Horn Recovery','Crystal Wall Recovery','Sagittarius Arrow Recovery','Scarlet Needle Recovery','Pegasus Ryu Sei Ken Recovery']);
+export const EXECUTION_ATTACKS=Object.freeze(['Athena Exclamation',...R17_GOLDEN_CAPITAL_CONCEPTS,'Crash Recovery Hunter','Lightning Plasma','Great Horn Recovery','Crystal Wall Recovery','Sagittarius Arrow Recovery','Scarlet Needle Recovery','Pegasus Ryu Sei Ken Recovery']);
 export const EXPOSURE_STATUSES=Object.freeze(['open','exit_pending','entry_pending','pending_recovery']);
 const finite=(v)=>v!==null&&v!==undefined&&Number.isFinite(Number(v));
 const n=(v)=>finite(v)?Number(v):0;
@@ -96,11 +97,11 @@ export function executionValuation(e,quote,settings={},now=Date.now()){
   if(settled&&quote?.ticker===e.ticker&&observedAt>0&&observedAt<=now){price=result==='yes'?100:0;source='verified_terminal_payout';}
   else if(fresh&&status==='active'&&finite(quote.yesBid)&&Number(quote.yesBid)>0&&Number(quote.yesBid)<=100){price=Number(quote.yesBid);source='fresh_best_bid_mark_not_full_depth';}
   if(price===null)return {complete:false,unrealizedCents:null,remainingMarketValueCents:null,priceCents:null,atMs:observedAt||null,reason:'current_executable_mark_unavailable'};
-  const entryFee=finite(e.entryFeeCents)?Number(e.entryFeeCents):n(settings.simFeeCents)*count;
+  const entryFee=capitalStoredEntryFee(e)??(finite(e.entryFeeCents)?Number(e.entryFeeCents):n(settings.simFeeCents)*count);
   const entryFeeRemaining=entryFee*remaining/count;
-  const exitFee=settled?0:e.mode==='LIVE'
+  const exitFee=settled?0:capitalExitFee(e,remaining,price)??(e.mode==='LIVE'
     ?kalshiGeneralTakerFeeEstimateCents({count:remaining,priceCents:price})
-    :n(settings.simFeeCents)*remaining;
+    :n(settings.simFeeCents)*remaining);
   return {complete:true,priceCents:price,atMs:observedAt,source,entryFeeRemainingCents:entryFeeRemaining,
     estimatedExitFeeCents:exitFee,unrealizedCents:(price-n(e.entryPriceCents))*remaining-entryFeeRemaining-exitFee,
     remainingMarketValueCents:price*remaining-exitFee};

@@ -1,10 +1,11 @@
-import {OPS_LIMITS,RequestLane,validateBalance,validateRestingOrders,finiteNumber,brokerReceiptDirection} from './operationalSafety.mjs';
+import {OPS_LIMITS,RequestLane,requestLaneNoSendEvidence,validateBalance,validateRestingOrders,finiteNumber,brokerReceiptDirection} from './operationalSafety.mjs';
+import {r44ValidAttemptIdentity,r44LocalNoSendReceipt} from './r44CapitalContinuity.mjs';
 import {q17AssertPublicMarketRequest} from './q17Profile.mjs';
 import {performance} from 'node:perf_hooks';
-import { createPrivateKey, constants, randomUUID, sign as cryptoSign } from 'node:crypto';
+import { createPrivateKey, constants, randomUUID, randomBytes, sign as cryptoSign } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { isMatchDecisionMarket } from './doctrine.mjs';
-import {cloneClientOrderPrefix,cloneTag,validateCloneOrderIntent} from './cloneIdentity.mjs';
+import {cloneClientOrderPrefix,cloneClientOrderIdentityPrefix,cloneTag,validateCloneOrderIntent} from './cloneIdentity.mjs';
 
 const TRANSPORT_CODES=new Set(['EAI_AGAIN','ENOTFOUND','ECONNREFUSED','ECONNRESET','ETIMEDOUT',
   'EHOSTUNREACH','ENETUNREACH','UND_ERR_CONNECT_TIMEOUT','UND_ERR_HEADERS_TIMEOUT',
@@ -13,6 +14,32 @@ const transportCodeOf=error=>{
   const code=error?.cause?.code??error?.code;
   return TRANSPORT_CODES.has(code)?code:null;
 };
+// This producer runs exclusively before the corresponding fetch invocation.
+// R44 consumers additionally require the exact immutable attempt identity.
+const localMutationRefusalProofs=new WeakMap();
+function localMutationRefusal(identity,reason,source,phase,dispatchToken=null){
+  const local=r44ValidAttemptIdentity(identity)
+    ?r44LocalNoSendReceipt(identity,reason,{source,phase,dispatchToken}):null;
+  const result={ok:false,status:0,notSubmitted:true,priorAttemptsSubmitted:0,
+    data:{error:local?.localRejectionReason||String(reason||'dispatch_authorization_rejected').slice(0,160)},
+    ...(local?{transportEvidence:local.transportEvidence}:{}),
+  };
+  localMutationRefusalProofs.set(result,Object.freeze({source,phase,dispatchToken,
+    reason:result.data.error,transportStarted:false,submissions:0}));
+  return result;
+}
+
+// Discovery must distinguish a valid empty result from an unusable
+// HTTP200 envelope. Otherwise malformed provider data becomes a clean negative
+// cache and hides the actual lookup failure. GET /events legitimately makes
+// milestones optional; a valid events array still represents that empty set.
+function milestoneDiscoveryPage(data,label,{optionalMilestones=false}={}){
+  if(!data||typeof data!=='object'||Array.isArray(data))throw new Error(`${label} invalid_response`);
+  const omitted=optionalMilestones&&data.milestones===undefined&&Array.isArray(data.events);
+  if(!omitted&&!Array.isArray(data.milestones))throw new Error(`${label} invalid_milestones`);
+  if(data.cursor!=null&&typeof data.cursor!=='string')throw new Error(`${label} invalid_cursor`);
+  return {rows:omitted?[]:data.milestones,cursor:data.cursor||''};
+}
 
 const fp = (v) => Number.parseFloat(String(v ?? 0)) || 0;
 const dollarCentsExact = (v) => fp(v) * 100;
@@ -282,6 +309,7 @@ export class KalshiClient {
     this.balanceReadInFlight=null;
     this.balanceAuthorityGeneration=0;
     this.balanceReadCoalesced=0;
+    this.capitalFeeEvents=new Map();this.capitalFeeSeries=new Map();this.capitalFeeNextRead=new Map();this.capitalFeeReadInFlight=false;
     this.balancePacingDeadlineCount=0;
   }
 
@@ -531,10 +559,12 @@ export class KalshiClient {
     const deadline=Math.min(performance.now()+OPS_LIMITS.requestBudgetMs,
       Number.isFinite(options.deadline)?options.deadline:Infinity);
     const lane=mutation?this.mutationLane:this.readLane;
+    const attemptIdentity=r44ValidAttemptIdentity(options.attemptIdentity)
+      &&options.attemptIdentity.clientOrderId===body?.client_order_id?Object.freeze({...options.attemptIdentity}):null;
     let started=false,result,queueWaitMs=0;const requestTelemetry={attempts:0,rateLimitedAttempts:0};
     try{result=await lane.run(async()=>{started=true;
       if(!mutation)queueWaitMs=Math.max(0,performance.now()-readTelemetryAtMs);
-      const dispatch=()=>this.requestWithBudget(method,apiPath,body,{...options,mutation,deadline,requestTelemetry});
+      const dispatch=()=>this.requestWithBudget(method,apiPath,body,{...options,mutation,deadline,requestTelemetry,attemptIdentity});
       if(mutation){
         // Keep exact clone ID, installation binding and order provenance
         // checks without using a shared database or account-wide mutation lock.
@@ -542,13 +572,18 @@ export class KalshiClient {
           const claim=validateCloneOrderIntent({
             tag:this.cloneIdentity?.tag,bindingHash:this.cloneIdentity?.bindingHash,
             clientOrderId:body?.client_order_id,ticker:body?.ticker});
-          if(!claim.ok)return{ok:false,status:0,notSubmitted:true,data:{error:claim.reason}};
+          if(!claim.ok)return localMutationRefusal(attemptIdentity,claim.reason,'KALSHI_CLONE_ADMISSION','CLONE_ADMISSION');
         }
         return dispatch();
       }
       return dispatch();
     },deadline,{critical,priority,clockPriority,owner:`${method}:${this.readCategory(apiPath)}:${String(body?.client_order_id||'').slice(0,100)}`});}
-    catch(error){result={ok:false,status:0,...(!started?{notSubmitted:true}:{}),data:{error:String(error?.message||'broker_request_failed')},transportCode:transportCodeOf(error)};}
+    catch(error){
+      const queueProof=!started&&requestTelemetry.attempts===0?requestLaneNoSendEvidence(error):null;
+      result=queueProof?localMutationRefusal(attemptIdentity,queueProof.reason,queueProof.source,queueProof.phase)
+        :{ok:false,status:0,priorAttemptsSubmitted:requestTelemetry.attempts,
+          data:{error:String(error?.message||'broker_request_failed')},transportCode:transportCodeOf(error)};
+    }
     finally{if(mutation&&result?.notSubmitted!==true){this.invalidateBalanceReadAuthority();this.onAccountMutation?.({method,apiPath,clientOrderId:body?.client_order_id,side:body?.side,phase:'finished'});}}
     if(!result.ok&&!mutation){
       const failure=this.requestFailure(apiPath,result,{critical,phase:!started?'queue':null});
@@ -590,10 +625,14 @@ export class KalshiClient {
     // must revalidate its durable intent, then its live signal/control state.
     beforeDispatch = null,
     confirmDispatch = null,
+    attemptIdentity = null,
+    durableGuard = false,
     requestTelemetry = null,
     deadline=performance.now()+OPS_LIMITS.requestBudgetMs,
   } = {}) {
     mutation=mutation||method.toUpperCase()!=='GET';
+    attemptIdentity=r44ValidAttemptIdentity(attemptIdentity)&&attemptIdentity.clientOrderId===body?.client_order_id
+      ?Object.freeze({...attemptIdentity}):null;
     const primaryHosts = [this.baseUrl, this.fallbackBaseUrl].filter((x, i, a) => x && a.indexOf(x) === i);
     const hosts = preferFallbackHost && primaryHosts.length > 1 ? [primaryHosts[1], primaryHosts[0]] : primaryHosts;
     let last = null;
@@ -604,28 +643,53 @@ export class KalshiClient {
     // A credential replacement or broker mutation supersedes every waiting
     // balance request; it must not later send under a different authority.
     const balanceReadGeneration=this.balanceAuthorityGeneration;
-    let originatingHttpStatus=null,priorAttemptsSubmitted=0;
+    let originatingHttpStatus=null,priorAttemptsSubmitted=0,dispatchToken=null;
+    let transportStartedAtMs=null,transportCompletedAtMs=null;
     const preceding=()=>({priorAttemptsSubmitted,...(originatingHttpStatus==null?{}:{originatingHttpStatus,
-      originatingReason:originatingHttpStatus===429?'broker_rate_limited':'broker_http_retry_failed'})});
+      originatingReason:originatingHttpStatus===429?'broker_rate_limited':'broker_http_retry_failed'}),
+      ...(mutation?{transportStartedAtMs,transportCompletedAtMs}:{})});
     for (let attempt = 0; attempt < max; attempt += 1) {
       const host = hosts[Math.min(attempt, hosts.length - 1)] || this.baseUrl;
       try {
         if(mutation){
-          const rejectDispatch=reason=>({ok:false,status:0,notSubmitted:true,data:{error:String(reason||'dispatch_authorization_rejected').slice(0,160)}});
-          if(performance.now()>=deadline)return rejectDispatch('broker_request_deadline_exceeded');
+          const identity=r44ValidAttemptIdentity(attemptIdentity)&&attemptIdentity.clientOrderId===body?.client_order_id?attemptIdentity:null;
+          const rejectDispatch=(reason,phase)=>localMutationRefusal(identity,reason,'KALSHI_DISPATCH_GUARD',phase,dispatchToken);
+          // A durable intent can have committed even though this invocation
+          // has not sent. Never erase that uncertainty with a local count of
+          // zero; only an explicit, nonambiguous refusal can grant a retry.
+          const uncertainDispatch=reason=>({ok:false,status:0,notSubmitted:false,ambiguous:true,
+            priorAttemptsSubmitted:0,data:{error:String(reason||'dispatch_authorization_unverified').slice(0,160)}});
+          const uncertainDecision=decision=>decision?.ambiguous===true||decision?.notSubmitted===false;
+          if(performance.now()>=deadline)return rejectDispatch('broker_request_deadline_exceeded','DEADLINE');
           if(typeof beforeDispatch==='function'){
             let decision;
             try{decision=await beforeDispatch();}
-            catch{return rejectDispatch('dispatch_authorization_unverified');}
-            if(decision?.ok!==true)return rejectDispatch(decision?.reason);
+            catch{return identity||durableGuard?uncertainDispatch('dispatch_authorization_unverified')
+              :rejectDispatch('dispatch_authorization_unverified','BEFORE_DISPATCH');}
+            if(uncertainDecision(decision))return uncertainDispatch(decision?.reason);
+            if(decision?.ok!==true)return rejectDispatch(decision?.reason,'BEFORE_DISPATCH');
+            // Only this invocation's successful durable claim can supply the
+            // token. A caller-supplied option or a prior attempt cannot do so.
+            if(decision.dispatchToken!=null){
+              if(typeof decision.dispatchToken!=='string'||!decision.dispatchToken.length
+                ||decision.dispatchToken.length>240||decision.dispatchToken.trim()!==decision.dispatchToken)
+                return uncertainDispatch('r44_dispatch_token_invalid');
+              dispatchToken=decision.dispatchToken;
+            }
           }
           if(typeof confirmDispatch==='function'){
             let decision;
             try{decision=confirmDispatch();}
-            catch{return rejectDispatch('dispatch_authorization_unverified');}
+            catch{return identity||durableGuard?uncertainDispatch('dispatch_authorization_unverified')
+              :rejectDispatch('dispatch_authorization_unverified','FINAL_CONFIRMATION');}
             // Deliberately synchronous: no await between this final signal
             // check, account invalidation, signing and the network send.
-            if(decision?.ok!==true)return rejectDispatch(decision?.reason);
+            if(typeof decision?.then==='function'){
+              void Promise.resolve(decision).catch(()=>{});
+              return rejectDispatch('dispatch_final_guard_must_be_synchronous','FINAL_CONFIRMATION');
+            }
+            if(uncertainDecision(decision))return uncertainDispatch(decision?.reason);
+            if(decision?.ok!==true)return rejectDispatch(decision?.reason,'FINAL_CONFIRMATION');
           }
         }
         if(balanceRead){
@@ -637,13 +701,18 @@ export class KalshiClient {
               data:{error:'broker_balance_authority_invalidated'},...preceding()};
         }
         const remaining=deadline-performance.now();
+        if(remaining<=0&&mutation&&priorAttemptsSubmitted===0)return localMutationRefusal(
+          r44ValidAttemptIdentity(attemptIdentity)&&attemptIdentity.clientOrderId===body?.client_order_id?attemptIdentity:null,
+          'broker_request_deadline_exceeded','KALSHI_DISPATCH_GUARD','DEADLINE',dispatchToken);
         if(remaining<=0)return{ok:false,status:0,
           ...((mutation||balanceRead)?{notSubmitted:priorAttemptsSubmitted===0}:{}),
           data:{error:'broker_request_deadline_exceeded'},...preceding()};
         if(mutation){this.invalidateBalanceReadAuthority();this.onAccountMutation?.({method,apiPath,clientOrderId:body?.client_order_id,side:body?.side,phase:'before_send'});}
         priorAttemptsSubmitted++;
         if(requestTelemetry)requestTelemetry.attempts++;
+        transportStartedAtMs??=Date.now();
         const r = await this.fetchOnce(method, host, apiPath, body, Math.min(timeoutMs,remaining), authenticated);
+        transportCompletedAtMs=Date.now();
         if(requestTelemetry&&Number(r.status)===429)requestTelemetry.rateLimitedAttempts++;
         last = r;
         // A superseded response cannot become new-account financial evidence.
@@ -651,8 +720,8 @@ export class KalshiClient {
         if(r.ok&&balanceRead&&this.balanceAuthorityGeneration!==balanceReadGeneration)
           return{ok:false,status:0,notSubmitted:false,
             data:{error:'broker_balance_authority_invalidated'},...preceding()};
-        if (r.ok) return r;
-        if (mutation) return r;
+        if (r.ok) return mutation?{...r,...preceding()}:r;
+        if (mutation) return {...r,...preceding()};
         const retryValue=r.headers?.get?.('retry-after');
         const retryAfter=retryValue==null?0:finiteNumber(retryValue)?Math.max(0,Number(retryValue)*1000):Math.max(0,Date.parse(retryValue)-Date.now())||0;
         if(balanceRead&&r.status===429){
@@ -673,6 +742,7 @@ export class KalshiClient {
         if(delay>=deadline-performance.now())return r;
         await sleep(delay);
       } catch (e) {
+        if(transportStartedAtMs!==null)transportCompletedAtMs=Date.now();
         last = { ok: false, status: 0, data: { error: e?.name === 'AbortError' ? 'timeout' : String(e?.message || e) }, transportCode:transportCodeOf(e) };
         if (mutation || attempt + 1 >= max) break;
         const delay=Math.min(250*2**attempt,3000)+Math.floor(Math.random()*100);
@@ -877,9 +947,51 @@ export class KalshiClient {
     return { count, lastPriceCents, latestMs, observedAtMs: Date.now() };
   }
 
+  rememberCapitalFeeEvent(event){
+    const id=String(event?.event_ticker||'');if(!id)return;
+    const e={eventTicker:id,seriesTicker:String(event.series_ticker||''),
+      feeTypeOverride:event.fee_type_override??null,multiplierOverride:event.fee_multiplier_override??null,observedAtMs:Date.now()};
+    this.capitalFeeEvents.delete(id);this.capitalFeeEvents.set(id,e);
+    while(this.capitalFeeEvents.size>512)this.capitalFeeEvents.delete(this.capitalFeeEvents.keys().next().value);
+  }
+  capitalFeeEvidence(quote){
+    const event=String(quote?.eventTicker||''),now=Date.now();if(!event)return null;
+    const eventRow=this.capitalFeeEvents.get(event);
+    const e=eventRow&&now-eventRow.observedAtMs<=300000?eventRow:null;
+    const series=String(e?.seriesTicker||quote?.seriesTicker||'');
+    const seriesRow=this.capitalFeeSeries.get(series);
+    const s=seriesRow&&now-seriesRow.observedAtMs<=300000?seriesRow:null;
+    if(e&&(s||(e.feeTypeOverride!=null&&e.multiplierOverride!=null))){
+      const type=String(e.feeTypeOverride??s?.feeType??''),m=e.multiplierOverride??s?.multiplier;
+      if(type&&m!=null&&String(m).trim()!==''&&Number.isFinite(Number(m))&&Number(m)>=0){
+        return {source:['quadratic','quadratic_with_maker_fees'].includes(type)?'BROKER_EVENT_SERIES':'BROKER_UNSUPPORTED',
+          eventTicker:event,seriesTicker:series,feeType:type,multiplier:Number(m),observedAtMs:Math.min(e.observedAtMs,s?.observedAtMs??e.observedAtMs)};
+      }
+    }
+    // Do not delay the current strategy/IOC path waiting for fee metadata.
+    // The assumed general schedule is stamped as such until actual evidence
+    // is available. Actual fills always use authenticated broker charges.
+    const key=!e?'EVENT:'+event:series&&!s?'SERIES:'+series:null;
+    if(key&&!this.capitalFeeReadInFlight&&now>Number(this.capitalFeeNextRead.get(key)||0)){
+      this.capitalFeeNextRead.set(key,now+60000);while(this.capitalFeeNextRead.size>1024)this.capitalFeeNextRead.delete(this.capitalFeeNextRead.keys().next().value);
+      this.capitalFeeReadInFlight=true;
+      const path=!e?`/events/${encodeURIComponent(event)}`:`/series/${encodeURIComponent(series)}`;
+      void this.request('GET',path,null,{deadline:now+2000}).then(r=>{
+        if(!r?.ok)return;
+        if(!e){const row=r.data?.event||r.data;if(row?.event_ticker===event)this.rememberCapitalFeeEvent(row);}
+        else{const row=r.data?.series||r.data;if(row?.ticker===series&&row.fee_type!=null&&row.fee_multiplier!=null){
+          this.capitalFeeSeries.delete(series);this.capitalFeeSeries.set(series,{feeType:String(row.fee_type),multiplier:row.fee_multiplier,observedAtMs:Date.now()});
+          while(this.capitalFeeSeries.size>256)this.capitalFeeSeries.delete(this.capitalFeeSeries.keys().next().value);
+        }}
+      }).catch(()=>{}).finally(()=>{this.capitalFeeReadInFlight=false;});
+    }
+    return null;
+  }
   async getEvent(eventTicker) {
     const r = await this.request('GET', `/events/${encodeURIComponent(eventTicker)}?with_nested_markets=true`);
-    return r.ok ? (r.data.event || r.data) : null;
+    const event=r.ok ? (r.data.event || r.data) : null;
+    if(event?.event_ticker===eventTicker)this.rememberCapitalFeeEvent(event);
+    return event;
   }
 
   // Optional game-clock authority enrichment. These endpoints are deliberately
@@ -892,6 +1004,7 @@ export class KalshiClient {
     const cap = Math.max(1, Math.min(500, Math.floor(Number(limit) || 500)));
     const out = [];
     let cursor = '';
+    const seenCursors=new Set();
     // Exact-event milestone queries should be tiny. Paginate instead of silently
     // truncating, but fail closed if the provider returns an implausibly large
     // result set rather than spending unbounded scanner time.
@@ -904,9 +1017,12 @@ export class KalshiClient {
         { timeoutMs: 1800, maxAttempts: 2, authenticated: false, preferFallbackHost: true,entryIntent,clockPriority },
       );
       if (!r.ok) throw new Error(`milestones ${r.status}: ${String(r.data?.error || r.data?.message || 'request_failed')}`);
-      out.push(...(Array.isArray(r.data?.milestones) ? r.data.milestones : []));
-      cursor = String(r.data?.cursor || '');
+      const result=milestoneDiscoveryPage(r.data,'milestones');
+      out.push(...result.rows);
+      cursor=result.cursor;
       if (!cursor) return out;
+      if(seenCursors.has(cursor))throw new Error('milestones pagination_repeated_cursor');
+      seenCursors.add(cursor);
     }
     throw new Error('milestones pagination_exceeded');
   }
@@ -923,6 +1039,7 @@ export class KalshiClient {
     const cap = Math.max(1, Math.min(200, Math.floor(Number(limit) || 200)));
     const milestones = new Map();
     let cursor = '';
+    const seenCursors=new Set();
     for (let page = 0; page < 5; page += 1) {
       const suffix = cursor ? `&cursor=${encodeURIComponent(cursor)}` : '';
       const r = await this.request(
@@ -932,11 +1049,14 @@ export class KalshiClient {
         { timeoutMs: 1800, maxAttempts: 2, authenticated: false, preferFallbackHost: true,entryIntent,clockPriority },
       );
       if (!r.ok) throw new Error(`events_with_milestones ${r.status}: ${String(r.data?.error || r.data?.message || 'request_failed')}`);
-      for (const m of Array.isArray(r.data?.milestones) ? r.data.milestones : []) {
+      const result=milestoneDiscoveryPage(r.data,'events_with_milestones',{optionalMilestones:true});
+      for (const m of result.rows) {
         if (m?.id) milestones.set(String(m.id), m);
       }
-      cursor = String(r.data?.cursor || '');
+      cursor=result.cursor;
       if (!cursor) return [...milestones.values()];
+      if(seenCursors.has(cursor))throw new Error('events_with_milestones pagination_repeated_cursor');
+      seenCursors.add(cursor);
     }
     throw new Error('events_with_milestones pagination_exceeded');
   }
@@ -1061,6 +1181,10 @@ export class KalshiClient {
     if(!this.cloneIdentity?.id)throw new Error('clone_identity_required_for_live_order');
     return cloneClientOrderPrefix(this.cloneIdentity.id,ownerId,tradeId,phase);
   }
+  clientOrderIdentityPrefix(ownerId,tradeId,phase){
+    if(!this.cloneIdentity?.id)throw new Error('clone_identity_required_for_live_order');
+    return cloneClientOrderIdentityPrefix(this.cloneIdentity.id,ownerId,tradeId,phase);
+  }
   // Historical, pre-clone IDs remain stored exactly as originally submitted.
   // A legacy owner-only prefix cannot prove ownership across cloned systems;
   // never issue a new ID or adopt unknown history using that weak prefix.
@@ -1069,7 +1193,7 @@ export class KalshiClient {
     return `sag-${clean(ownerId,18)}-${clean(tradeId,10)}-${clean(phase,18)}-`;
   }
   buildClientOrderId(ownerId, tradeId, phase) {
-    return `${this.clientOrderPrefix(ownerId, tradeId, phase)}${randomUUID().slice(0, 8)}`;
+    return `${this.clientOrderIdentityPrefix(ownerId,tradeId,phase)}${randomBytes(16).toString('base64url')}`;
   }
   // Existing pre-clone orders are NEVER rewritten. A historical exit
   // prefix is allowed only when the local durable entry already has an exact
@@ -1084,6 +1208,19 @@ export class KalshiClient {
       &&String(p.clientOrderId)===String(entry.entryClientOrderId))
       return this.legacyClientOrderPrefix(entry.ownerId,entry.id,'exit');
     return modern;
+  }
+
+  // New exits can protect entries created before the issuance upgrade. Search
+  // both generations without rewriting any durable client/order identity. A
+  // pre-clone prefix is still conditional on the same exact authenticated BUY
+  // proof enforced by the legacy reader above. Prefixes discover candidates;
+  // the durable receipt owner remains authoritative over every matched order.
+  exitHistoryPrefixesForEntry(entry){
+    return Object.freeze([...new Set([
+      this.clientOrderIdentityPrefix(entry?.ownerId,entry?.id,'exit'),
+      this.clientOrderPrefix(entry?.ownerId,entry?.id,'exit'),
+      this.exitHistoryPrefixForEntry(entry),
+    ])]);
   }
 
 
@@ -1327,8 +1464,11 @@ export class KalshiClient {
   async inspectOrderHistoryByClientPrefix(ticker, clientOrderPrefix, minTsSec, { maxPages = 12 } = {}) {
     const empty=reason=>({found:false,authoritative:false,orders:[],fillCount:0,notionalCents:0,
       feePaidCents:0,averageFillPriceCents:null,reason});
-    const prefix=String(clientOrderPrefix||'');
-    if(!ticker||!prefix)return empty('broker_order_history_scope_required');
+    const requested=Array.isArray(clientOrderPrefix)?[...clientOrderPrefix]:[clientOrderPrefix];
+    if(!ticker||!requested.length||requested.length>3
+      ||requested.some(prefix=>typeof prefix!=='string'||!prefix.trim()||prefix.length>64))
+      return empty('broker_order_history_scope_required');
+    const prefixes=[...new Set(requested)];
     const deadline=performance.now()+OPS_LIMITS.requestBudgetMs;
     let history;
     try{history=await this.completeOrderHistoryForTicker(ticker,minTsSec,
@@ -1337,7 +1477,7 @@ export class KalshiClient {
     const matched=[],seenClients=new Set();
     for(const raw of history.rows){
       const cid=String(raw?.client_order_id||'');
-      if(!cid.startsWith(prefix))continue;
+      if(!prefixes.some(prefix=>cid.startsWith(prefix)))continue;
       // A retry must use its own immutable client ID. Two distinct broker
       // order IDs for that one ID are ambiguous, including across tiers.
       if(seenClients.has(cid))return empty('broker_duplicate_client_order_identity');
@@ -1635,42 +1775,123 @@ export class KalshiClient {
     }finally{this.exchangeBalanceChecks.delete(idx);}
   }
 
-  async placeOrder(args,{beforeDispatch=null,confirmDispatch=null}={}) {
+  /** Cancel only the remaining quantity of one authenticated owned BUY.
+   * V2 cancellation is a mutation, never a fill receipt. Only exact subsequent
+   * order+complete-fill readback can finalize its quantity for protection.
+   * The caller durably fences cancellation in beforeDispatch and uses readOnly
+   * after an ambiguous prior intent; this method never retries a DELETE.
+   * https://docs.kalshi.com/api-reference/orders/cancel-order-v2
+   * https://docs.kalshi.com/api-reference/orders/get-order */
+  async cancelRemainingEntryOrder({orderId,clientOrderId,ticker,exchangeIndex=-1}={},
+    {beforeDispatch=null,confirmDispatch=null,readOnly=false}={}){
+    const id=typeof orderId==='string'&&orderId.trim()===orderId&&orderId.length>0&&orderId.length<=240;
+    const claim=validateCloneOrderIntent({tag:this.cloneIdentity?.tag,bindingHash:this.cloneIdentity?.bindingHash,
+      clientOrderId,ticker});
+    const route=(exchangeIndex===null||exchangeIndex===-1||exchangeIndex==='-1')?-1:finiteExchangeIndex(exchangeIndex);
+    const identity=Object.freeze({orderId,clientOrderId,ticker,exchangeIndex:route});
+    const cancellation=(patch={})=>({version:'R44-ENTRY-REMAINDER-CANCEL-V1',identity,
+      localNoSend:false,dispatchToken:null,priorAttemptsSubmitted:0,httpStatus:0,
+      transportStartedAtMs:null,transportCompletedAtMs:null,acknowledged:false,...patch});
+    const unavailable=(reason,cancel=cancellation(),extra={})=>({ok:false,found:false,authoritative:false,
+      order:null,terminal:false,ambiguous:true,reason,cancellation:cancel,...extra});
+    if(!id||!claim.ok||route===null)return unavailable('r44_cancel_identity_or_clone_invalid',
+      cancellation({readOnly,localNoSend:!readOnly,source:'KALSHI_CANCEL_ADMISSION',phase:'IDENTITY'}));
+    if(!readOnly&&(typeof beforeDispatch!=='function'||typeof confirmDispatch!=='function'))
+      return unavailable('r44_cancel_durable_guards_required',
+        cancellation({localNoSend:true,source:'KALSHI_CANCEL_ADMISSION',phase:'DURABLE_GUARDS'}));
+    const inspect=()=>this.inspectOrderById(orderId,clientOrderId,ticker,'bid')
+      .catch(()=>({found:false,authoritative:false,order:null,reason:'r44_cancel_order_inspection_failed'}));
+    const exact=truth=>truth?.found===true&&truth.authoritative===true
+      &&truth.order?.orderId===orderId&&truth.order.clientOrderId===clientOrderId
+      &&truth.order.ambiguous!==true&&Number.isFinite(truth.order.fillCount)&&truth.order.fillCount>=0;
+    const finish=(truth,cancel,reason)=>{
+      if(!exact(truth))return unavailable(reason||truth?.reason||'r44_cancel_terminal_readback_unavailable',cancel);
+      const terminal=BROKER_TERMINAL.has(String(truth.order.status));
+      return {ok:terminal,found:true,authoritative:true,order:truth.order,terminal,ambiguous:!terminal,
+        reason:terminal?'r44_cancel_exact_terminal_readback':reason||'r44_cancel_terminal_readback_pending',cancellation:cancel};
+    };
+    const before=await inspect();
+    if(!exact(before))return unavailable(before?.reason||'r44_cancel_owned_order_unverified',
+      cancellation({readOnly,localNoSend:!readOnly,source:'KALSHI_CANCEL_ADMISSION',phase:'OWNERSHIP_READBACK'}));
+    const actualRoute=finiteExchangeIndex(before.order.exchangeIndex);
+    if(route!==-1&&actualRoute!==null&&actualRoute!==route)
+      return unavailable('r44_cancel_exchange_identity_mismatch',
+        cancellation({readOnly,localNoSend:!readOnly,source:'KALSHI_CANCEL_ADMISSION',phase:'OWNERSHIP_READBACK'}));
+    if(BROKER_TERMINAL.has(String(before.order.status)))return finish(before,cancellation({readOnly:true}));
+    if(readOnly)return finish(before,cancellation({readOnly:true}),'r44_cancel_existing_intent_readback_pending');
+    // Always include ticker for documented auto-routing. A wrong shard's 404
+    // does not prove that an order is absent or cancelled.
+    const shard=actualRoute??route;
+    const path=`/portfolio/events/orders/${encodeURIComponent(orderId)}?subaccount=0&exchange_index=${shard}&market_ticker=${encodeURIComponent(ticker)}`;
+    let raw;
+    try{raw=await this.request('DELETE',path,null,{mutation:true,maxAttempts:1,timeoutMs:12000,
+      beforeDispatch,confirmDispatch,durableGuard:true});}
+    catch{raw={ok:false,status:0,ambiguous:true,data:{error:'r44_cancel_transport_outcome_unknown'}};}
+    const local=localMutationRefusalProofs.get(raw);
+    const localNoSend=raw.notSubmitted===true&&raw.priorAttemptsSubmitted===0&&raw.status===0
+      &&raw.ambiguous!==true&&local?.transportStarted===false&&local.submissions===0;
+    const ack=raw.data;
+    const acknowledged=raw.ok===true&&ack?.order_id===orderId
+      &&(ack.client_order_id==null||ack.client_order_id===clientOrderId)&&brokerDecimal(ack.reduced_by);
+    const cancel=cancellation({localNoSend,dispatchToken:localNoSend?local.dispatchToken:null,
+      priorAttemptsSubmitted:Number.isSafeInteger(raw.priorAttemptsSubmitted)?raw.priorAttemptsSubmitted:null,
+      httpStatus:Number.isInteger(raw.status)?raw.status:0,
+      transportStartedAtMs:Number.isSafeInteger(raw.transportStartedAtMs)?raw.transportStartedAtMs:null,
+      transportCompletedAtMs:Number.isSafeInteger(raw.transportCompletedAtMs)?raw.transportCompletedAtMs:null,
+      acknowledged,...(localNoSend?{source:local.source,phase:local.phase,reason:local.reason}:{}),
+      ...(acknowledged?{reducedBy:Number(ack.reduced_by)}:{})});
+    if(localNoSend)return finish(before,cancel,'r44_cancel_local_no_send');
+    const after=await inspect();
+    if(exact(after)&&after.order.fillCount+1e-9<before.order.fillCount)
+      return unavailable('r44_cancel_fill_readback_regressed',cancel);
+    return finish(after,cancel);
+  }
+
+  async placeOrder(args,{beforeDispatch=null,confirmDispatch=null,attemptIdentity=null}={}) {
     // Deployment policy, order provenance, durable claim and final dispatch
     // controls are enforced by the enclosing runtime before transport.
+    // Snapshot the immutable attempt before any asynchronous queue boundary.
+    const identity=r44ValidAttemptIdentity(attemptIdentity)&&attemptIdentity.clientOrderId===args?.clientOrderId
+      ?Object.freeze({...attemptIdentity}):null;
     let payload;
     try{payload=this.buildOrder(args);}catch(error){
+      if(identity)return r44LocalNoSendReceipt(identity,String(error?.message||'invalid_order_arguments'),
+        {source:'KALSHI_ORDER_BUILD',phase:'ORDER_BUILD'});
       return {ok:false,notSubmitted:true,ambiguous:false,httpStatus:0,fillCount:0,
-        orderId:null,clientOrderId:args?.clientOrderId||null,
+        orderId:null,clientOrderId:args?.clientOrderId||null,priorAttemptsSubmitted:0,
         localRejectionReason:String(error?.message||'invalid_order_arguments').slice(0,160)};
     }
     const minTs = Math.floor(Date.now() / 1000) - 120;
     let r;
     try {
       r = await this.request('POST', '/portfolio/events/orders', payload, { mutation: true, timeoutMs: 12000,
-        beforeDispatch,confirmDispatch });
+        beforeDispatch,confirmDispatch,attemptIdentity:identity });
     } catch {
       r = { ok: false, status: 0, data: { error: 'network_error' } };
     }
     const invalid=r.ok?brokerReceiptError(r.data,{clientOrderId:args.clientOrderId}):null;
-    if (r.ok&&!invalid) return { ...this.resultFrom(r.data, args.clientOrderId), httpStatus: r.status, ok: true };
+    const submissionEvidence={priorAttemptsSubmitted:Number.isSafeInteger(r.priorAttemptsSubmitted)?r.priorAttemptsSubmitted:null,
+      transportStartedAtMs:Number.isSafeInteger(r.transportStartedAtMs)?r.transportStartedAtMs:null,
+      transportCompletedAtMs:Number.isSafeInteger(r.transportCompletedAtMs)?r.transportCompletedAtMs:null};
+    if (r.ok&&!invalid) return { ...this.resultFrom(r.data, args.clientOrderId), httpStatus: r.status, ok: true,...submissionEvidence };
     // Local refusal before transport is positive proof of non-submission. It
     // must not become an ambiguous broker order or start absence polling.
     if(r.notSubmitted===true)return {...this.resultFrom(r.data,args.clientOrderId),ok:false,ambiguous:false,
-      notSubmitted:true,localRejectionReason:String(r.data?.error||'dispatch_not_authorized').slice(0,160),httpStatus:r.status};
+      notSubmitted:true,localRejectionReason:String(r.data?.error||'dispatch_not_authorized').slice(0,160),httpStatus:r.status,
+      ...submissionEvidence,...(r.transportEvidence?{transportEvidence:r.transportEvidence}:{})};
     if (invalid || [0,408,409].includes(Number(r.status)) || Number(r.status)>=500) {
       // A server error or malformed success is not proof that the matching
       // engine did nothing. Look up the ORIGINAL client ID; never send again.
       const truth = await this.findOrderByClientId(args.ticker, args.clientOrderId, minTs, 6,
         args.action==='buy'?'bid':'ask').catch(()=>null);
-      if (truth) return { ...truth, httpStatus: r.status };
+      if (truth) return { ...truth, httpStatus: r.status,...submissionEvidence };
       const unverified=this.resultFrom(r.data,args.clientOrderId,true);
       return {...unverified,ok:false,ambiguous:true,httpStatus:r.status,
         orderId:invalid==='broker_order_client_id_mismatch'?null:unverified.orderId,
         fillCount:0,averageFillPriceCents:null,feePaidCents:null,
-        unverifiedFillCount:unverified.fillCount,reconciliationReason:invalid||'broker_submission_outcome_unknown'};
+        unverifiedFillCount:unverified.fillCount,reconciliationReason:invalid||'broker_submission_outcome_unknown',...submissionEvidence};
     }
-    return { ...this.resultFrom(r.data, args.clientOrderId), ok: false, httpStatus: r.status };
+    return { ...this.resultFrom(r.data, args.clientOrderId), ok: false, httpStatus: r.status,...submissionEvidence };
   }
 }
 

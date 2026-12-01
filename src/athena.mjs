@@ -1,3 +1,4 @@
+import {selectedAthenaTarget} from './r50ExecutionContract.mjs';
 import { createHash } from 'node:crypto';
 import { classifyDeterministic, profitEpisodeMetrics, profitLearningProfileKeys } from './learning.mjs';
 import { ATHENA_B2_R2_MODEL } from './athenaB2R2Model.mjs';
@@ -434,9 +435,14 @@ export function compileAthenaBrain({systemName='SAGITTARIUS',sourceRelease='',cr
     const state=r?.state&&typeof r.state==='object'?r.state:{};
     const metrics=profitEpisodeMetrics(state),identity=String(r.ticker||r.id||'');
     const finalResult=String(state.finalResult||'').toLowerCase();
-    for(const key of profitLearningProfileKeys({conceptName:r.concept_name,sourceFeeder:r.source_feeder,sport:r.sport,entryPriceCents:r.entry_price_cents})){
+    const cohort={conceptName:r.concept_name,sourceFeeder:r.source_feeder,sport:r.sport,entryPriceCents:r.entry_price_cents};
+    // R43 economic continuation metrics must not pollute historical fixed-fee
+    // cohorts. Preserve the original directional YES/NO evidence separately.
+    for(const key of profitLearningProfileKeys({...cohort,economicPolicyKey:state.economicPolicyKey||'LEGACY_UNSEPARATED'})){
       let byTicker=continuationMaps.get(key.profileKey);if(!byTicker){byTicker=new Map();continuationMaps.set(key.profileKey,byTicker);}
       const prior=byTicker.get(identity);if(!prior||num(r.updated_at_ms)>=num(prior.updatedAtMs))byTicker.set(identity,{metrics,updatedAtMs:num(r.updated_at_ms),specificity:key.specificity});
+    }
+    for(const key of profitLearningProfileKeys(cohort)){
       // Final YES/NO is a doctrine-independent directional label. It is kept
       // separate from realized P/L so exit-policy changes cannot rewrite entry intelligence.
       if(['yes','no'].includes(finalResult)){
@@ -464,7 +470,7 @@ export function compileAthenaBrain({systemName='SAGITTARIUS',sourceRelease='',cr
   const core={
     schemaVersion:ATHENA_BRAIN.schemaVersion,version:ATHENA_BRAIN.version,sourceSystemName:String(systemName),sourceRelease:String(sourceRelease),trainingCutoffMs:cutoff,
     policy:{adaptiveMode:ATHENA_BRAIN.adaptiveMode,adaptiveDecisionWeight:0,insufficientEvidencePolicy:ATHENA_BRAIN.insufficientEvidencePolicy,blockPolicy:ATHENA_BRAIN.blockPolicy,blockScoreBelow:ATHENA_BRAIN.blockScoreBelow,blockMinimumObservations:ATHENA_BRAIN.blockMinimumObservations,neutralPriorWeight:ATHENA_BRAIN.neutralPriorWeight},
-    provenance:{noLookahead:true,crashDepth:'finalized episodes used only as threshold-reached survival curves; future crash magnitude is never a candidate feature',signalSurvival:'only frozen Dragon/Golden signal snapshots stored at signal creation are used for multidimensional crash profiles',recovery:'only pre-outcome sport/entry/drop/game dimensions are used; eventual trough/rebound are excluded from keys',hunterOutcome:'final YES/NO is used only as the label for frozen concept/source/sport/entry-band cohorts',continuation:'concept/source/sport/entry-band keys only; post-entry outcome metrics are labels, not candidate features',realizedPnlExcluded:true,rawHistoryDecisionPath:false},
+    provenance:{noLookahead:true,crashDepth:'finalized episodes used only as threshold-reached survival curves; future crash magnitude is never a candidate feature',signalSurvival:'only frozen Dragon/Golden signal snapshots stored at signal creation are used for multidimensional crash profiles',recovery:'only pre-outcome sport/entry/drop/game dimensions are used; eventual trough/rebound are excluded from keys',hunterOutcome:'final YES/NO is used only as the label for frozen concept/source/sport/entry-band cohorts',continuation:'concept/source/sport/entry-band and frozen economic-policy cohorts; post-entry outcome metrics are labels, not candidate features',realizedPnlExcluded:true,rawHistoryDecisionPath:false},
     sources:{crashEpisodes:finalizedCrashes.length,uniqueCrashTickers:crashDepth.uniqueTickers,frozenCrashSignals:signalRows.length,uniqueCrashSignalEpisodes:new Set(signalRows.map(r=>`${r.source}|${r.episodeId}`)).size,recoveryObservations:recoveryRows.length,uniqueRecoveryTickers:new Set(recoveryRows.map(r=>String(r.ticker||'')).filter(Boolean)).size,profitEpisodes:(profitEpisodes||[]).filter(r=>r.tracking_complete===true||String(r.tracking_complete)==='true').length,sportProfiles:(sportProfiles||[]).length},
     profiles:{
       crashDepth:{sport:crashDepth.sport,global:crashDepth.global},
@@ -515,7 +521,8 @@ export function assessAthenaBrain(brain,candidate={}){
 
   const keys=profitLearningProfileKeys({conceptName:candidate.conceptName,sourceFeeder:candidate.sourceFeeder,sport,entryPriceCents:candidate.entryPriceCents});
   for(const k of keys){const p=brain.profiles?.hunterOutcome?.[k.profileKey];if(!p)continue;evidence.push({kind:'hunter_final_survival',probability:clamp01(p.smoothedRate),specificity:k.specificity,profileKey:k.profileKey,...p});break;}
-  for(const k of keys){const p=brain.profiles?.continuation?.[k.profileKey];if(!p)continue;evidence.push({kind:'continuation',probability:clamp01(p.qualityRate),specificity:k.specificity,profileKey:k.profileKey,totalObservations:num(p.totalObservations),continuationRate:num(p.continuationRate),collapseRate:num(p.collapseRate),oneTickPullbacks:num(p.oneTickPullbacks)});break;}
+  const continuationKeys=profitLearningProfileKeys({conceptName:candidate.conceptName,sourceFeeder:candidate.sourceFeeder,sport,entryPriceCents:candidate.entryPriceCents,economicPolicyKey:candidate.economicPolicyKey||'LEGACY_UNSEPARATED'});
+  for(const k of continuationKeys){const p=brain.profiles?.continuation?.[k.profileKey];if(!p)continue;evidence.push({kind:'continuation',probability:clamp01(p.qualityRate),specificity:k.specificity,profileKey:k.profileKey,totalObservations:num(p.totalObservations),continuationRate:num(p.continuationRate),collapseRate:num(p.collapseRate),oneTickPullbacks:num(p.oneTickPullbacks)});break;}
 
   let weighted=.5*ATHENA_BRAIN.neutralPriorWeight,totalWeight=ATHENA_BRAIN.neutralPriorWeight;
   for(const e of evidence){const w=weightFor(e);weighted+=clamp01(e.probability)*w;totalWeight+=w;e.weight=w;}
@@ -801,7 +808,7 @@ function featureFit(concept,f={},context={}){
 
 export function rankAthenaAttacks(bolt,settings={},memory=null,context={}){
   const f=bolt?.features||{},eligible=new Map((f.eligibleAttacks||[]).map(x=>[String(x.concept),x])),rows=[];
-  const target=Math.max(0.01,commandFinite(settings.infinityBreakMinNetPerOriginalContractCents,INFINITY_BREAK.defaultMinimumNetPerOriginalContractCents));
+  const defaultTarget=Math.max(0.01,commandFinite(settings.infinityBreakMinNetPerOriginalContractCents,INFINITY_BREAK.defaultMinimumNetPerOriginalContractCents));
   const maturity=Math.max(1,commandFinite(ATHENA_COMMANDER.certifiedEconomicMaturityObservations,5));
   const partialMinimum=Math.max(1,commandFinite(ATHENA_COMMANDER.partialCertifiedEconomicMinimumObservations,3));
   for(const concept of COMMAND_ATTACKS){
@@ -824,6 +831,7 @@ export function rankAthenaAttacks(bolt,settings={},memory=null,context={}){
       const attackCooldown=admission.cooldownScope==='attack'&&Array.isArray(admission.cooldownBlockedConcepts)&&admission.cooldownBlockedConcepts.includes(concept);
       if(admission.cooldownBlocked===true||attackCooldown)continue;
     }
+    const target=concept==='Athena Exclamation'?selectedAthenaTarget(settings):defaultTarget;
     const fit=featureFit(concept,f,context),legacy=memoryEvidence(memory,concept,f,target),certified=memoryEvidence(memory,concept,f,target,{certifiedOnly:true}),targetFeasibility=commandClamp(band.targetFeasibilityScore??f.targetFeasibilityScore??50);
     const liveScore=fit*0.72+targetFeasibility*0.28;
     const certifiedEvidence=commandFinite(certified?.economicEvidence,0),legacyEvidence=commandFinite(legacy?.economicEvidence,0);
@@ -862,7 +870,7 @@ export function rankAthenaAttacks(bolt,settings={},memory=null,context={}){
 }
 
 function survivalConditionedEconomics({memory,best,bolt,certificate,settings}={}){
-  const target=Math.max(0.01,commandFinite(settings?.infinityBreakMinNetPerOriginalContractCents,INFINITY_BREAK.defaultMinimumNetPerOriginalContractCents));
+  const target=best?.concept==='Athena Exclamation'?selectedAthenaTarget(settings):Math.max(0.01,commandFinite(settings?.infinityBreakMinNetPerOriginalContractCents,INFINITY_BREAK.defaultMinimumNetPerOriginalContractCents));
   const certified=memoryEvidence(memory,best?.concept,bolt?.features||{},target,{certifiedOnly:true});
   const maturity=Math.max(1,commandFinite(ATHENA_COMMANDER.certifiedEconomicMaturityObservations,5));
   const certifiedEvidence=commandFinite(certified?.economicEvidence,0);
@@ -1055,6 +1063,11 @@ export class AthenaCommander{
     const id=String(episode?.id||'');if(!id||episode?.trackingComplete!==true||this.trainedEpisodeIds.has(id))return this.memory;
     const entry=episode?.entryId&&typeof this.db?.entryById==='function'?await this.db.entryById(String(episode.entryId)).catch(()=>null):null;
     const profit=episode?.entryId&&typeof this.db?.profitEpisode==='function'?await this.db.profitEpisode(String(episode.entryId)).catch(()=>null):null;
+    // Another completion or a successful historical refresh can train this
+    // identity while the fresh native reads above yield. Recheck the current
+    // set before the synchronous memory update; keep every durable episode
+    // completion and its distinct outcome payload outside this local guard.
+    if(this.trainedEpisodeIds.has(id))return this.memory;
     const cloneProfiles=(source)=>new Map(Object.entries(source||{}).map(([k,p])=>[k,{...p,targetSamples:{...(p?.targetSamples||{})},targetHits:{...(p?.targetHits||{})}}]));
     const profiles=cloneProfiles(this.memory?.profiles),certifiedProfiles=cloneProfiles(this.memory?.certifiedProfiles);
     const sourceReleases=new Set(this.memory?.sourceReleases||[]),cohortIds=new Set(this.memory?.cohortIds||[]);
@@ -1073,7 +1086,7 @@ export class AthenaCommander{
     await this.audit('athena_c2_continuous_learning_updated',{opportunityId:id,outcomeLabel:episode.outcomeLabel,attackSelected:episode.attackSelected,profileCount:Object.keys(this.memory.profiles).length,rawTrainingRowsRetained:0,incremental:true}).catch(()=>{});return this.memory;
   }
   async decide(bolt,context={}){
-    const now=Date.now(),settings=this.getSettings(),target=Math.max(0.01,commandFinite(settings.infinityBreakMinNetPerOriginalContractCents,1));this.decisions+=1;
+    const now=Date.now(),settings=this.getSettings();let target=Math.max(0.01,commandFinite(settings.infinityBreakMinNetPerOriginalContractCents,1));this.decisions+=1;
     let decision='REJECT',reason='no_executable_attack',ranking=[],fireCommand=null;
     if(!bolt||!bolt.id){reason='bolt_required';this.reject+=1;}
     else if(now>Number(bolt.expiresAtMs||0)){decision='EXPIRED';reason='bolt_expired';this.expired+=1;}
@@ -1100,6 +1113,7 @@ export class AthenaCommander{
     }
     const best=ranking[0]||null;
     if(decision==='FIRE'&&best){
+      if(best.concept==='Athena Exclamation')target=selectedAthenaTarget(settings);
       const currentAsk=commandFinite(bolt.features?.askCents,0),chase=best.score>=85?1:0,authorizedMaxEntryCents=Math.min(best.operatorMaxEntryCents,currentAsk+chase);
       const isPlasma=best.concept==='Lightning Plasma',fieldBudgetCents=isPlasma?best.stakeCents:null,executionStakeCents=isPlasma&&Number(context?.fieldContext?.rayStakeCents)>0?Math.min(best.stakeCents,Number(context.fieldContext.rayStakeCents)):best.stakeCents;
       const economicTarget={version:'ATHENA-A3-ECONOMIC-TARGET-V4-COSMO-GREEN',authorityMode:'COSMO_GREEN_DIRECT',netPerOriginalContractCents:target,requiredTargetBidCents:best.requiredTargetBidCents,requiredGrossMoveCents:best.requiredGrossMoveCents,estimatedEntryFeePerContractCents:best.estimatedEntryFeePerContractCents,estimatedExitFeePerContractCents:best.estimatedExitFeePerContractCents,targetFeasibilityScore:best.targetFeasibilityScore,targetHitProbability:best.certifiedTargetHitProbability??best.legacyTargetHitProbability??null,breakEvenTargetHitProbability:best.breakEvenTargetHitProbability??null,expectedNetPerOriginalContractCents:best.certifiedExpectedNetPerOriginalContractCents??best.legacyExpectedNetPerOriginalContractCents??null,economicEvidence:best.certifiedEconomicEvidence??0,economicQualified:true,rankingOnlyHistory:true};

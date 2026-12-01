@@ -28,7 +28,7 @@ const families = [
   ]},
   {family:'profit',table:'sag_profit_episodes_v1',fields:[
     'id','system_name','tracking_complete','concept_name','source_feeder','sport','entry_price_cents',
-    "state->'version'","state->'maxExecutableNetCents'","state->'postExitMaxExecutableNetCents'",
+    "state->'version'","state->'economicPolicyKey'","state->'maxExecutableNetCents'","state->'postExitMaxExecutableNetCents'",
     "state->'postExitMinExecutableNetCents'","state->'terminalNetCents'","state->'actualRealizedNetCents'",
     "state->'oneTickPullbackCount'","state->'oneTickRecoveryCount'",'updated_at_ms',
   ]},

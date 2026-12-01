@@ -1,3 +1,4 @@
+import {capitalEconomicsKey} from './capitalEconomicContinuity.mjs';
 import {getHeapStatistics} from 'node:v8';
 import {PerformanceObserver,monitorEventLoopDelay} from 'node:perf_hooks';
 
@@ -61,6 +62,7 @@ export function profitLearningEntry(entry={}){
   const out={};
   for(const k of ['id','systemName','ownerId','mode','ticker','eventTicker','marketTitle','conceptName','sourceFeeder',
     'entryPriceCents','entryFeeCents','count','remainingCount','openedAtMs','closedAtMs','pnlCents','exitPriceCents','closeReason'])out[k]=entry[k];
+  out.economicPolicyKey=entry.economicPolicyKey||capitalEconomicsKey(entry);
   return out;
 }
 

@@ -17,6 +17,17 @@ export const SHADOW_SAINT_ARCHITECTURE = Object.freeze({
   authorization:'VALID_SHADOW_HARD_STOP',
 });
 
+export const ATHENA_CAPITAL_VERSION='R45-ATHENA-CAPITAL-V1';
+export function isAthenaCapitalEntry(entry){
+  return entry?.conceptName==='Athena Exclamation'&&entry.executionClass==='CAPITAL'&&entry.entryConfig?.executionClass==='CAPITAL'&&entry.entryConfig?.athenaCapital?.version===ATHENA_CAPITAL_VERSION;
+}
+// R47: a fully closed negative capital ledger row is a candidate, not proof.
+// The native recovery repository independently verifies admission and economics.
+export function isAthenaCapitalNetLossCandidate(entry){
+  return isAthenaCapitalEntry(entry)&&entry.archived!==true&&entry.status==='closed'
+    &&entry.remainingCount!=null&&Number(entry.remainingCount)===0
+    &&Number.isFinite(Number(entry.pnlCents))&&Number(entry.pnlCents)<0;
+}
 export function isShadowSaintEntry(entry){
   return entry?.executionClass===SHADOW_SAINT_ARCHITECTURE.classification
     || entry?.entryConfig?.executionClass===SHADOW_SAINT_ARCHITECTURE.classification;

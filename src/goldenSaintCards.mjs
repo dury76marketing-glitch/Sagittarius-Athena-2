@@ -6,6 +6,9 @@ export const GOLDEN_SAINTS_RECOVERY = Object.freeze(['Aquarius','Pisces']);
 export const GOLDEN_SAINTS = Object.freeze([...GOLDEN_SAINTS_REGULAR,...GOLDEN_SAINTS_RECOVERY]);
 export const GOLDEN_SAINTS_VERSION = 'R17-GOLDEN-SAINTS-1';
 export const CARD_FIELDS = Object.freeze(['enabled','linkEnabled','athenaX1Enabled','observationMinutes','stakeCents','multiply','minEntryCents','maxEntryCents','maxSpreadCents','parentEntryRiseCents','minCrashCents','minReboundCents','minUpwardTicks','auroraDamageControlPercent','minProfitNetPerOriginalContractCents']);
+const BOOLEAN_CARD_FIELDS=Object.freeze(['enabled','linkEnabled','athenaX1Enabled']);
+const NUMERIC_CARD_FIELDS=Object.freeze(CARD_FIELDS.filter(k=>!BOOLEAN_CARD_FIELDS.includes(k)));
+const CARD_FIELD_SET=new Set(CARD_FIELDS);
 const n=(s,key,fallback)=>Number.isFinite(Number(s?.[key]))?Number(s[key]):fallback;
 export function goldenSaintTemplate(settings={},name='Aries'){
   const prefix=name==='Aquarius'?'greatHorn':name==='Pisces'?'crystalWallRecovery':'crashRecoveryHunter';
@@ -35,11 +38,14 @@ export function defaultGoldenSaintCards(settings={}){
   return Object.fromEntries(GOLDEN_SAINTS.map(name=>[name,goldenSaintTemplate(settings,name)]));
 }
 export function validateGoldenSaintCard(card){
-  if(!card||typeof card!=='object'||Array.isArray(card)
-    ||CARD_FIELDS.some(k=>!Object.hasOwn(card,k))
-    ||Object.keys(card).some(k=>!CARD_FIELDS.includes(k)))return {ok:false,reason:'r17_card_fields_invalid'};
-  for(const k of ['enabled','linkEnabled','athenaX1Enabled'])if(typeof card[k]!=='boolean')return {ok:false,reason:`r17_${k}_must_be_boolean`};
-  for(const k of CARD_FIELDS.filter(x=>!['enabled','linkEnabled','athenaX1Enabled'].includes(x))){
+  if(!card||typeof card!=='object'||Array.isArray(card))return {ok:false,reason:'r17_card_fields_invalid'};
+  // The schema is fixed. Reuse only its immutable field lists; every current
+  // owner value and every own enumerable field is still inspected on every
+  // call, including in-place changes, missing fields and added fields.
+  for(const k of CARD_FIELDS)if(!Object.hasOwn(card,k))return {ok:false,reason:'r17_card_fields_invalid'};
+  for(const k of Object.keys(card))if(!CARD_FIELD_SET.has(k))return {ok:false,reason:'r17_card_fields_invalid'};
+  for(const k of BOOLEAN_CARD_FIELDS)if(typeof card[k]!=='boolean')return {ok:false,reason:`r17_${k}_must_be_boolean`};
+  for(const k of NUMERIC_CARD_FIELDS){
     if(typeof card[k]!=='number'||!Number.isFinite(card[k]))return {ok:false,reason:`r17_${k}_not_finite`};
   }
   if(!Number.isInteger(card.observationMinutes)||card.observationMinutes<0||card.observationMinutes>1000

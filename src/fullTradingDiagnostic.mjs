@@ -155,7 +155,7 @@ export function buildFullTradingDiagnostic(engine, now = Date.now(), nativeFunne
   };
   const chains={
     architecture:'R17-TWELVE-GOLDEN-SAINTS',
-    upstream:'Original scanners and Athena Exclamation preserved; a VERIFIED Athena shadow loss arms independent regular watches.',
+    upstream:'Original scanners and Athena Exclamation preserved; a verified Athena shadow or fully reconciled Athena capital net loss arms independent regular watches, regardless of close-reason label. A terminal market cannot admit a new entry.',
     regularAttacks:regular,
     recovery1:{saint:'Aquarius',parent:'ANY ONE regular capital attack with verified reconciled net loss'},
     recovery2:{saint:'Pisces',parent:'CORRESPONDING Aquarius with verified reconciled net loss'},

@@ -6,7 +6,7 @@ import { authorityHash, verifyAthenaFireCommandHash } from './authority.mjs';
 import { SHADOW_PROTOCOL, executionSettingsHashMatches, validateShadowEntryWitness,
   shadowEntryHash, shadowAdmissionId } from './shadowProtocol.mjs';
 import { athenaStarlightTriggerDecision } from './athenaStarlightTrigger.mjs';
-import { isShadowSaintEntry, starlightParentLossMayArmRecovery, calculateAuroraSnapshotFromFeeModel } from './doctrine.mjs';
+import { ATHENA_CAPITAL_VERSION, isShadowSaintEntry, starlightParentLossMayArmRecovery, calculateAuroraSnapshotFromFeeModel } from './doctrine.mjs';
 export const STARLIGHT_SHADOW_VERSION='APS2-VIRTUAL-STARLIGHT-V1';
 export const APS2_VERSION='APS2-SHADOW-STARLIGHT-V1';
 // CAPDOOR-R1: one policy shared by durable JS admission and its mirrored SQL fence.
@@ -129,6 +129,57 @@ create or replace function sag_aps2_new_entry_guard() returns trigger language p
 declare cfg jsonb; rec jsonb; stamp jsonb; parent sag_entries; w sag_starlight_recovery_v1;
  proof sag_shadow_stops_v3; maximum int;used int;quote jsonb;at_ms bigint;aurora jsonb;
 begin
+ -- R45: Athena's existing sealed admission has one additional execution
+ -- class. Native authorization is scoped to the exact transaction/entry;
+ -- a CAPITAL label or user toggle alone is NOT an insertion capability.
+ if NEW.concept_name='Athena Exclamation' and NEW.execution_class='CAPITAL'
+   and NEW.entry_config->>'executionClass'='CAPITAL' then
+   select value into cfg from sag_settings where key='runtime' for update;
+   stamp:=NEW.entry_config->'athenaCapital';
+   rec:=stamp->'sourceWitness';
+   if not coalesce(
+     current_setting('sag.r45_athena_capital_writer',true)=NEW.id||':'||(stamp->>'sourceProofHash')
+     and cfg->>'engineActive'='true' and cfg->>'athenaExclamationEnabled'='true'
+     and cfg->>'athenaExclamationRealTradeEnabled'='true'
+     and cfg->>'systemName'=NEW.system_name and cfg->>'ownerId'=NEW.owner_id
+     and cfg->>'mode'=NEW.mode and NEW.shadow_epoch=coalesce((cfg->>'resetTimestampMs')::bigint,0)
+     and stamp->>'version'='${ATHENA_CAPITAL_VERSION}' and stamp->>'entryId'=NEW.id
+     and stamp->>'sourceTradeId'=NEW.source_trade_id and stamp->>'ticker'=NEW.ticker
+     and stamp->>'eventTicker'=NEW.event_ticker and stamp->>'systemName'=NEW.system_name
+     and stamp->>'ownerId'=NEW.owner_id and stamp->>'mode'=NEW.mode
+     and stamp->>'resetEpoch'=NEW.shadow_epoch::text and stamp->>'seat'='1' and stamp->>'maximumSeats'='1'
+     and (stamp->>'sourceProofHash') ~ '^[0-9a-f]{64}$'
+     and (stamp->>'groupId') ~ '^R45:ATHENA:[0-9a-f]{64}$'
+     and ((stamp->>'sourceAdmissionId' is null and rec->>'id'=NEW.id)
+       or (stamp->>'sourceAdmissionId'=rec->>'id' and (rec->>'id') ~ '^SHADOW:[0-9a-f]{64}$'
+         and (stamp->>'attemptNo') ~ '^(0|[1-9][0-9]*)$' and NEW.id ~ '^R50:ATHENA:[0-9a-f]{64}$'))
+     and rec->>'sourceTradeId'=NEW.source_trade_id
+     and rec->>'ticker'=NEW.ticker and rec->>'eventTicker'=NEW.event_ticker
+     and rec->>'systemName'=NEW.system_name and rec->>'ownerId'=NEW.owner_id
+     and rec->>'mode'=NEW.mode and rec->>'conceptName'=NEW.concept_name
+     and rec#>>'{entryConfig,executionClass}'='SHADOW_SAINT'
+     and rec#>>'{entryConfig,shadowSaint,version}'='${SHADOW_PROTOCOL}'
+     and rec#>>'{entryConfig,shadowSaint,brokerOrderAuthority}'='false'
+     and rec#>>'{entryConfig,shadowSaint,portfolioCapitalAuthority}'='false'
+     and rec#>>'{entryConfig,finalEntryConfirmation,ok}'='true'
+     and rec#>>'{entryConfig,executionSettingsHash}'=NEW.entry_config->>'executionSettingsHash'
+     and NEW.count>0 and NEW.remaining_count=NEW.count and not NEW.archived
+     and NEW.entry_price_cents between (cfg->>'athenaExclamationMinEntryCents')::numeric and (cfg->>'athenaExclamationMaxEntryCents')::numeric
+     and NEW.entry_order_id is null and NEW.exit_order_id is null and NEW.exit_client_order_id is null
+     and NEW.shadow_revision=0 and NEW.shadow_entry_hash is null
+     and NEW.entry_config#>>'{aurora,frozen}'='true' and NEW.entry_config#>>'{aurora,ok}'='true'
+     and NEW.entry_config#>>'{aurora,mode}'=NEW.mode
+     and (NEW.entry_config#>>'{aurora,damageControlPercent}')::numeric=(cfg->>'auroraDamageControlPercent')::numeric
+     and NEW.entry_config#>>'{capitalEconomicPolicy,version}'='R43-CAPITAL-ECONOMICS-V1'
+     and ((NEW.mode='SIMULATION' and NEW.status='open' and stamp->>'dispatchState'='SIM_FUNDED'
+       and NEW.entry_client_order_id is null and NEW.entry_config#>>'{modeledEntryFill,feeAuthority}'='MODELED_NOT_BROKER')
+       or (NEW.mode='LIVE' and NEW.status='entry_pending' and stamp->>'dispatchState'='RESERVED'
+       and cfg->>'liveArmed'='true' and cfg->>'liveOwnerAuthorized'='true'
+       and nullif(NEW.entry_client_order_id,'') is not null and NEW.entry_fee_cents=0
+       and NEW.entry_config#>>'{auroraPending,exactFillRequired}'='true')),false)
+   then raise exception 'r45_athena_native_admission_required';end if;
+   return NEW;
+ end if;
  -- Capital Starlight passes the separate SC1 trigger, never APS2's virtual
  -- entry authorization. No other formerly shadow-only attack is widened.
  if NEW.concept_name='Crash Recovery Hunter' and NEW.execution_class='CAPITAL'

@@ -1,3 +1,4 @@
+import {capitalPolicyForEntry,capitalAdmissionFee} from './capitalEconomicContinuity.mjs';
 import {kalshiGeneralTakerFeeEstimateCents} from './doctrine.mjs';
 
 // Kalshi order limits and book levels are dollars with four decimal places:
@@ -24,7 +25,17 @@ export function liveRecoveryCollateralRequirement(entry) {
       ||rawFee==null||typeof rawFee==='boolean'||String(rawFee).trim()===''
       ||!Number.isFinite(fee)||fee<0)
     return {ok:false,reason:'live_recovery_collateral_evidence_invalid'};
-  const estimated=kalshiGeneralTakerFeeEstimateCents({count:quantity,priceCents:price});
+  let estimated;
+  const policy=capitalPolicyForEntry(entry);
+  if(policy){
+    const a=policy.admission;
+    if(!a||Number(a.count)!==quantity||Number(a.limitCents)!==price||!Array.isArray(a.consumedLevels))
+      return {ok:false,reason:'live_recovery_collateral_evidence_invalid'};
+    try{estimated=capitalAdmissionFee(policy,{count:quantity,limitCents:price,fillPriceCents:a.plannedVwapCents,levels:a.consumedLevels});}
+    catch{return {ok:false,reason:'live_recovery_collateral_evidence_invalid'};}
+    if(Math.abs(fee-estimated)>1e-7||Math.abs(Number(a.requiredCents)-(quantity*price+fee))>1e-7)
+      return {ok:false,reason:'live_recovery_collateral_evidence_invalid'};
+  }else estimated=kalshiGeneralTakerFeeEstimateCents({count:quantity,priceCents:price});
   if (fee+1e-9<estimated)
     return {ok:false,reason:'live_recovery_collateral_fee_underestimated'};
   const requiredCents=quantity*price+fee;

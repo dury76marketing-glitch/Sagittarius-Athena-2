@@ -7,7 +7,7 @@ import {SagittariusEngine} from './engine.mjs';
 import {startServer} from './server.mjs';
 import {ProcessSentinel} from './operationalWatchdog.mjs';
 import {isEntryAuthorizedGameClockState} from './gameClock.mjs';
-import {NATIVE_LEDGER_EVIDENCE_SQL,nativeLedgerEvidenceParameters} from './nativeLedgerEvidence.mjs';
+import {NATIVE_LEDGER_EVIDENCE_SQL,nativeLedgerEvidenceParameters,athenaRuntimeEvidence} from './nativeLedgerEvidence.mjs';
 
 assertQ17IsolatedDatabase({databaseUrl:env.databaseUrl});
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..');
@@ -48,7 +48,7 @@ function emitR35NativeLedgerProof(engine){
       }finally{if(begun)await client.query('ROLLBACK').catch(()=>{});client.release();}
     })().then(([c,e])=>{
       console.log(JSON.stringify({event:'sagittarius_r35_native_pg_attestation',atMs:Date.now(),
-        version:'R38-SCOPED-NATIVE-EVIDENCE',
+        version:'R47-ATHENA-NET-LOSS-SCOPED-NATIVE-EVIDENCE',
         scope:{systemName,ownerId:settings.ownerId,mode:settings.mode,resetEpoch:Number(settings.resetTimestampMs||0)},
         capturedScopeStillCurrent:JSON.stringify(nativeLedgerEvidenceParameters(settings))===JSON.stringify(nativeLedgerEvidenceParameters(engine.settings)),
         clockCounts:c?.rows?.[0]||{},entryCounts:e?.rows?.[0]||{},
@@ -71,16 +71,29 @@ function logNoTradeProbe(engine){
     const counted=Object.entries(trace.byStageReason||{}).sort((a,b)=>b[1]-a[1]).slice(0,18);
     const stage=engine?.r17?.stats||{};
     const cards=Object.values(settings.goldenSaints||{});
+    const account=engine?.operational?.accountStatus?.(settings);
     console.log(JSON.stringify({event:'sagittarius_r30_read_only_choke_probe',atMs:Date.now(),
       mode:settings.mode,engineActive:settings.engineActive===true,
       minGameMinutes:Number(settings.minGameMinutes||0),maxGameMinutes:Number(settings.maxGameMinutes||0),
       goldenCardsEnabled:cards.filter(x=>x?.enabled===true).length,
       goldenCardCount:cards.length,
+      goldenCardLinkParentSettings:Object.entries(settings.goldenSaints||{}).slice(0,12).map(([saint,c])=>({saint,enabled:c?.enabled===true,linkEnabled:c?.linkEnabled===true,parentEntryRiseCents:Number(c?.parentEntryRiseCents)})),
+      accountReconciliation:{liveArmed:settings.liveArmed===true,
+        healthy:engine?.health?.reconciliationOk===true,
+        proofCurrent:account?.ok===true,proofAgeMs:account?.ageMs??null,
+        lastDecisionReason:engine?.health?.lastReconciliationReason??null,
+        lastException:engine?.lastReconciliationException||null,
+        historicalDiscoveryFailure:engine?.historicalEconomicDiscoveryFailure||null,
+        historicalAttributionFailure:engine?.brokerFlatAttributionFailure||null},
+      athenaRuntime:athenaRuntimeEvidence(engine),
       goldenRuntime:{sweeps:stage.sweeps||0,armed:stage.armed||0,opened:stage.opened||0,
+        openedCountingRule:'SIM native commit only; LIVE fills reported separately by native ledger',
+        saintExitEvidenceRepairs:stage.saintExitEvidenceRepairs||0,saintExitEvidenceRefusals:stage.saintExitEvidenceRefusals||0,
         denied:stage.denied||0,executionQueued:stage.executionQueued||0,
         executionCompleted:stage.executionCompleted||0,executionErrors:stage.executionErrors||0,
         activeTickers:engine?.r17?.activeTickers?.size||0,
         decisionTraceCount:trace.totalRetained||0,topStageReasons:counted,
+        quoteAdmission:trace.quoteAdmission||null,
         clockWaitEvents:engine?.r17?.clockWaits?.size||0,
         clockRefreshRunning:engine?.r17?.clockRefreshRunning||0,
         clockProviderRefreshes:stage.clockProviderRefreshes||0,
