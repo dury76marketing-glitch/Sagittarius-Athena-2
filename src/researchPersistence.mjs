@@ -23,8 +23,11 @@ const families = [
   {family:'stop_guard',table:'sag_stop_guard_recovery_v1',fields:[
     'id','system_name','tracking_complete','trigger_stage','mode','concept_name','source_feeder',
     'sport','entry_price_cents','trigger_drop_cents','game_minutes_at_entry','crash_bucket',
-    'trigger_at_ms','recovered','recovery_at_ms','coverage_kind',
-    "state->'coverageKind'","state->'decisionEvidenceEligible'",'updated_at_ms',
+    'trigger_at_ms','recovered','recovery_at_ms','coverage_kind','original_entry_id','ticker',
+    'trigger_price_cents','original_count','tracked_count','entry_fee_cents','base_realized_pnl_cents',
+    // Validate the entire complete research state, including evidence receipts,
+    // exact basis and proof. No equal-time correction can hide from generation.
+    'state','updated_at_ms',
   ]},
   {family:'profit',table:'sag_profit_episodes_v1',fields:[
     'id','system_name','tracking_complete','concept_name','source_feeder','sport','entry_price_cents',
@@ -70,6 +73,11 @@ end $install$;
 // No evidence is deleted or rewritten. A family epoch makes TRUNCATE visible
 // even for pre-migration rows whose system has no generation row yet.
 export const RESEARCH_GENERATION_SCHEMA_SQL = `
+create table if not exists sag_stop_guard_publications_v1(
+  system_name text not null,mode text not null,policy_revision text not null,
+  source_generation text not null,summary jsonb not null,published_at_ms bigint not null,
+  primary key(system_name,mode,policy_revision)
+);
 create table if not exists sag_research_input_generations_v1(
   system_name text not null,family text not null,generation bigint not null default 0,
   primary key(system_name,family),check(family in ('recovery','stop_guard','profit')),
@@ -80,7 +88,7 @@ create table if not exists sag_research_input_epochs_v1(
   check(family in ('recovery','stop_guard','profit')),check(generation>=0)
 );
 insert into sag_research_input_epochs_v1(family,policy_version)
-  values('recovery','${RESEARCH_GENERATION_POLICY}'),('stop_guard','${RESEARCH_GENERATION_POLICY}'),('profit','${RESEARCH_GENERATION_POLICY}')
+  values('recovery','${RESEARCH_GENERATION_POLICY}'),('stop_guard','SGRL1-VERIFIED-CORPUS-A5'),('profit','${RESEARCH_GENERATION_POLICY}')
   on conflict(family) do update set policy_version=excluded.policy_version,
     generation=sag_research_input_epochs_v1.generation+1
     where sag_research_input_epochs_v1.policy_version is distinct from excluded.policy_version;

@@ -1,8 +1,8 @@
-import {capitalEconomicsKey,capitalStoredEntryFee,capitalExitFee} from './capitalEconomicContinuity.mjs';
+import {capitalEconomicsKey,capitalStoredEntryFee,capitalExitFee,capitalPolicyForEntry,capitalOrderFee,validCapitalFeePolicy,legacyR17SimFeePerContract} from './capitalEconomicContinuity.mjs';
 import {hasKnownZeroLiveEntryFee} from './executionEconomics.mjs';
 import {LatestStateWriter,deadline,profitLearningEntry} from './runtimeMemory.mjs';
 import {compactProfitLearningState,resumeDetailedProfitLearningState,PROFIT_LEARNING_STORAGE_REVISION} from './profitLearningStorage.mjs';
-import { observationOrder } from './authority.mjs';
+import { observationOrder, authorityHash } from './authority.mjs';
 import { randomUUID } from 'node:crypto';
 import { RECOVERY_MARKET_DROP_CENTS, ULTIMATE_STOP_GUARD, STOP_LOSS_WATCHDOG, STOP_GUARD_RECOVERY_LEARNING, PROFIT_LEARNING_INTELLIGENCE, PROTECTED_RUNNER_INTELLIGENCE, goldenDragonStructureQualifiedAtQuote } from './doctrine.mjs';
 import { isConfirmedGameClockState } from './gameClock.mjs';
@@ -110,7 +110,7 @@ export function stopGuardRecoveryProfileKeys({conceptName='Unknown',sourceFeeder
   const drop=stopGuardDropBucket(totalDropCents);
   const game=stopGuardGameBucket(gameMinutes);
   const crash=String(crashBucket||'UNKNOWN');
-  const key=(specificity,...parts)=>`${STOP_GUARD_RECOVERY_LEARNING.version}|${specificity}|${parts.join('|')}`;
+  const key=(specificity,...parts)=>`${STOP_GUARD_RECOVERY_LEARNING.decisionPolicyRevision}|${specificity}|${parts.join('|')}`;
   return [
     {specificity:'exact',profileKey:key('exact',concept,source,sp,entry,drop,game,crash),conceptName:concept,sourceFeeder:source==='none'?null:source,sport:sp,entryBand:entry,dropBucket:drop,gameBucket:game,crashBucket:crash},
     {specificity:'concept_source_entry_drop_game_crash',profileKey:key('concept_source_entry_drop_game_crash',concept,source,entry,drop,game,crash),conceptName:concept,sourceFeeder:source==='none'?null:source,sport:null,entryBand:entry,dropBucket:drop,gameBucket:game,crashBucket:crash},
@@ -123,33 +123,178 @@ export function stopGuardRecoveryProfileKeys({conceptName='Unknown',sourceFeeder
   ];
 }
 
+// Recovery research has its own causal authority; no financial or order
+// authorization is issued here. Never substitute processing time for evidence.
+export const SGRL_CAUSAL_REVISION='SGRL1-CAUSAL-A2';
+const evidenceNumber=v=>(typeof v==='number'||typeof v==='string'&&v.trim()!==''&&/^-?\d+(?:\.\d+)?$/.test(v))&&Number.isFinite(Number(v))?Number(v):null;
+const evidenceTime=v=>{const x=evidenceNumber(v);return Number.isSafeInteger(x)&&x>0?x:null;};
+export const SGRL_ECONOMIC_REVISION='SGRL1-EXACT-ECONOMICS-A3';
+const exactQuantity=v=>{const x=evidenceNumber(v);return x>0&&Number.isSafeInteger(Math.round(x*100))&&Math.abs(x*100-Math.round(x*100))<1e-6?x:null;};
+export function stopGuardQuantityPair(original,residual){
+  const o=exactQuantity(original),r=exactQuantity(residual);
+  return o!=null&&r!=null&&r<=o+1e-9?{originalCount:o,trackedCount:r}:null;
+}
+function recoveryBasisFromEntry(entry){
+  const q=stopGuardQuantityPair(entry.count,entry.remainingCount),price=evidenceNumber(entry.entryPriceCents),realized=evidenceNumber(entry.pnlCents),fee=evidenceNumber(entry.entryFeeCents);
+  if(!q||!(price>0&&price<100)||realized==null||fee==null||fee<0)throw Error('sgrl_entry_economics_unverified');
+  // Validate the actual entry, including funded Athena identity. A research
+  // counterfactual is NOT an entry or exit and must not relax that validator.
+  const policy=capitalPolicyForEntry(entry);
+  const legacy=legacyR17SimFeePerContract(entry);
+  const fixed=legacy??evidenceNumber(entry.entryConfig?.simFeeCents);
+  const feeModel=policy?'FROZEN_CAPITAL':fixed!=null&&fixed>=0?'FIXED_LEGACY':'UNVERIFIED';
+  if(policy)capitalStoredEntryFee(entry);
+  const trainingVerified=feeModel==='FROZEN_CAPITAL'||(feeModel==='FIXED_LEGACY'&&entry.mode==='SIMULATION'&&Math.abs(fee-fixed*q.originalCount)<1e-7);
+  const core={version:SGRL_ECONOMIC_REVISION,...q,entryPriceCents:price,totalEntryFeeCents:fee,allocatedEntryFeeCents:fee*q.trackedCount/q.originalCount,
+    baseRealizedPnlCents:realized,feeModel,capitalEconomicPolicy:policy?structuredClone(policy):null,fixedExitFeePerContractCents:feeModel==='FIXED_LEGACY'?fixed:null,trainingVerified};
+  return {...core,basisHash:authorityHash(core)};
+}
+function recoveryBasisForRow(row,state){
+  const b=state.economicBasis;
+  if(b?.version===SGRL_ECONOMIC_REVISION){
+    const {basisHash,...core}=b,q=stopGuardQuantityPair(b.originalCount,b.trackedCount);
+    if(basisHash!==authorityHash(core)||!q||!stopGuardQuantityPair(row.original_count,row.tracked_count)
+      ||q.originalCount!==Number(row.original_count)||q.trackedCount!==Number(row.tracked_count)
+      ||!(evidenceNumber(b.entryPriceCents)>0&&b.entryPriceCents<100)||evidenceNumber(b.totalEntryFeeCents)==null||b.totalEntryFeeCents<0
+      ||evidenceNumber(b.allocatedEntryFeeCents)==null||Math.abs(b.allocatedEntryFeeCents-b.totalEntryFeeCents*q.trackedCount/q.originalCount)>1e-7
+      ||evidenceNumber(row.entry_fee_cents)==null||Math.abs(b.allocatedEntryFeeCents-Number(row.entry_fee_cents))>1e-7
+      ||evidenceNumber(b.baseRealizedPnlCents)==null||b.baseRealizedPnlCents!==evidenceNumber(row.base_realized_pnl_cents)
+      ||(b.feeModel==='FROZEN_CAPITAL'?!validCapitalFeePolicy(b.capitalEconomicPolicy):b.feeModel==='FIXED_LEGACY'?evidenceNumber(b.fixedExitFeePerContractCents)==null||b.fixedExitFeePerContractCents<0:b.feeModel!=='UNVERIFIED'))throw Error('sgrl_frozen_economics_invalid');
+    return b;
+  }
+  // Old rows remain research-only. Their rounded price and historic model
+  // cannot be silently promoted to exact or certified training evidence.
+  const q=stopGuardQuantityPair(row.original_count,row.tracked_count),price=evidenceNumber(row.entry_price_cents),fee=evidenceNumber(row.entry_fee_cents),realized=evidenceNumber(row.base_realized_pnl_cents);
+  if(!q||!(price>0&&price<100)||fee==null||fee<0||realized==null)throw Error('sgrl_legacy_economics_unverified');
+  const policy=state.capitalEconomicPolicy,fixed=evidenceNumber(state.feePerContractCents);
+  if(policy&&!validCapitalFeePolicy(policy))throw Error('sgrl_legacy_fee_policy_invalid');
+  return {...q,entryPriceCents:price,allocatedEntryFeeCents:fee,baseRealizedPnlCents:realized,feeModel:policy?'FROZEN_CAPITAL':fixed!=null&&fixed>=0?'FIXED_LEGACY':'UNVERIFIED',capitalEconomicPolicy:policy||null,fixedExitFeePerContractCents:fixed,trainingVerified:false};
+}
+function recoveryNet(b,price,exec=null){
+  let fee=0;
+  if(exec){
+    const levels=exec.consumedLevels;
+    if(!Array.isArray(levels)||!levels.length||levels.some(l=>exactQuantity(l.count)==null||!(evidenceNumber(l.priceCents)>0&&l.priceCents<100)))throw Error('sgrl_executable_levels_unverified');
+    const qty=levels.reduce((n,l)=>n+Number(l.count),0),notional=levels.reduce((n,l)=>n+Number(l.count)*Number(l.priceCents),0);
+    if(Math.abs(qty-b.trackedCount)>1e-7||Math.abs(notional-price*b.trackedCount)>1e-5)throw Error('sgrl_executable_level_totals_mismatch');
+    if(b.feeModel==='FROZEN_CAPITAL')fee=capitalOrderFee(b.capitalEconomicPolicy,{side:'SELL',count:b.trackedCount,priceCents:price,levels});
+    else if(b.feeModel==='FIXED_LEGACY')fee=b.fixedExitFeePerContractCents*b.trackedCount;
+    else throw Error('sgrl_exit_fee_basis_unverified');
+  }
+  const net=b.baseRealizedPnlCents+(price-b.entryPriceCents)*b.trackedCount-b.allocatedEntryFeeCents-fee;
+  if(!Number.isFinite(net)||!Number.isFinite(fee)||fee<0)throw Error('sgrl_recovery_net_invalid');
+  return net;
+}
+const sameMarket=(q,ticker,eventTicker=null)=>Boolean(q&&typeof ticker==='string'&&ticker.length&&q.ticker===ticker&&(!eventTicker||String(q.eventTicker||q.ticker)===eventTicker));
+const finalStatuses=new Set(['settled','finalized']);
+const binaryResults=new Set(['yes','no']);
+const lower=v=>String(v||'').toLowerCase();
+function executableBookWitness(q,book,ticker,eventTicker,now){
+  const proof=book?.sgrlBookObservation;
+  const at=evidenceTime(proof?.observedAtMs),received=evidenceTime(proof?.receivedAtMs),qa=evidenceTime(q?.quoteAtMs??q?.updatedAtMs);
+  if(!sameMarket(q,ticker,eventTicker)||lower(q.status)!=='active'||q.result||q.bookInvalid===true
+    ||!book||(book.ticker!=null&&book.ticker!==ticker)||!['REST','WS'].includes(book.source)
+    ||book.sequenceValid!==true||book.invalidReason||at==null||received==null||qa==null||at>received||received>now||qa>now
+    ||(book.source==='REST'?proof.kind!=='REST_ADAPTER_RECEIPT':!['WS_EXPLICIT_EVENT','WS_ADAPTER_RECEIPT'].includes(proof.kind))
+    ||evidenceTime(book.updatedAtMs)==null||at>Number(book.updatedAtMs)
+    ||now-at>STOP_GUARD_RECOVERY_LEARNING.maximumBookAgeMs
+    ||now-qa>STOP_GUARD_RECOVERY_LEARNING.maximumBookAgeMs)return null;
+  const bid=evidenceNumber(book.yesBids?.[0]?.priceCents),noBid=evidenceNumber(book.noBids?.[0]?.priceCents);
+  const ask=noBid==null?null:100-noBid;
+  if(!(bid>0&&bid<100&&ask>0&&ask<100&&bid<=ask+1e-9)
+    ||Math.abs(bid-evidenceNumber(q.yesBid))>1e-8||Math.abs(ask-evidenceNumber(q.yesAsk))>1e-8
+    ||evidenceNumber(q.yesBid)==null||evidenceNumber(q.yesAsk)==null)return null;
+  return {version:SGRL_CAUSAL_REVISION,ticker,eventTicker:String(q.eventTicker||ticker),source:book.source,
+    bookAtMs:at,receivedAtMs:received,timeKind:proof.kind,quoteAtMs:qa,bidCents:bid,askCents:ask,sequence:book.seq??null,stream:book.sid??null};
+}
+function terminalRecoveryWitness(q,ticker,eventTicker,triggerAt,now){
+  if(!sameMarket(q,ticker,eventTicker))return null;
+  const f=q.lifecycleObservation,status=lower(q.status),result=lower(q.result);
+  const eventAt=evidenceTime(f?.eventAtMs),receivedAt=evidenceTime(f?.observedAtMs);
+  if(!finalStatuses.has(status)||!binaryResults.has(result)||f?.version!=='R50-MARKET-FINALITY-V1'
+    ||!['REST','WS'].includes(f.source)||f.ticker!==ticker||f.eventTicker!==String(q.eventTicker||ticker)
+    ||f.status!==status||f.result!==result||eventAt==null||receivedAt==null
+    ||eventAt!==evidenceTime(q.lifecycleObservedAtMs)||eventAt<triggerAt||eventAt>receivedAt||receivedAt>now
+    ||(f.source==='WS'?f.researchTimeKind!=='WS_EXPLICIT_EVENT'
+      :f.researchTimeKind!=='REST_OBSERVED_FINALITY'||evidenceTime(f.requestedAtMs)==null||Number(f.requestedAtMs)<triggerAt||Number(f.requestedAtMs)>eventAt||eventAt!==receivedAt))return null;
+  return {version:f.version,source:f.source,ticker:f.ticker,eventTicker:f.eventTicker,status,result,eventAtMs:eventAt,observedAtMs:receivedAt,researchTimeKind:f.researchTimeKind,requestedAtMs:f.requestedAtMs??null};
+}
+// Freeze only the entry fields consumed by recovery research, not its entire
+// mutable guard/position object. Persist this small snapshot on failed writes.
+export function captureStopGuardLearningTrigger(entry,params,q,book){
+  const at=evidenceTime(params?.atMs),ticker=String(entry?.ticker||''),eventTicker=String(entry?.eventTicker||ticker);
+  const witness=at==null?null:executableBookWitness(q,book,ticker,eventTicker,at);
+  const e={};for(const k of ['id','ticker','eventTicker','mode','conceptName','sourceFeeder','marketTitle','gameStartTimeMs','openedAtMs','count','remainingCount','entryPriceCents','currentPriceCents','entryFeeCents','pnlCents','executionClass','economicPolicyKey','entryOrderId','entryClientOrderId'])if(entry?.[k]!==undefined)e[k]=structuredClone(entry[k]);
+  // These are the frozen inputs used by the existing fee/identity validator.
+  const c=entry?.entryConfig||{};e.entryConfig={};for(const k of ['executionClass','capitalEconomicPolicy','aurora','simFeeCents','gameClockAuthority','athenaCapital','athenaCapitalVersion','entryFillProof','goldenSaintR17'])if(c[k]!==undefined)e.entryConfig[k]=structuredClone(c[k]);
+  const coverage=witness&&params?.coverageKind==='causal_from_trigger'?'causal_from_trigger':'partial_from_upgrade';
+  const crash=params?.crash||{};
+  const options={triggerStage:params?.triggerStage,triggerPriceCents:params?.triggerPriceCents,triggerLossCents:params?.triggerLossCents,dangerLineCents:params?.dangerLineCents,
+    crash:{phase:String(crash.phase||'UNKNOWN'),lowerLowCount:n(crash.lowerLowCount),reboundCents:n(crash.reboundCents),upwardTicks:n(crash.upwardTicks)},
+    atMs:at,coverageKind:coverage,triggerWitness:witness};
+  return {version:SGRL_CAUSAL_REVISION,entry:e,options};
+}
+function validTriggerWitness(w,entry,at){
+  const t=evidenceTime(w?.bookAtMs),q=evidenceTime(w?.quoteAtMs),b=evidenceNumber(w?.bidCents),a=evidenceNumber(w?.askCents);
+  return w?.version===SGRL_CAUSAL_REVISION&&w.ticker===entry.ticker&&w.eventTicker===String(entry.eventTicker||entry.ticker)
+    &&['REST','WS'].includes(w.source)&&t!=null&&q!=null&&t<=at&&q<=at
+    &&evidenceTime(w.receivedAtMs)!=null&&t<=w.receivedAtMs&&w.receivedAtMs<=at
+    &&(w.source==='REST'?w.timeKind==='REST_ADAPTER_RECEIPT':['WS_EXPLICIT_EVENT','WS_ADAPTER_RECEIPT'].includes(w.timeKind))
+    &&at-t<=STOP_GUARD_RECOVERY_LEARNING.maximumBookAgeMs&&at-q<=STOP_GUARD_RECOVERY_LEARNING.maximumBookAgeMs
+    &&b>0&&a<100&&a>=b;
+}
 export function advanceStopGuardRecoveryState(priorState={}, episode={}, observation={}, now=Date.now()){
   const state=priorState&&priorState.version===STOP_GUARD_RECOVERY_LEARNING.version
     ? structuredClone(priorState)
-    : {version:STOP_GUARD_RECOVERY_LEARNING.version,createdAtMs:n(episode.triggerAtMs,now),lastObservedAtMs:0,lastExecutableBidCents:null,lastExecutableNetCents:null,maxExecutableBidCents:null,maxExecutableNetCents:null,minExecutableBidCents:null,firstPositiveAtMs:null,positiveConfirmations:0,recoveryPriceCents:null,recoveryNetCents:null,recovered:false,recoveryAtMs:null,trackingComplete:false,completionReason:null,finalResult:null,samples:0};
+    : {version:STOP_GUARD_RECOVERY_LEARNING.version,createdAtMs:episode.triggerAtMs,lastObservedAtMs:0,lastExecutableBidCents:null,lastExecutableNetCents:null,maxExecutableBidCents:null,maxExecutableNetCents:null,minExecutableBidCents:null,firstPositiveAtMs:null,positiveConfirmations:0,recoveryPriceCents:null,recoveryNetCents:null,recovered:false,recoveryAtMs:null,trackingComplete:false,completionReason:null,finalResult:null,samples:0};
   if(state.trackingComplete)return state;
-  const observedAt=Math.max(1,n(observation.observedAtMs,now));
-  if(observedAt<=n(state.lastObservedAtMs))return state;
-  if(observation.final!==true&&(!observation.fullExecutable||!Number.isFinite(Number(observation.executableBidCents))||!Number.isFinite(Number(observation.executableNetCents))))return state;
-  state.lastObservedAtMs=observedAt;
+  const trigger=evidenceTime(episode.triggerAtMs),observedAt=evidenceTime(observation.observedAtMs),clock=evidenceTime(now);
+  // Explicit timestamps only. Terminal evidence is a stronger observation
+  // than the last executable book at the same millisecond. It must still
+  // pass all independent finality/identity checks below. Never count the
+  // same book twice or let an older terminal roll back a newer observation.
+  const previousAt=n(state.lastObservedAtMs);
+  const sameTimeTerminal=observation.final===true&&observedAt===previousAt
+    &&state.lastEvidenceReceipt?.version===SGRL_CAUSAL_REVISION
+    &&state.lastEvidenceReceipt.ticker===episode.ticker&&state.lastEvidenceReceipt.eventTicker===episode.eventTicker
+    &&evidenceTime(state.lastEvidenceReceipt.bookAtMs)===previousAt;
+  if(typeof episode.ticker!=='string'||!episode.ticker||typeof episode.eventTicker!=='string'||!episode.eventTicker||trigger==null||observedAt==null||clock==null||observedAt<trigger||observedAt>clock||trigger>clock
+    ||observedAt<previousAt||(observedAt===previousAt&&!sameTimeTerminal))return state;
+  const count=evidenceNumber(episode.originalCount);
+  if(!(count>0))return state;
+  const witness=observation.witness;
   if(observation.final===true){
-    const net=n(observation.settlementNetCents,Number.NEGATIVE_INFINITY);
-    const count=Math.max(1,n(episode.originalCount,1));
-    const qualified=Number.isFinite(net)&&net/count+1e-12>=STOP_GUARD_RECOVERY_LEARNING.minimumNetPerOriginalContractCents;
-    state.finalResult=String(observation.finalResult||'').toLowerCase()||null;
-    state.recovered=qualified;
-    state.recoveryAtMs=qualified?observedAt:null;
-    state.recoveryPriceCents=qualified?n(observation.settlementPriceCents):null;
-    state.recoveryNetCents=qualified?net:null;
-    state.trackingComplete=true;
+    const result=lower(observation.finalResult),price=evidenceNumber(observation.settlementPriceCents),net=evidenceNumber(observation.settlementNetCents);
+    if(!binaryResults.has(result)||price!==(result==='yes'?100:0)||net==null
+      ||witness?.version!=='R50-MARKET-FINALITY-V1'||!['REST','WS'].includes(witness.source)
+      ||witness.ticker!==episode.ticker||witness.eventTicker!==episode.eventTicker||!finalStatuses.has(witness.status)||witness.result!==result
+      ||evidenceTime(witness.eventAtMs)!==observedAt||evidenceTime(witness.observedAtMs)==null
+      ||witness.observedAtMs<observedAt||witness.observedAtMs>clock
+      ||(witness.source==='WS'?witness.researchTimeKind!=='WS_EXPLICIT_EVENT'
+        :witness.researchTimeKind!=='REST_OBSERVED_FINALITY'||evidenceTime(witness.requestedAtMs)==null||witness.requestedAtMs<trigger||witness.requestedAtMs>observedAt||witness.observedAtMs!==observedAt))return state;
+    state.lastObservedAtMs=observedAt;state.lastEvidenceReceipt=structuredClone(witness);delete state.researchError;
+    const qualified=net/count+1e-12>=STOP_GUARD_RECOVERY_LEARNING.minimumNetPerOriginalContractCents;
+    state.finalResult=result;state.recovered=qualified;state.recoveryAtMs=qualified?observedAt:null;
+    state.recoveryPriceCents=qualified?price:null;state.recoveryNetCents=qualified?net:null;
+    state.trackingComplete=true;state.completedAtMs=clock;
     state.completionReason=qualified?'settlement_economic_recovery':'market_final_without_economic_recovery';
+    state.decisionEvidenceEligible=state.causalEvidenceRevision===SGRL_CAUSAL_REVISION&&state.causalTrainingCandidate===true;
     return state;
   }
-  const bid=n(observation.executableBidCents),net=n(observation.executableNetCents);
-  const count=Math.max(1,n(episode.originalCount,1));
-  state.samples=n(state.samples)+1;
-  state.lastExecutableBidCents=bid;
-  state.lastExecutableNetCents=net;
+  const bid=evidenceNumber(observation.executableBidCents),net=evidenceNumber(observation.executableNetCents);
+  if(observation.fullExecutable!==true||!(bid>0&&bid<100)||net==null
+    ||clock-observedAt>STOP_GUARD_RECOVERY_LEARNING.maximumBookAgeMs
+    ||witness?.version!==SGRL_CAUSAL_REVISION||witness.ticker!==episode.ticker||witness.eventTicker!==episode.eventTicker
+    ||!['REST','WS'].includes(witness.source)||evidenceTime(witness.bookAtMs)!==observedAt
+    ||evidenceTime(witness.receivedAtMs)==null||witness.receivedAtMs<observedAt||witness.receivedAtMs>clock
+    ||(witness.source==='REST'?witness.timeKind!=='REST_ADAPTER_RECEIPT':!['WS_EXPLICIT_EVENT','WS_ADAPTER_RECEIPT'].includes(witness.timeKind))
+    ||evidenceTime(witness.quoteAtMs)==null||witness.quoteAtMs>clock||clock-witness.quoteAtMs>STOP_GUARD_RECOVERY_LEARNING.maximumBookAgeMs)return state;
+  // A pre-upgrade positive streak or a streak interrupted by a research error
+  // may not be joined to a new causal observation to manufacture recovery.
+  if(state.researchError||state.lastEvidenceReceipt?.version!==SGRL_CAUSAL_REVISION
+    ||!(evidenceTime(state.firstPositiveAtMs)>=trigger)){state.firstPositiveAtMs=null;state.positiveConfirmations=0;}
+  delete state.researchError;state.lastObservedAtMs=observedAt;state.lastEvidenceReceipt=structuredClone(witness);
+  state.samples=n(state.samples)+1;state.lastExecutableBidCents=bid;state.lastExecutableNetCents=net;
   state.maxExecutableBidCents=state.maxExecutableBidCents==null?bid:Math.max(n(state.maxExecutableBidCents),bid);
   state.minExecutableBidCents=state.minExecutableBidCents==null?bid:Math.min(n(state.minExecutableBidCents),bid);
   state.maxExecutableNetCents=state.maxExecutableNetCents==null?net:Math.max(n(state.maxExecutableNetCents),net);
@@ -157,13 +302,137 @@ export function advanceStopGuardRecoveryState(priorState={}, episode={}, observa
   if(!positive){state.firstPositiveAtMs=null;state.positiveConfirmations=0;return state;}
   if(!n(state.firstPositiveAtMs)){state.firstPositiveAtMs=observedAt;state.positiveConfirmations=1;}
   else state.positiveConfirmations=n(state.positiveConfirmations)+1;
-  const durable=n(state.positiveConfirmations)>=STOP_GUARD_RECOVERY_LEARNING.minimumPositiveConfirmations
-    && observedAt-n(state.firstPositiveAtMs)>=STOP_GUARD_RECOVERY_LEARNING.minimumPositiveDurationMs;
-  if(durable){
+  if(n(state.positiveConfirmations)>=STOP_GUARD_RECOVERY_LEARNING.minimumPositiveConfirmations
+    && observedAt-n(state.firstPositiveAtMs)>=STOP_GUARD_RECOVERY_LEARNING.minimumPositiveDurationMs){
     state.recovered=true;state.recoveryAtMs=observedAt;state.recoveryPriceCents=bid;state.recoveryNetCents=net;
-    state.trackingComplete=true;state.completionReason='durable_full_executable_fee_adjusted_recovery';
+    state.trackingComplete=true;state.completedAtMs=clock;state.completionReason='durable_full_executable_fee_adjusted_recovery';
+    state.decisionEvidenceEligible=state.causalEvidenceRevision===SGRL_CAUSAL_REVISION&&state.causalTrainingCandidate===true;
   }
   return state;
+}
+
+// A5: a historical eligibility flag is only a candidate, not decision
+// authority. Recompute settlement economics from exact durable receipts;
+// executable recovery needs both actual positive book receipts and depth.
+// This validator has no broker authority and never rewrites historical rows.
+function stopGuardBookSample(observation,basis,processedAtMs){
+  if(!basis?.basisHash||!Array.isArray(observation?.consumedLevels)||!observation.consumedLevels.length
+    ||observation.consumedLevels.length>4096)return null;
+  return {observedAtMs:observation.observedAtMs,processedAtMs,priceCents:observation.executableBidCents,
+    netCents:observation.executableNetCents,witness:structuredClone(observation.witness),
+    levels:observation.consumedLevels.map(l=>({priceCents:Number(l.priceCents),count:Number(l.count)}))};
+}
+const closeEvidence=(a,b,tol=1e-7)=>evidenceNumber(a)!=null&&evidenceNumber(b)!=null&&Math.abs(Number(a)-Number(b))<=tol;
+const sameEvidence=(a,b)=>authorityHash(a)===authorityHash(b);
+export function verifyStopGuardDecisionEpisode(row,systemName,cutoff=Date.now()){
+  const reject=reason=>({eligible:false,reason});
+  try{
+    const state=row?.state,stage=row?.trigger_stage,trigger=evidenceTime(row?.trigger_at_ms),complete=evidenceTime(state?.completedAtMs),
+      updated=evidenceTime(row?.updated_at_ms),last=evidenceTime(state?.lastObservedAtMs),clock=evidenceTime(cutoff);
+    if(row?.system_name!==systemName||row.mode!==STOP_GUARD_RECOVERY_LEARNING.decisionEvidenceMode
+      ||!['SLW1','USG1'].includes(stage)||typeof row.original_entry_id!=='string'||!row.original_entry_id
+      ||row.id!==`${STOP_GUARD_RECOVERY_LEARNING.version}:${stage}:${row.original_entry_id}`
+      ||typeof row.ticker!=='string'||!row.ticker||typeof state?.eventTicker!=='string'||!state.eventTicker
+      ||row.coverage_kind!=='causal_from_trigger'||state.coverageKind!=='causal_from_trigger'
+      ||row.tracking_complete!==true||state.trackingComplete!==true||state.version!==STOP_GUARD_RECOVERY_LEARNING.version
+      ||state.causalEvidenceRevision!==SGRL_CAUSAL_REVISION||state.causalTrainingCandidate!==true||state.decisionEvidenceEligible!==true
+      ||state.researchError!=null)return reject('uncertified_scope_or_coverage');
+    if(trigger==null||complete==null||updated==null||last==null||clock==null||last<trigger||complete<last||updated<complete||complete>clock
+      ||evidenceTime(state.createdAtMs)!==trigger)return reject('causal_time_invalid');
+    if(!validTriggerWitness(state.triggerWitness,{ticker:row.ticker,eventTicker:state.eventTicker},trigger))return reject('trigger_receipt_unverified');
+    const basis=recoveryBasisForRow(row,state),triggerPrice=evidenceNumber(state.exactTriggerPriceCents),drop=evidenceNumber(state.exactTriggerDropCents);
+    if(basis.version!==SGRL_ECONOMIC_REVISION||basis.trainingVerified!==true||!(triggerPrice>0&&triggerPrice<100)
+      ||triggerPrice>Number(state.triggerWitness.bidCents)+1e-7
+      ||Math.round(basis.entryPriceCents)!==Number(row.entry_price_cents)||Math.round(triggerPrice)!==Number(row.trigger_price_cents)
+      ||drop==null||!closeEvidence(drop,Math.max(0,basis.entryPriceCents-triggerPrice))||Math.round(drop)!==Number(row.trigger_drop_cents)
+      ||(basis.feeModel==='FIXED_LEGACY'&&!closeEvidence(basis.totalEntryFeeCents,basis.fixedExitFeePerContractCents*basis.originalCount)))return reject('exact_basis_unverified');
+    if(typeof row.recovered!=='boolean'||row.recovered!==state.recovered
+      ||(row.recovered?evidenceTime(row.recovery_at_ms)!==last||evidenceTime(state.recoveryAtMs)!==last:row.recovery_at_ms!=null||state.recoveryAtMs!=null))return reject('outcome_columns_disagree');
+    const ep={ticker:row.ticker,eventTicker:state.eventTicker,originalCount:basis.originalCount,trackedCount:basis.trackedCount,triggerAtMs:trigger};
+    const seed={version:STOP_GUARD_RECOVERY_LEARNING.version,causalEvidenceRevision:SGRL_CAUSAL_REVISION,causalTrainingCandidate:true};
+    let replay,kind;
+    if(['settlement_economic_recovery','market_final_without_economic_recovery'].includes(state.completionReason)){
+      // A3/A4 terminal receipts already contain enough causal and exact fee
+      // evidence for a fresh validation; do not throw away those proven rows.
+      const witness=state.lastEvidenceReceipt,result=witness?.result;
+      if(!binaryResults.has(result)||result!==state.finalResult)return reject('terminal_result_unverified');
+      const payout=result==='yes'?100:0;
+      replay=advanceStopGuardRecoveryState(seed,ep,{observedAtMs:last,final:true,finalResult:result,settlementPriceCents:payout,
+        settlementNetCents:recoveryNet(basis,payout),witness},complete);
+      kind='verified_terminal_receipt';
+    }else if(state.completionReason==='durable_full_executable_fee_adjusted_recovery'){
+      const proof=state.recoveryDecisionProof;
+      if(!proof||proof.version!==STOP_GUARD_RECOVERY_LEARNING.decisionPolicyRevision)return reject('positive_depth_receipts_not_retained');
+      const {proofHash,...body}=proof;
+      if(proofHash!==authorityHash(body)||proof.systemName!==systemName||proof.episodeId!==row.id||proof.originalEntryId!==row.original_entry_id
+        ||proof.triggerStage!==stage||proof.mode!==row.mode||proof.ticker!==row.ticker||proof.eventTicker!==state.eventTicker
+        ||proof.triggerAtMs!==trigger||proof.basisHash!==basis.basisHash)return reject('positive_proof_scope_mismatch');
+      const first=proof.first,end=proof.last;
+      if(!first||!end||evidenceTime(first.observedAtMs)!==evidenceTime(state.firstPositiveAtMs)
+        ||evidenceTime(end.observedAtMs)!==last||!(last>Number(first.observedAtMs))||!sameEvidence(end.witness,state.lastEvidenceReceipt)
+        ||!sameEvidence(first,state.positiveEvidenceStart))return reject('positive_proof_sequence_invalid');
+      replay=seed;
+      for(const sample of [first,end]){
+        const at=evidenceTime(sample.observedAtMs),processed=evidenceTime(sample.processedAtMs),price=evidenceNumber(sample.priceCents);
+        if(at==null||processed==null||processed>complete||at>processed||!(price>0&&price<100)||
+          !(price<=evidenceNumber(sample.witness?.bidCents)+1e-7)||!validTriggerWitness(sample.witness,{ticker:row.ticker,eventTicker:state.eventTicker},processed)||!Array.isArray(sample.levels)||sample.levels.length>4096||
+          sample.levels.some(l=>Number(l.priceCents)>Number(sample.witness?.bidCents)+1e-7))return reject('positive_sample_invalid');
+        const net=recoveryNet(basis,price,{consumedLevels:sample.levels});
+        if(!closeEvidence(net,sample.netCents)||net/basis.originalCount+1e-12<STOP_GUARD_RECOVERY_LEARNING.minimumNetPerOriginalContractCents)return reject('positive_sample_economics_invalid');
+        replay=advanceStopGuardRecoveryState(replay,ep,{observedAtMs:at,fullExecutable:true,executableBidCents:price,executableNetCents:net,witness:sample.witness},processed);
+      }
+      if(replay.completedAtMs!==complete)return reject('positive_completion_time_mismatch');
+      kind='verified_executable_receipts';
+    }else return reject('outcome_censored_or_unverified');
+    if(replay.trackingComplete!==true||replay.decisionEvidenceEligible!==true||replay.recovered!==row.recovered
+      ||replay.lastObservedAtMs!==last||replay.completionReason!==state.completionReason
+      ||(row.recovered&&(!closeEvidence(replay.recoveryNetCents,state.recoveryNetCents)||!closeEvidence(replay.recoveryPriceCents,state.recoveryPriceCents))))return reject('outcome_replay_mismatch');
+    return {eligible:true,kind,proofHash:authorityHash({id:row.id,systemName,stage,trigger,complete,last,kind,basisHash:basis.basisHash,
+      witness:state.lastEvidenceReceipt,proof:state.recoveryDecisionProof??null,outcome:row.recovered})};
+  }catch{return reject('durable_evidence_invalid');}
+}
+
+// Validate before consuming the bounded training sample. Pages are ordered by
+// native immutable read-snapshot (updated_at_ms DESC, id ASC). We never
+// silently treat a truncated page of invalid rows as an empty valid corpus.
+export async function compileStopGuardDecisionCorpus(systemName,readPage,cutoff=Date.now()){
+  const max=STOP_GUARD_RECOVERY_LEARNING.maximumEpisodes,pageSize=256;
+  const accepted=[],excluded={},counts={terminal:0,executable:0};let cursor=null,scanned=0,exhausted=false;
+  while(accepted.length<max){
+    const page=await readPage({cursor,limit:pageSize});
+    if(!Array.isArray(page)||page.length>pageSize)throw Error('sgrl_corpus_page_invalid');
+    if(!page.length){exhausted=true;break;}
+    for(const row of page){
+      const at=evidenceTime(row?.updated_at_ms),id=row?.id;
+      if(at==null||typeof id!=='string'||!id||(cursor&&(at>cursor.updatedAtMs||(at===cursor.updatedAtMs&&id<=cursor.id))))throw Error('sgrl_corpus_cursor_not_advancing');
+      cursor={updatedAtMs:at,id};scanned++;
+      const proof=verifyStopGuardDecisionEpisode(row,systemName,cutoff);
+      if(!proof.eligible){excluded[proof.reason]=(excluded[proof.reason]||0)+1;continue;}
+      accepted.push({row,proof});counts[proof.kind==='verified_terminal_receipt'?'terminal':'executable']++;
+      if(accepted.length===max)break;
+    }
+    if(accepted.length===max)break;
+    if(page.length<pageSize){exhausted=true;break;}
+  }
+  let profileCount=0;const byStage={};
+  for(const stage of ['SLW1','USG1']){
+    const buckets=new Map();
+    for(const {row} of accepted){
+      if(row.trigger_stage!==stage)continue;
+      const keys=stopGuardRecoveryProfileKeys({conceptName:row.concept_name,sourceFeeder:row.source_feeder,sport:row.sport,
+        entryPriceCents:row.state.economicBasis.entryPriceCents,totalDropCents:row.state.exactTriggerDropCents,
+        gameMinutes:n(row.game_minutes_at_entry),crashBucket:row.crash_bucket});
+      for(const key of keys){let b=buckets.get(key.profileKey);if(!b){b={meta:key,total:0,recovered:0,duration:0};buckets.set(key.profileKey,b);}
+        b.total++;if(row.recovered){b.recovered++;b.duration+=Number(row.recovery_at_ms)-Number(row.trigger_at_ms);}}
+    }
+    byStage[stage]=[...buckets.values()].map(({meta,total,recovered,duration})=>({...meta,totalObservations:total,recoveredCount:recovered,
+      avgTimeToRecoverMs:recovered?Math.round(duration/recovered):0,confidenceLevel:total>=30?'high':total>=STOP_GUARD_RECOVERY_LEARNING.minimumProfileObservations?'medium':'low',updatedAtMs:cutoff}));
+    profileCount+=byStage[stage].length;
+  }
+  const summary={profiles:profileCount,observations:accepted.length,recovered:accepted.filter(x=>x.row.recovered).length,
+    scanned,excluded,verifiedTerminal:counts.terminal,verifiedExecutable:counts.executable,exhausted,cutoffMs:cutoff,
+    corpusHash:authorityHash(accepted.map(x=>[x.row.id,x.proof.proofHash])),policyRevision:STOP_GUARD_RECOVERY_LEARNING.decisionPolicyRevision};
+  return {byStage,summary};
 }
 
 function aggregateStopGuardRows(rows = []) {
@@ -763,6 +1032,7 @@ export class LearningEngine {
     // each persisted wound row so concurrent telemetry passes can never race a
     // durability confirmation or overwrite a newer SGRL1 state.
     this.stopGuardRecoveryTrackingLocks = new Set();
+    this.stopGuardResearchRetryAfter = new Map();
   }
 
   async init() {
@@ -1277,93 +1547,163 @@ export class LearningEngine {
     }
   }
 
-  async beginStopGuardRecoveryEpisode(entry,{triggerStage='SLW1',triggerPriceCents=0,triggerLossCents=0,dangerLineCents=0,crash=null,coverageKind='causal_from_trigger',atMs=Date.now()}={}){
+  async beginStopGuardRecoveryEpisode(entry,{triggerStage='SLW1',triggerPriceCents=0,triggerLossCents=0,dangerLineCents=0,crash=null,coverageKind='causal_from_trigger',atMs=Date.now(),triggerWitness=null}={}){
     if(typeof this.db?.createStopGuardRecoveryEpisode!=='function'||!entry?.id)return null;
     const stage=String(triggerStage||'SLW1').toUpperCase();
     if(!['SLW1','USG1'].includes(stage))return null;
-    const coverage=coverageKind==='partial_from_upgrade'?'partial_from_upgrade':'causal_from_trigger';
+    const triggerAt=evidenceTime(atMs);
+    if(triggerAt==null||triggerAt>Date.now()||!['SIMULATION','LIVE'].includes(entry.mode)||!entry.ticker)return null;
+    const coverage=coverageKind==='causal_from_trigger'&&evidenceTime(entry.openedAtMs)!=null&&Number(entry.openedAtMs)<=triggerAt&&validTriggerWitness(triggerWitness,entry,triggerAt)?'causal_from_trigger':'partial_from_upgrade';
     const profile=await this.classify(entry.ticker,entry.marketTitle||'');
     const clock=entry?.entryConfig?.gameClockAuthority;
     const clockStart=isConfirmedGameClockState(clock,entry.eventTicker||entry.ticker)?n(clock?.startTimeMs):n(entry.gameStartTimeMs);
     const gameMinutesAtEntry=clockStart>0&&n(entry.openedAtMs)>=clockStart?Math.max(0,Math.floor((n(entry.openedAtMs)-clockStart)/60000)):0;
     const crashState=crash&&typeof crash==='object'?crash:(this.crashState(entry.ticker)||{});
-    const originalCount=Math.max(1,n(entry.count));
-    const trackedCount=Math.max(1,n(entry.remainingCount,originalCount));
-    const feePerContract=n(entry?.entryConfig?.simFeeCents,2);
-    const totalEntryFee=capitalStoredEntryFee(entry)??(n(entry.entryFeeCents)>0||hasKnownZeroLiveEntryFee(entry)?n(entry.entryFeeCents):feePerContract*originalCount);
-    const allocatedEntryFee=totalEntryFee*(trackedCount/originalCount);
-    const baseRealizedPnlCents=n(entry.pnlCents);
+    const economicBasis=recoveryBasisFromEntry(entry);
+    const {originalCount,trackedCount,allocatedEntryFeeCents:allocatedEntryFee,baseRealizedPnlCents}=economicBasis;
+    const feePerContract=economicBasis.fixedExitFeePerContractCents;
     const trigger=n(triggerPriceCents,n(entry.currentPriceCents));
     const episode={
       id:`${STOP_GUARD_RECOVERY_LEARNING.version}:${stage}:${entry.id}`,systemName:this.systemName,originalEntryId:String(entry.id),triggerStage:stage,
       ticker:String(entry.ticker||''),mode:String(entry.mode||'SIMULATION'),conceptName:String(entry.conceptName||'Unknown'),sourceFeeder:entry.sourceFeeder||null,
-      sport:String(profile?.detected_sport_name||'Unknown'),entryPriceCents:n(entry.entryPriceCents),triggerPriceCents:trigger,
+      sport:String(profile?.detected_sport_name||'Unknown'),entryPriceCents:economicBasis.entryPriceCents,triggerPriceCents:trigger,
       triggerDropCents:Math.max(0,n(entry.entryPriceCents)-trigger),triggerLossCents:Math.max(0,n(triggerLossCents)),dangerLineCents:Math.max(0,n(dangerLineCents)),
       gameMinutesAtEntry,crashBucket:stopGuardCrashBucket(crashState),originalCount,trackedCount,entryFeeCents:allocatedEntryFee,baseRealizedPnlCents,triggerAtMs:n(atMs,Date.now()),
       trackingComplete:false,recovered:false,recoveryAtMs:null,coverageKind:coverage,
-      state:{version:STOP_GUARD_RECOVERY_LEARNING.version,feePerContractCents:feePerContract,economicPolicyKey:entry.economicPolicyKey||capitalEconomicsKey(entry),capitalEconomicPolicy:entry.entryConfig?.capitalEconomicPolicy||null,coverageKind:coverage,decisionEvidenceEligible:String(entry.mode||'SIMULATION')===STOP_GUARD_RECOVERY_LEARNING.decisionEvidenceMode&&coverage==='causal_from_trigger',crashAtTrigger:{phase:String(crashState?.phase||'UNKNOWN'),lowerLowCount:n(crashState?.lowerLowCount),reboundCents:n(crashState?.reboundCents),upwardTicks:n(crashState?.upwardTicks)},createdAtMs:n(atMs,Date.now())},
+      state:{version:STOP_GUARD_RECOVERY_LEARNING.version,economicBasis,exactTriggerPriceCents:trigger,exactTriggerDropCents:Math.max(0,economicBasis.entryPriceCents-trigger),feePerContractCents:feePerContract,economicPolicyKey:entry.economicPolicyKey||capitalEconomicsKey(entry),capitalEconomicPolicy:entry.entryConfig?.capitalEconomicPolicy||null,coverageKind:coverage,decisionEvidenceEligible:false,causalEvidenceRevision:SGRL_CAUSAL_REVISION,causalTrainingCandidate:entry.mode===STOP_GUARD_RECOVERY_LEARNING.decisionEvidenceMode&&coverage==='causal_from_trigger'&&economicBasis.trainingVerified,eventTicker:String(entry.eventTicker||entry.ticker),triggerWitness:coverage==='causal_from_trigger'?structuredClone(triggerWitness):null,crashAtTrigger:{phase:String(crashState?.phase||'UNKNOWN'),lowerLowCount:n(crashState?.lowerLowCount),reboundCents:n(crashState?.reboundCents),upwardTicks:n(crashState?.upwardTicks)},createdAtMs:n(atMs,Date.now())},
       updatedAtMs:Date.now(),
     };
     const stored=await this.db.createStopGuardRecoveryEpisode(episode);
     const actualCoverage=String(stored?.coverage_kind||stored?.coverageKind||coverage)==='partial_from_upgrade'?'partial_from_upgrade':'causal_from_trigger';
-    return {...episode,coverageKind:actualCoverage,state:{...episode.state,coverageKind:actualCoverage,decisionEvidenceEligible:String(entry.mode||'SIMULATION')===STOP_GUARD_RECOVERY_LEARNING.decisionEvidenceMode&&actualCoverage==='causal_from_trigger'}};
+    if(!stored)return null;
+    return {...episode,coverageKind:actualCoverage,state:{...episode.state,coverageKind:actualCoverage,decisionEvidenceEligible:false,causalTrainingCandidate:episode.state.causalTrainingCandidate&&actualCoverage==='causal_from_trigger'}};
   }
 
   async trackStopGuardRecovery(quotes,settings,market,{ticker=null,maximum=null}={}){
     if(typeof this.db?.stopGuardRecoveryEpisodes!=='function'||typeof this.db?.updateStopGuardRecoveryEpisode!=='function'||!market)return {tracked:0,completed:0,recovered:0};
-    const rows=await this.db.stopGuardRecoveryEpisodes(this.systemName,{complete:false,ticker,limit:ticker?20:STOP_GUARD_RECOVERY_LEARNING.maximumEpisodes});
-    // Explicit per-quote calls retain their original scope. Full-scan
-    // research uses bounded round-robin work without discarding any episode.
-    const cap=maximum==null?rows.length:Math.max(1,Math.min(64,Math.floor(Number(maximum)||24)));
-    const size=Math.min(rows.length,cap);
-    const offset=!ticker&&rows.length?(Number(this.stopGuardResearchCursor||0)%rows.length):0;
-    const selected=Array.from({length:size},(_,i)=>rows[(offset+i)%rows.length]);
-    if(!ticker)this.stopGuardResearchCursor=rows.length?(offset+size)%rows.length:0;
-    const now=Date.now();const windowMs=Math.max(1,n(settings?.recoveryTrackingHours,24))*3600000;
-    let tracked=0,completed=0,recovered=0;
+    // Oldest attempted row first across the entire durable population, not
+    // rotation inside a truncated newest slice. Both workers share the queue.
+    const cap=Math.max(1,Math.min(64,Math.floor(Number(maximum??(ticker?20:24))||24)));
+    const selectionAt=Date.now();
+    for(const [id,retryAt] of this.stopGuardResearchRetryAfter)if(retryAt<=selectionAt)this.stopGuardResearchRetryAfter.delete(id);
+    const excludeIds=[...new Set([...this.stopGuardRecoveryTrackingLocks,...this.stopGuardResearchRetryAfter.keys()])];
+    const selected=await this.db.stopGuardRecoveryEpisodes(this.systemName,{complete:false,ticker,limit:cap,oldestFirst:true,excludeIds});
+    const windowMs=Math.max(1,n(settings?.recoveryTrackingHours,24))*3600000;
+    let tracked=0,completed=0,recovered=0,errors=0,conflicts=0;
     for(const row of selected){
       const lockKey=String(row?.id||'');
-      if(!lockKey||this.stopGuardRecoveryTrackingLocks.has(lockKey))continue;
+      if(!lockKey||row.system_name!==this.systemName||row.tracking_complete===true||this.stopGuardRecoveryTrackingLocks.has(lockKey))continue;
       this.stopGuardRecoveryTrackingLocks.add(lockKey);
       try{
-      let q=quotes?.get?.(row.ticker)||market.getQuote?.(row.ticker)||null;
-      if(!q||market.quoteAgeMs?.(row.ticker,now)>30000)q=await market.refreshTicker?.(row.ticker).catch?.(()=>q)||q;
-      const episode={originalCount:n(row.original_count),trackedCount:n(row.tracked_count,n(row.original_count)),triggerAtMs:n(row.trigger_at_ms)};
-      let state=row.state&&typeof row.state==='object'?row.state:{};
-      let observation=null;
-      const status=String(q?.status||'').toLowerCase();
-      const final=['finalized','settled'].includes(status)&&Boolean(q?.result);
-      if(final){
-        const payout=String(q.result).toLowerCase()==='yes'?100:0;
-        const settlementNet=n(row.base_realized_pnl_cents)+(payout-n(row.entry_price_cents))*n(row.tracked_count,n(row.original_count))-n(row.entry_fee_cents);
-        observation={observedAtMs:Math.max(n(q?.updatedAtMs,now),n(row.trigger_at_ms)),final:true,finalResult:q.result,settlementPriceCents:payout,settlementNetCents:settlementNet};
-      }else if(q){
-        await market.ensureFreshBook?.(row.ticker,STOP_GUARD_RECOVERY_LEARNING.maximumBookAgeMs).catch?.(()=>null);
-        const freshQ=market.getQuote?.(row.ticker)||q;
-        const book=market.getBook?.(row.ticker);
-        const bookMs=n(book?.updatedAtMs,n(freshQ?.updatedAtMs));
-        const age=bookMs>0?now-bookMs:Infinity;
-        const fresh=Boolean(book&&bookMs>0&&age>=-STOP_GUARD_RECOVERY_LEARNING.maximumFutureBookSkewMs&&age<=STOP_GUARD_RECOVERY_LEARNING.maximumBookAgeMs&&!freshQ?.bookInvalid);
-        const count=Math.max(1,n(row.tracked_count,n(row.original_count)));
-        const exec=fresh?market.executableBid?.(row.ticker,count,1):null;
-        const full=Boolean(exec?.full&&n(exec.filled)+1e-9>=count&&Number.isFinite(Number(exec.avgCents)));
-        if(full){
-          const bid=n(exec.avgCents);const feePerContract=n(state?.feePerContractCents,n(settings?.simFeeCents,2));
-        const feeEvidenceEntry={executionClass:'CAPITAL',conceptName:row.concept_name,entryConfig:{executionClass:'CAPITAL',capitalEconomicPolicy:state.capitalEconomicPolicy}};
-        const exitFee=capitalExitFee(feeEvidenceEntry,count,bid,exec?.consumedLevels)??feePerContract*count;
-          const net=n(row.base_realized_pnl_cents)+(bid-n(row.entry_price_cents))*count-n(row.entry_fee_cents)-exitFee;
-          observation={observedAtMs:bookMs,fullExecutable:true,executableBidCents:bid,executableNetCents:net};
+        const before=row.state&&typeof row.state==='object'?row.state:{};
+        let state=structuredClone(before),accepted=false,observation=null;
+        const trigger=evidenceTime(row.trigger_at_ms);let eventTicker=state.eventTicker?String(state.eventTicker):null;
+        const episode={ticker:row.ticker,eventTicker,originalCount:n(row.original_count),trackedCount:n(row.tracked_count,n(row.original_count)),triggerAtMs:trigger};
+        // Never promote historical incomplete states into newly certified data.
+        if(state.causalEvidenceRevision!==SGRL_CAUSAL_REVISION){
+          state.legacyCausalEvidence={lastObservedAtMs:state.lastObservedAtMs??null,firstPositiveAtMs:state.firstPositiveAtMs??null,positiveConfirmations:state.positiveConfirmations??0};
+          state.version=STOP_GUARD_RECOVERY_LEARNING.version;state.causalEvidenceRevision=SGRL_CAUSAL_REVISION;state.causalTrainingCandidate=false;state.decisionEvidenceEligible=false;
+          state.lastObservedAtMs=0;state.firstPositiveAtMs=null;state.positiveConfirmations=0;delete state.lastEvidenceReceipt;
         }
+        const priorAt=evidenceTime(state.lastObservedAtMs);
+        if(priorAt!=null&&(priorAt> Date.now()||trigger!=null&&priorAt<trigger)){
+          state.legacyCausalEvidence={...state.legacyCausalEvidence,invalidLastObservedAtMs:priorAt};
+          state.causalTrainingCandidate=false;state.decisionEvidenceEligible=false;state.lastObservedAtMs=0;
+          state.firstPositiveAtMs=null;state.positiveConfirmations=0;delete state.lastEvidenceReceipt;
+        }
+        const fail=reason=>{state={...state,researchError:{reason,atMs:Date.now()},decisionEvidenceEligible:false};errors++;};
+        try{
+          if(trigger==null||trigger>Date.now())throw Error('sgrl_trigger_time_invalid');
+          const basis=recoveryBasisForRow(row,state);
+          if(basis.trainingVerified!==true)state.causalTrainingCandidate=false;
+          let q=market.getQuote?.(row.ticker)||quotes?.get?.(row.ticker)||null;
+          if(!q||market.quoteAgeMs?.(row.ticker,Date.now())>30000)q=await market.refreshTicker?.(row.ticker).catch?.(()=>q)||q;
+          if(!eventTicker&&sameMarket(q,row.ticker)){eventTicker=String(q.eventTicker||row.ticker);episode.eventTicker=eventTicker;state.eventTicker=eventTicker;state.causalTrainingCandidate=false;}
+          // A terminal price/status without the adapter's lifecycle receipt is
+          // not evidence. Try the normal verified refresh, never mint a time.
+          if(finalStatuses.has(lower(q?.status))||q?.result){
+            let witness=terminalRecoveryWitness(q,row.ticker,eventTicker,trigger,Date.now());
+            if(!witness&&typeof market.verifyTickerSnapshot==='function'){
+              const result=await market.verifyTickerSnapshot(row.ticker,{maxAgeMs:STOP_GUARD_RECOVERY_LEARNING.maximumBookAgeMs}).catch(()=>null);
+              const candidate=result?.quote;
+              const terminalContradiction=q?.result&&candidate?.result&&lower(q.result)!==lower(candidate.result);
+              if(result?.marketFresh===true&&!terminalContradiction)witness=terminalRecoveryWitness(candidate,row.ticker,eventTicker,trigger,Date.now());
+            }
+            if(!witness)throw Error('sgrl_terminal_receipt_invalid');
+            const payout=witness.result==='yes'?100:0;
+            const net=recoveryNet(basis,payout);
+            observation={observedAtMs:witness.eventAtMs,final:true,finalResult:witness.result,settlementPriceCents:payout,settlementNetCents:net,witness};
+          }else if(q){
+            await market.ensureFreshBook?.(row.ticker,STOP_GUARD_RECOVERY_LEARNING.maximumBookAgeMs).catch?.(()=>null);
+            // Re-read status AFTER book I/O. It can have become terminal.
+            const freshQ=market.getQuote?.(row.ticker)||q,book=market.getBook?.(row.ticker),now=Date.now();
+            if(finalStatuses.has(lower(freshQ?.status))||freshQ?.result){
+              const w=terminalRecoveryWitness(freshQ,row.ticker,eventTicker,trigger,now);
+              if(!w)throw Error('sgrl_terminal_receipt_invalid');
+              const payout=w.result==='yes'?100:0;
+              observation={observedAtMs:w.eventAtMs,final:true,finalResult:w.result,settlementPriceCents:payout,settlementNetCents:recoveryNet(basis,payout),witness:w};
+            }else{
+              const witness=executableBookWitness(freshQ,book,row.ticker,eventTicker,now);
+              if(!witness||witness.bookAtMs<trigger)throw Error('sgrl_book_receipt_invalid');
+              // Do not redo economics for a known duplicate or old observation.
+              if(witness.bookAtMs>n(state.lastObservedAtMs)){
+                const count=basis.trackedCount;
+                const exec=market.executableBid?.(row.ticker,count,1);
+                if(!exec?.full||n(exec.filled)+1e-9<count||!(evidenceNumber(exec.avgCents)>0&&evidenceNumber(exec.avgCents)<100))throw Error('sgrl_executable_depth_unavailable');
+                const bid=Number(exec.avgCents),net=recoveryNet(basis,bid,exec);
+                observation={observedAtMs:witness.bookAtMs,fullExecutable:true,executableBidCents:bid,executableNetCents:net,witness,consumedLevels:exec.consumedLevels};
+              }
+            }
+          }else throw Error('sgrl_market_unavailable');
+          if(observation&&observation.observedAtMs>trigger+windowMs)throw Error('sgrl_observation_outside_research_window');
+          if(observation){
+            // A streak started before this evidence format has no stored first
+            // receipt. Start a new proof sequence without moving the watermark.
+            if(observation.final!==true&&state.firstPositiveAtMs&&state.positiveEvidenceStart?.observedAtMs!==state.firstPositiveAtMs){
+              state.firstPositiveAtMs=null;state.positiveConfirmations=0;delete state.positiveEvidenceStart;
+            }
+            const processedAtMs=Date.now(),next=advanceStopGuardRecoveryState(state,episode,observation,processedAtMs);
+            accepted=n(next.lastObservedAtMs)>n(state.lastObservedAtMs)||(!state.trackingComplete&&next.trackingComplete===true);
+            if(accepted){
+              // Persist only the two observations needed to reproduce the
+              // positive streak. Old counters without receipts remain research.
+              if(observation.final===true||!next.firstPositiveAtMs)delete next.positiveEvidenceStart;
+              else {
+                const sample=stopGuardBookSample(observation,basis,processedAtMs);
+                if(next.firstPositiveAtMs===observation.observedAtMs){
+                  if(sample)next.positiveEvidenceStart=sample;else delete next.positiveEvidenceStart;
+                }
+                if(next.trackingComplete&&next.recovered===true){
+                  if(sample&&next.positiveEvidenceStart?.observedAtMs===next.firstPositiveAtMs){
+                    const body={version:STOP_GUARD_RECOVERY_LEARNING.decisionPolicyRevision,systemName:row.system_name,episodeId:row.id,
+                      originalEntryId:row.original_entry_id??null,triggerStage:row.trigger_stage,mode:row.mode,ticker:row.ticker,eventTicker,
+                      triggerAtMs:trigger,basisHash:basis.basisHash,first:next.positiveEvidenceStart,last:sample};
+                    next.recoveryDecisionProof={...body,proofHash:authorityHash(body)};
+                  }else delete next.recoveryDecisionProof;
+                }
+              }
+            }
+            state=next;
+          }
+        }catch(error){fail(String(error?.message||error).slice(0,160));}
+        const now=Date.now();
+        // A timeout without proven terminal outcome is censored, not a negative
+        // example. A valid in-window terminal receipt can close it normally.
+        if(!state.trackingComplete&&trigger!=null&&now-trigger>=windowMs){state={...state,trackingComplete:true,recovered:false,recoveryAtMs:null,decisionEvidenceEligible:false,completionReason:'research_window_censored',completedAtMs:now};}
+        const committed=await this.db.updateStopGuardRecoveryEpisode(row.id,{state,trackingComplete:Boolean(state.trackingComplete),recovered:Boolean(state.recovered),recoveryAtMs:state.recoveryAtMs||null,updatedAtMs:Math.max(now,n(row.updated_at_ms)+1)}, {systemName:this.systemName,triggerAtMs:row.trigger_at_ms,updatedAtMs:row.updated_at_ms,state:row.state});
+        if(committed!==true){conflicts++;continue;}
+        if(accepted)tracked++;
+        if(state.trackingComplete&&!row.tracking_complete){completed++;if(state.recovered)recovered++;}
+      }catch(error){
+        errors++;
+        // If a row cannot even persist its attempt, temporarily move it out of
+        // this process's selection. Do not lose it or spin on it forever.
+        this.stopGuardResearchRetryAfter.set(lockKey,Date.now()+5000);
+        while(this.stopGuardResearchRetryAfter.size>8192)this.stopGuardResearchRetryAfter.delete(this.stopGuardResearchRetryAfter.keys().next().value);
       }
-      if(observation){state=advanceStopGuardRecoveryState(state,episode,observation,now);tracked+=1;}
-      if(!state.trackingComplete&&now-n(row.trigger_at_ms)>=windowMs){state={...state,trackingComplete:true,recovered:false,recoveryAtMs:null,completionReason:'research_window_complete',completedAtMs:now};}
-      if(state.trackingComplete&&!row.tracking_complete){completed+=1;if(state.recovered)recovered+=1;}
-      await this.db.updateStopGuardRecoveryEpisode(row.id,{state,trackingComplete:Boolean(state.trackingComplete),recovered:Boolean(state.recovered),recoveryAtMs:state.recoveryAtMs||null,updatedAtMs:now});
-      }finally{
-        this.stopGuardRecoveryTrackingLocks.delete(lockKey);
-      }
+      finally{this.stopGuardRecoveryTrackingLocks.delete(lockKey);}
     }
-    return {tracked,completed,recovered};
+    return {tracked,completed,recovered,errors,conflicts};
   }
 
   runResearchAggregation(family,operation,{skippedValue=undefined,force=false}={}){
@@ -1415,55 +1755,50 @@ export class LearningEngine {
   }
 
   async _aggregateStopGuardProfiles(){
-    if(typeof this.db?.stopGuardRecoveryEpisodes!=='function'||typeof this.db?.replaceStopGuardProfiles!=='function')return {profiles:0,observations:0};
+    if(typeof this.db?.rebuildStopGuardDecisionCorpus!=='function')return {profiles:0,observations:0,publicationUnavailable:true};
     const mode=STOP_GUARD_RECOVERY_LEARNING.decisionEvidenceMode;
-    const rows=(await this.db.stopGuardRecoveryEpisodes(this.systemName,{complete:true,mode,coverageKind:'causal_from_trigger',limit:STOP_GUARD_RECOVERY_LEARNING.maximumEpisodes}))
-      .filter(r=>String(r.coverage_kind||r.state?.coverageKind||'')==='causal_from_trigger'&&r.state?.decisionEvidenceEligible===true);
-    let profileCount=0;
-    for(const stage of ['SLW1','USG1']){
-      const stageRows=rows.filter(r=>String(r.trigger_stage||'').toUpperCase()===stage);
-      const buckets=new Map();
-      for(const row of stageRows){
-        const keys=stopGuardRecoveryProfileKeys({conceptName:row.concept_name,sourceFeeder:row.source_feeder,sport:row.sport,entryPriceCents:n(row.entry_price_cents),totalDropCents:n(row.trigger_drop_cents),gameMinutes:n(row.game_minutes_at_entry),crashBucket:row.crash_bucket});
-        for(const key of keys){if(!buckets.has(key.profileKey))buckets.set(key.profileKey,{meta:key,rows:[]});buckets.get(key.profileKey).rows.push(row);}
-      }
-      const profiles=[];
-      for(const {meta,rows:list} of buckets.values()){
-        const recovered=list.filter(r=>Boolean(r.recovered));
-        const times=recovered.map(r=>Math.max(0,n(r.recovery_at_ms)-n(r.trigger_at_ms))).filter(Number.isFinite);
-        profiles.push({...meta,totalObservations:list.length,recoveredCount:recovered.length,avgTimeToRecoverMs:Math.round(avg(times)),confidenceLevel:list.length>=30?'high':list.length>=STOP_GUARD_RECOVERY_LEARNING.minimumProfileObservations?'medium':'low',updatedAtMs:Date.now()});
-      }
-      await this.db.replaceStopGuardProfiles(this.systemName,stage,mode,profiles);
-      profileCount+=profiles.length;
-    }
-    return {profiles:profileCount,observations:rows.length};
+    return this.db.rebuildStopGuardDecisionCorpus(this.systemName,mode,
+      STOP_GUARD_RECOVERY_LEARNING.decisionPolicyRevision,(readPage,cutoff)=>compileStopGuardDecisionCorpus(this.systemName,readPage,cutoff));
   }
 
   async stopGuardDecisionProfile(triggerStage,{ticker,title='',conceptName='Unknown',sourceFeeder=null,mode='SIMULATION',entryPriceCents=0,totalDropCents=0,gameMinutes=0,crashBucket:crashBucketOverride=null,minimumObservations=STOP_GUARD_RECOVERY_LEARNING.minimumProfileObservations}={}){
     const sportProfile=await this.classify(ticker,title);const sport=sportProfile.detected_sport_name||'Unknown';
     const crashBucket=crashBucketOverride?String(crashBucketOverride):stopGuardCrashBucket(this.crashState(ticker)||{});
     const keys=stopGuardRecoveryProfileKeys({conceptName,sourceFeeder,sport,entryPriceCents,totalDropCents,gameMinutes,crashBucket});
-    if(typeof this.db?.stopGuardProfiles!=='function')return {totalObservations:0,recoveredCount:0,smoothedRecoveryRate:0.5,avgRecoveryTimeMs:0,sport,specificity:'cold_start',entryBand:stopGuardEntryBand(entryPriceCents),dropBucket:stopGuardDropBucket(totalDropCents),gameBucket:stopGuardGameBucket(gameMinutes),crashBucket,confidence:'low',evidenceVersion:STOP_GUARD_RECOVERY_LEARNING.version};
-    const rows=await this.db.stopGuardProfiles(this.systemName,{triggerStage,mode,profileKeys:keys.map(k=>k.profileKey)});
-    const byKey=new Map(rows.map(r=>[String(r.profile_key),r]));
+    if(typeof this.db?.stopGuardProfiles!=='function')return {totalObservations:0,recoveredCount:0,smoothedRecoveryRate:0.5,avgRecoveryTimeMs:0,sport,specificity:'cold_start',entryBand:stopGuardEntryBand(entryPriceCents),dropBucket:stopGuardDropBucket(totalDropCents),gameBucket:stopGuardGameBucket(gameMinutes),crashBucket,confidence:'low',evidenceVersion:STOP_GUARD_RECOVERY_LEARNING.version,decisionEvidenceMode:STOP_GUARD_RECOVERY_LEARNING.decisionEvidenceMode,decisionPolicyRevision:STOP_GUARD_RECOVERY_LEARNING.decisionPolicyRevision};
+    // The execution mode identifies financial ownership, not the training corpus.
+    // Both guards must read the one authorized causal SIMULATION cohort.
+    // Never broaden this read to LIVE-labeled or unqualified historical rows.
+    if(!['SIMULATION','LIVE'].includes(mode))throw Error('sgrl1_invalid_execution_mode');
+    const rows=await this.db.stopGuardProfiles(this.systemName,{triggerStage,mode:STOP_GUARD_RECOVERY_LEARNING.decisionEvidenceMode,profileKeys:keys.map(k=>k.profileKey)});
+    const validRows=rows.filter(r=>{
+      const total=Number(r.total_observations),recovered=Number(r.recovered_count),duration=Number(r.avg_time_to_recover_ms);
+      return r.system_name===this.systemName&&r.trigger_stage===triggerStage
+        &&r.mode===STOP_GUARD_RECOVERY_LEARNING.decisionEvidenceMode
+        &&r.total_observations!=null&&r.recovered_count!=null&&r.avg_time_to_recover_ms!=null
+        &&keys.some(k=>k.profileKey===r.profile_key)
+        &&Number.isSafeInteger(total)&&total>0&&total<=STOP_GUARD_RECOVERY_LEARNING.maximumEpisodes&&Number.isSafeInteger(recovered)&&recovered>=0&&recovered<=total
+        &&Number.isFinite(duration)&&duration>=0;
+    });
+    const byKey=new Map(validRows.map(r=>[String(r.profile_key),r]));
     let chosen=null;
     for(const key of keys){const row=byKey.get(key.profileKey);if(row&&n(row.total_observations)>=minimumObservations){chosen={key,row};break;}}
     if(!chosen){for(const key of keys){const row=byKey.get(key.profileKey);if(row){chosen={key,row};break;}}}
-    if(!chosen)return {totalObservations:0,recoveredCount:0,smoothedRecoveryRate:0.5,avgRecoveryTimeMs:0,sport,specificity:'cold_start',entryBand:stopGuardEntryBand(entryPriceCents),dropBucket:stopGuardDropBucket(totalDropCents),gameBucket:stopGuardGameBucket(gameMinutes),crashBucket,confidence:'low',evidenceVersion:STOP_GUARD_RECOVERY_LEARNING.version};
+    if(!chosen)return {totalObservations:0,recoveredCount:0,smoothedRecoveryRate:0.5,avgRecoveryTimeMs:0,sport,specificity:'cold_start',entryBand:stopGuardEntryBand(entryPriceCents),dropBucket:stopGuardDropBucket(totalDropCents),gameBucket:stopGuardGameBucket(gameMinutes),crashBucket,confidence:'low',evidenceVersion:STOP_GUARD_RECOVERY_LEARNING.version,decisionEvidenceMode:STOP_GUARD_RECOVERY_LEARNING.decisionEvidenceMode,decisionPolicyRevision:STOP_GUARD_RECOVERY_LEARNING.decisionPolicyRevision};
     const total=n(chosen.row.total_observations),recovered=n(chosen.row.recovered_count);const alpha=ULTIMATE_STOP_GUARD.betaPriorAlpha,beta=ULTIMATE_STOP_GUARD.betaPriorBeta;
-    return {totalObservations:total,recoveredCount:recovered,smoothedRecoveryRate:(recovered+alpha)/Math.max(1,total+alpha+beta),avgRecoveryTimeMs:n(chosen.row.avg_time_to_recover_ms),sport,specificity:chosen.key.specificity,entryBand:stopGuardEntryBand(entryPriceCents),dropBucket:stopGuardDropBucket(totalDropCents),gameBucket:stopGuardGameBucket(gameMinutes),crashBucket,confidence:total>=30?'high':total>=minimumObservations?'medium':'low',evidenceVersion:STOP_GUARD_RECOVERY_LEARNING.version,profileKey:chosen.key.profileKey};
+    return {totalObservations:total,recoveredCount:recovered,smoothedRecoveryRate:(recovered+alpha)/Math.max(1,total+alpha+beta),avgRecoveryTimeMs:n(chosen.row.avg_time_to_recover_ms),sport,specificity:chosen.key.specificity,entryBand:stopGuardEntryBand(entryPriceCents),dropBucket:stopGuardDropBucket(totalDropCents),gameBucket:stopGuardGameBucket(gameMinutes),crashBucket,confidence:total>=30?'high':total>=minimumObservations?'medium':'low',evidenceVersion:STOP_GUARD_RECOVERY_LEARNING.version,decisionEvidenceMode:STOP_GUARD_RECOVERY_LEARNING.decisionEvidenceMode,decisionPolicyRevision:STOP_GUARD_RECOVERY_LEARNING.decisionPolicyRevision,profileKey:chosen.key.profileKey};
   }
 
   async stopGuardRecoverySummary(){
     if(typeof this.db?.stopGuardRecoverySummary==='function'){
       const row=await this.db.stopGuardRecoverySummary(this.systemName,STOP_GUARD_RECOVERY_LEARNING.decisionEvidenceMode);
-      return {version:STOP_GUARD_RECOVERY_LEARNING.version,role:STOP_GUARD_RECOVERY_LEARNING.role,tracked:n(row?.tracked),complete:n(row?.complete),recovered:n(row?.recovered),causalFromTrigger:n(row?.causal_from_trigger),partialFromUpgrade:n(row?.partial_from_upgrade),decisionEligibleComplete:n(row?.decision_eligible_complete),decisionEligibleRecovered:n(row?.decision_eligible_recovered),decisionEvidenceMode:STOP_GUARD_RECOVERY_LEARNING.decisionEvidenceMode};
+      return {version:STOP_GUARD_RECOVERY_LEARNING.version,role:STOP_GUARD_RECOVERY_LEARNING.role,tracked:n(row?.tracked),complete:n(row?.complete),recovered:n(row?.recovered),causalFromTrigger:n(row?.causal_from_trigger),partialFromUpgrade:n(row?.partial_from_upgrade),decisionEligibleComplete:n(row?.published_observations),decisionEligibleRecovered:n(row?.published_recovered),decisionCandidateComplete:n(row?.decision_eligible_complete),decisionCandidateRecovered:n(row?.decision_eligible_recovered),decisionPublication:row?.publication||null,decisionEvidenceMode:STOP_GUARD_RECOVERY_LEARNING.decisionEvidenceMode,decisionPolicyRevision:STOP_GUARD_RECOVERY_LEARNING.decisionPolicyRevision};
     }
     if(typeof this.db?.stopGuardRecoveryEpisodes!=='function')return {version:STOP_GUARD_RECOVERY_LEARNING.version,tracked:0,complete:0,recovered:0,decisionEvidenceMode:STOP_GUARD_RECOVERY_LEARNING.decisionEvidenceMode};
     const rows=await this.db.stopGuardRecoveryEpisodes(this.systemName,{limit:STOP_GUARD_RECOVERY_LEARNING.maximumEpisodes});
     const causal=rows.filter(r=>String(r.coverage_kind||r.state?.coverageKind||'')==='causal_from_trigger');
     const partial=rows.filter(r=>String(r.coverage_kind||r.state?.coverageKind||'')==='partial_from_upgrade');
-    const eligible=causal.filter(r=>String(r.mode||'')===STOP_GUARD_RECOVERY_LEARNING.decisionEvidenceMode&&r.state?.decisionEvidenceEligible===true);
+    const eligible=causal.filter(r=>verifyStopGuardDecisionEpisode(r,this.systemName).eligible);
     return {version:STOP_GUARD_RECOVERY_LEARNING.version,role:STOP_GUARD_RECOVERY_LEARNING.role,tracked:rows.length,complete:rows.filter(r=>r.tracking_complete).length,recovered:rows.filter(r=>r.tracking_complete&&r.recovered).length,causalFromTrigger:causal.length,partialFromUpgrade:partial.length,decisionEligibleComplete:eligible.filter(r=>r.tracking_complete).length,decisionEligibleRecovered:eligible.filter(r=>r.tracking_complete&&r.recovered).length,decisionEvidenceMode:STOP_GUARD_RECOVERY_LEARNING.decisionEvidenceMode};
   }
 

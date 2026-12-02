@@ -34,13 +34,14 @@ const DERIVATIVE = [
 const SNAPSHOT_BATCH_SIZE = 250;
 // Only an actual market read may mint this receipt. Cached quotes and book
 // refreshes retain their original price clocks and cannot renew finality.
-function restFinalityQuote(q,ticker,observedAtMs){
+function restFinalityQuote(q,ticker,observedAtMs,requestedAtMs){
   if(q?.ticker!==ticker||!['settled','finalized'].includes(String(q.status||'').toLowerCase())
     ||!['yes','no'].includes(String(q.result||'').toLowerCase()))return q;
   return {...q,lifecycleObservedAtMs:observedAtMs,
     lifecycleObservation:{version:'R50-MARKET-FINALITY-V1',source:'REST',ticker,
       eventTicker:String(q.eventTicker||ticker),status:String(q.status).toLowerCase(),
-      result:String(q.result).toLowerCase(),eventAtMs:observedAtMs,observedAtMs}};
+      result:String(q.result).toLowerCase(),eventAtMs:observedAtMs,observedAtMs,
+      researchTimeKind:'REST_OBSERVED_FINALITY',requestedAtMs}};
 }
 // MWF1: membership commands are serialized and acknowledged. Never replace a
 // live socket merely because the discovery membership changed.
@@ -79,6 +80,13 @@ const terminalMarketEvidence = q => Boolean(q?.result)||['closed','determined','
 const recoveryQuoteKey=q=>q?JSON.stringify([q.ticker,q.eventTicker||q.ticker,q.status,q.result,
   q.yesBid,q.yesAsk,q.bookInvalid===true,quoteObservedAt(q),q.quoteObservation?.epoch,
   q.quoteObservation?.revision,q.quoteObservation?.receivedAtMs,q.quoteObservation?.connectionEpoch]):null;
+const sgrlBookTime=(msg,receivedAtMs)=>{
+  const received=Number(receivedAtMs),raw=msg?.ts_ms;
+  if(!Number.isSafeInteger(received)||received<=0)return null;
+  if(raw==null||raw==='')return {kind:'WS_ADAPTER_RECEIPT',observedAtMs:received,receivedAtMs:received};
+  const at=typeof raw==='number'||typeof raw==='string'&&/^\d+$/.test(raw)?Number(raw):NaN;
+  return Number.isSafeInteger(at)&&at>0&&at<=received?{kind:'WS_EXPLICIT_EVENT',observedAtMs:at,receivedAtMs:received}:null;
+};
 const finiteInt = (v) => ((typeof v==='number'&&Number.isSafeInteger(v))
   ||(typeof v==='string'&&/^\d+$/.test(v)&&Number.isSafeInteger(Number(v))))&&Number(v)>=0?Number(v):null;
 const sidOf = (data, msg) => finiteInt(data?.sid ?? msg?.sid);
@@ -445,6 +453,7 @@ export class MarketHub {
       // Initiate the optional read without awaiting it. An immediately
       // resolved provider can update the cache on the normal microtask turn.
       let provider;
+      const marketRequestedAtMs=Date.now();
       try {provider=Promise.resolve(this.kalshi.getMarket(ticker,
         {deadline:performance.now()+R17_FEED_POLICY.priorityRestRecoveryTimeoutMs,
           protectiveRead:this.protectionPriority?.open?.has(ticker)===true}));}
@@ -459,7 +468,7 @@ export class MarketHub {
           timer.unref?.();
         });
         try{
-          const response=provider.then(q=>({quote:restFinalityQuote(q,ticker,Date.now())}),error=>({error}));
+          const response=provider.then(q=>({quote:restFinalityQuote(q,ticker,Date.now(),marketRequestedAtMs)}),error=>({error}));
           const result=await Promise.race([response,timeout]);
           if(result?.timedOut){this.priorityRestRecoveryStats.timeouts++;return;}
           if(result?.error){this.priorityRestRecoveryStats.failed++;return;}
@@ -1562,7 +1571,8 @@ export class MarketHub {
   }
 
   trustedRestBook(b) {
-    return b ? { ...b, source:'REST', sid:null, seq:null, sequenceValid:true, invalidReason:null } : null;
+    return b ? { ...b, source:'REST', sid:null, seq:null, sequenceValid:true, invalidReason:null,
+      sgrlBookObservation:{kind:'REST_ADAPTER_RECEIPT',observedAtMs:Number(b.updatedAtMs),receivedAtMs:Number(b.updatedAtMs)}} : null;
   }
 
   quoteFromVerifiedBook(ticker, marketQuote, book, observedAtMs=Date.now()) {
@@ -1701,10 +1711,11 @@ export class MarketHub {
   async verifyTickerSnapshotUnshared(ticker) {
     const requestEpoch=this.connectionEpoch;
     const requestRevision=this.quoteRevision;
+    const marketRequestedAtMs=Date.now();
     const [marketResult,bookResult]=await Promise.allSettled([
       Promise.resolve().then(()=>this.kalshi.getMarket(ticker,
         {protectiveRead:this.protectionPriority?.open?.has(ticker)===true})).then(value=>{
-          const observedAtMs=Date.now();return {value:restFinalityQuote(value,ticker,observedAtMs),observedAtMs};
+          const observedAtMs=Date.now();return {value:restFinalityQuote(value,ticker,observedAtMs,marketRequestedAtMs),observedAtMs};
         }),
       this.sharedRestOrderbook(ticker).then(value=>({value,observedAtMs:Date.now()})),
     ]);
@@ -2166,13 +2177,13 @@ export class MarketHub {
       rows.shift();
       this.bookIntegrityStats.recoveryDeltaDrops+=1;
     }
-    rows.push({sid:sidOf(data,data?.msg||{}),seq:seqOf(data,data?.msg||{}),msg:{...(data?.msg||{})}});
+    rows.push({sid:sidOf(data,data?.msg||{}),seq:seqOf(data,data?.msg||{}),msg:{...(data?.msg||{})},researchReceivedAtMs:Date.now()});
     state.pendingDeltas.set(ticker,rows);
     this.bookIntegrityStats.recoveryBufferedDeltaEvents+=1;
     return true;
   }
 
-  applyDeltaToBook(book,msg,seq) {
+  applyDeltaToBook(book,msg,seq,researchReceivedAtMs=Date.now()) {
     if(!book||!msg)return false;
     const side=String(msg.side||'').toLowerCase();
     if(!['yes','no'].includes(side))return false;
@@ -2193,6 +2204,16 @@ export class MarketHub {
     clean.sort((a,b)=>b.priceCents-a.priceCents);
     if(side==='no')book.noBids=clean;else book.yesBids=clean;
     book.updatedAtMs=Math.max(Number(book.updatedAtMs||0),Number(msg.ts_ms)||Date.now());
+    // Do not renew a buffered observation when it is replayed later. A
+    // regressed or malformed event cannot mint fresh recovery evidence.
+    const research=sgrlBookTime(msg,researchReceivedAtMs);
+    // Keep the last accepted research clock even when an invalid delta
+    // withdraws the current receipt. Otherwise the next regressed delta
+    // would compare against zero and manufacture new evidence. This watermark
+    // belongs to the current sequence-verified book, not the trading quote.
+    const highWater=Math.max(Number(book.sgrlBookObservedHighWaterMs||0),Number(book.sgrlBookObservation?.observedAtMs||0));
+    book.sgrlBookObservation=research&&research.observedAtMs>=highWater?research:null;
+    book.sgrlBookObservedHighWaterMs=Math.max(highWater,Number(book.sgrlBookObservation?.observedAtMs||0));
     if(seq!=null)book.seq=seq;
     return true;
   }
@@ -2239,11 +2260,12 @@ export class MarketHub {
       ticker,
       yesBids,noBids,
       updatedAtMs:Number(msg.ts_ms)||Date.now(),
+      sgrlBookObservation:sgrlBookTime(msg,Date.now()),
       source:'WS',sid,seq,sequenceValid:true,invalidReason:null,
     };
     for(const row of buffered){
       if(Number(row.seq||0)<=Number(seq))continue;
-      if(!this.applyDeltaToBook(book,row.msg,row.seq))return invalidSnapshot('invalid_recovery_delta');
+      if(!this.applyDeltaToBook(book,row.msg,row.seq,row.researchReceivedAtMs??null))return invalidSnapshot('invalid_recovery_delta');
       this.bookIntegrityStats.recoveryReplayedDeltas+=1;
     }
     // A parseable but crossed book is not successful recovery. Otherwise each
@@ -2693,7 +2715,8 @@ export class MarketHub {
         if ((e === 'settled' || e === 'finalized') && ['yes','no'].includes(String(q.result).toLowerCase())) {
           q.lifecycleObservation = {version:'R50-MARKET-FINALITY-V1',source:'WS',
             ticker:String(ticker),eventTicker:String(q.eventTicker||ticker),status:'finalized',
-            result:String(q.result).toLowerCase(),eventAtMs:q.lifecycleObservedAtMs,observedAtMs:Date.now()};
+            result:String(q.result).toLowerCase(),eventAtMs:q.lifecycleObservedAtMs,observedAtMs:Date.now(),
+            researchTimeKind:(typeof msg.ts_ms==='number'||typeof msg.ts_ms==='string'&&/^\d+$/.test(msg.ts_ms))&&Number.isSafeInteger(Number(msg.ts_ms))&&Number(msg.ts_ms)>0&&['yes','no'].includes(String(msg.result||'').toLowerCase())?'WS_EXPLICIT_EVENT':'UNPROVEN_WS_EVENT'};
         }
         // Lifecycle is not bid/ask freshness and cannot heal an invalid book.
         this.publishQuote(q,{source:'LIFECYCLE',emit:true});

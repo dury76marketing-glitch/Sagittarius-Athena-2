@@ -3,7 +3,7 @@ import {verifySettlementOwnerMembership} from './settlementOwnership.mjs';
 import {ci1EpochSql,scopedCi1EntryConsumes} from './r50ExecutionContract.mjs';
 import {isRecoveryEvidenceCapitalEntry,verifyLiveRecoveryParentExit} from './liveParentEntryProof.mjs';
 import {reserveAthenaCapitalGroup,athenaCapitalIdentity,athenaCapitalSelected,verifyAthenaCapitalAdmission} from './athenaCapital.mjs';
-import {isAthenaCapitalEntry,ATHENA_CAPITAL_VERSION} from './doctrine.mjs';
+import {isAthenaCapitalEntry,ATHENA_CAPITAL_VERSION,STOP_GUARD_RECOVERY_LEARNING} from './doctrine.mjs';
 import {r44PositiveNoSend,r44LocalNoSendReceipt} from './r44CapitalContinuity.mjs';
 import {capitalPolicyForEntry,capitalExitFee,CAPITAL_ECONOMIC_VERSION} from './capitalEconomicContinuity.mjs';
 import {consumeSimDepth,simLiquidityScope} from './simulatedLiquidity.mjs';
@@ -696,9 +696,9 @@ export class Database {
     finally{client.release();}
   }
 
-  async researchInputGeneration(systemName,family){
+  async researchInputGeneration(systemName,family,queryClient=this.pool){
     if(!RESEARCH_INPUT_FAMILIES.includes(family))throw new TypeError('research_input_family_invalid');
-    const r=await this.pool.query(`select e.policy_version,e.generation::text as epoch,
+    const r=await queryClient.query(`select e.policy_version,e.generation::text as epoch,
       coalesce(g.generation,0)::text as generation
       from sag_research_input_epochs_v1 e left join sag_research_input_generations_v1 g
         on g.family=e.family and g.system_name=$1 where e.family=$2`,[String(systemName),family]);
@@ -5827,7 +5827,13 @@ export class Database {
        and ($4::text is null or owner_id=$4)
        and (coalesce(execution_class,'CAPITAL') <> 'SHADOW_SAINT' and coalesce(entry_config->>'executionClass','CAPITAL') <> 'SHADOW_SAINT')`,
        [String(systemName),PORTFOLIO_CONCEPT_NAMES,fee,ownerId==null?null:String(ownerId),Number(realizedSinceMs)||0]);
-    return{realizedCents:n(r.rows[0]?.realized_cents),reservedCents:n(r.rows[0]?.reserved_cents)};
+    // SQL COALESCE already defines the legitimate empty-ledger result. A
+    // missing, null, nonfinite or negative reservation is NOT empty cash.
+    const row=r.rows?.length===1?r.rows[0]:null;
+    const amount=v=>(typeof v==='number'||typeof v==='string'&&v.trim()!==''&&/^[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(v))&&Number.isFinite(Number(v))?Number(v):null;
+    const realizedCents=amount(row?.realized_cents),reservedCents=amount(row?.reserved_cents);
+    if(realizedCents==null||reservedCents==null||reservedCents<0)throw Error('simulation_cash_aggregate_invalid');
+    return {realizedCents,reservedCents};
   }
   async hunterEventPolicySnapshot(systemName,eventTicker){
     const event=String(eventTicker||'');
@@ -6939,31 +6945,52 @@ export class Database {
     const existing=await this.pool.query('select coverage_kind from sag_stop_guard_recovery_v1 where system_name=$1 and original_entry_id=$2 and trigger_stage=$3',key);
     return existing.rows?.[0]||null;
   }
-  async stopGuardRecoveryEpisodes(systemName,{complete=null,triggerStage=null,mode=null,ticker=null,coverageKind=null,limit=5000}={}){
+  async stopGuardRecoveryEpisodes(systemName,{complete=null,triggerStage=null,mode=null,ticker=null,coverageKind=null,decisionEligibleOnly=false,limit=5000,oldestFirst=false,excludeIds=[]}={}){
     const where=['system_name=$1'];const args=[systemName];
     if(complete!==null){args.push(Boolean(complete));where.push(`tracking_complete=$${args.length}`);}
     if(triggerStage){args.push(String(triggerStage));where.push(`trigger_stage=$${args.length}`);}
     if(mode){args.push(String(mode));where.push(`mode=$${args.length}`);}
     if(ticker){args.push(String(ticker));where.push(`ticker=$${args.length}`);}
     if(coverageKind){args.push(String(coverageKind));where.push(`coverage_kind=$${args.length}`);}
+    // Filter eligibility before LIMIT, not in the caller after truncation.
+    if(decisionEligibleOnly===true)where.push("state->'decisionEvidenceEligible' = 'true'::jsonb");
+    const excluded=Array.isArray(excludeIds)?[...new Set(excludeIds.map(String))].slice(0,8256):[];
+    if(excluded.length){args.push(excluded);where.push(`not(id=any($${args.length}::text[]))`);}
     args.push(Math.max(1,Math.min(20000,Math.floor(Number(limit)||5000))));
-    const r=await this.pool.query(`select * from sag_stop_guard_recovery_v1 where ${where.join(' and ')} order by updated_at_ms desc,id limit $${args.length}`,args);
+    const order=oldestFirst===true?'asc':'desc';
+    const r=await this.pool.query(`select * from sag_stop_guard_recovery_v1 where ${where.join(' and ')} order by updated_at_ms ${order},id limit $${args.length}`,args);
     return r.rows;
   }
-  async updateStopGuardRecoveryEpisode(id,patch){
+  async updateStopGuardRecoveryEpisode(id,patch,expected){
+    // Compare the entire prior evidence revision in one native statement.
+    // An equal-millisecond competing writer or completed episode is fenced.
+    if(!expected?.systemName||expected.triggerAtMs==null||expected.updatedAtMs==null||expected.state==null)throw Error('sgrl_expected_revision_required');
     const col={trackingComplete:'tracking_complete',recovered:'recovered',recoveryAtMs:'recovery_at_ms',state:'state',updatedAtMs:'updated_at_ms'};
     const sets=[],vals=[];
     for(const[k,v]of Object.entries(patch||{}))if(col[k]){vals.push(v);sets.push(`${col[k]}=$${vals.length}`);}
-    if(!sets.length)return;
-    vals.push(id);await this.pool.query(`update sag_stop_guard_recovery_v1 set ${sets.join(',')} where id=$${vals.length}`,vals);
+    if(!sets.length)return false;
+    const pos=vals.length;vals.push(id,expected.systemName,expected.triggerAtMs,expected.updatedAtMs,JSON.stringify(expected.state));
+    const r=await this.pool.query(`update sag_stop_guard_recovery_v1 set ${sets.join(',')} where id=$${pos+1} and system_name=$${pos+2} and trigger_at_ms=$${pos+3} and updated_at_ms=$${pos+4} and state is not distinct from $${pos+5}::jsonb and tracking_complete=false`,vals);
+    return r.rowCount===1;
   }
+
   async stopGuardProfiles(systemName,{triggerStage=null,mode=null,profileKeys=null}={}){
-    const where=['system_name=$1'];const args=[systemName];
-    if(triggerStage){args.push(String(triggerStage));where.push(`trigger_stage=$${args.length}`);}
-    if(mode){args.push(String(mode));where.push(`mode=$${args.length}`);}
-    const keys=Array.isArray(profileKeys)?[...new Set(profileKeys.map(String).filter(Boolean))]:[];
-    if(keys.length){args.push(keys);where.push(`profile_key = any($${args.length}::text[])`);}
-    const r=await this.pool.query(`select * from sag_stop_guard_profiles_v1 where ${where.join(' and ')} order by total_observations desc,updated_at_ms desc`,args);
+    const revision=STOP_GUARD_RECOVERY_LEARNING.decisionPolicyRevision;
+    // Decision readers consume only the latest coherently published namespace.
+    // Old per-stage rows and an orphaned/unpublished current row cannot become
+    // a learned decision. Absence of a published sample means cold start, not
+    // a capital-admission veto. Raw history stays in the research tables.
+    const where=['p.system_name=$1','p.mode=$2','u.policy_revision=$3',"left(p.profile_key,length($3)+1)=$3||'|'","p.updated_at_ms=(u.summary->>'cutoffMs')::bigint"];
+    const args=[systemName,STOP_GUARD_RECOVERY_LEARNING.decisionEvidenceMode,revision];
+    if(mode&&mode!==args[1])return [];
+    if(triggerStage){args.push(String(triggerStage));where.push(`p.trigger_stage=$${args.length}`);}
+    const keys=Array.isArray(profileKeys)?[...new Set(profileKeys.map(String).filter(k=>k.startsWith(revision+'|')))]:[];
+    if(Array.isArray(profileKeys)&&!keys.length)return [];
+    if(keys.length){args.push(keys);where.push(`p.profile_key = any($${args.length}::text[])`);}
+    const r=await this.pool.query(`select p.*,u.source_generation as source_generation,u.summary->>'corpusHash' as corpus_hash
+      from sag_stop_guard_profiles_v1 p join sag_stop_guard_publications_v1 u
+      on u.system_name=p.system_name and u.mode=p.mode where ${where.join(' and ')}
+      order by p.total_observations desc,p.updated_at_ms desc`,args);
     return r.rows;
   }
   async stopGuardRecoverySummary(systemName,decisionMode='SIMULATION'){
@@ -6973,16 +7000,80 @@ export class Database {
       count(*) filter(where tracking_complete and recovered)::int as recovered,
       count(*) filter(where coverage_kind='causal_from_trigger')::int as causal_from_trigger,
       count(*) filter(where coverage_kind='partial_from_upgrade')::int as partial_from_upgrade,
-      count(*) filter(where mode=$2 and coverage_kind='causal_from_trigger' and tracking_complete)::int as decision_eligible_complete,
-      count(*) filter(where mode=$2 and coverage_kind='causal_from_trigger' and tracking_complete and recovered)::int as decision_eligible_recovered
+      count(*) filter(where mode=$2 and coverage_kind='causal_from_trigger' and tracking_complete and state->'decisionEvidenceEligible' = 'true'::jsonb)::int as decision_eligible_complete,
+      count(*) filter(where mode=$2 and coverage_kind='causal_from_trigger' and tracking_complete and recovered and state->'decisionEvidenceEligible' = 'true'::jsonb)::int as decision_eligible_recovered
       from sag_stop_guard_recovery_v1 where system_name=$1`,[systemName,String(decisionMode)]);
-    return r.rows[0]||{};
+    const publication=await this.pool.query(`select source_generation,summary,published_at_ms from sag_stop_guard_publications_v1
+      where system_name=$1 and mode=$2 and policy_revision=$3`,[systemName,String(decisionMode),STOP_GUARD_RECOVERY_LEARNING.decisionPolicyRevision]);
+    const p=publication.rows[0]||null;
+    return {...(r.rows[0]||{}),published_observations:p?.summary?.observations??0,published_recovered:p?.summary?.recovered??0,publication:p};
   }
+  // A5 corpus publication: one immutable source snapshot and one transaction
+  // for both stages. A concurrent completed-evidence correction forces a
+  // serialization rollback instead of publishing under a newer generation.
+  // No financial entry or broker writes occur here.
+  async rebuildStopGuardDecisionCorpus(systemName,mode,revision,compile){
+    if(typeof systemName!=='string'||!systemName||mode!==STOP_GUARD_RECOVERY_LEARNING.decisionEvidenceMode
+      ||revision!==STOP_GUARD_RECOVERY_LEARNING.decisionPolicyRevision||typeof compile!=='function')throw Error('sgrl_publication_scope_invalid');
+    const client=await this.pool.connect();
+    try{
+      await client.query('begin isolation level repeatable read');
+      await client.query("select pg_advisory_xact_lock(hashtextextended(current_schema()||':SGRL-DECISION:'||$1,0))",[systemName]);
+      const generation=await this.researchInputGeneration(systemName,'stop_guard',client);
+      const readPage=async({cursor=null,limit=256}={})=>{
+        const args=[systemName,mode];let after='';
+        if(cursor){args.push(cursor.updatedAtMs,cursor.id);after=`and (updated_at_ms<$3::bigint or (updated_at_ms=$3::bigint and id collate "C">$4::text collate "C"))`;}
+        args.push(Math.max(1,Math.min(256,Math.floor(Number(limit)||256))));
+        const r=await client.query(`select * from sag_stop_guard_recovery_v1 where system_name=$1 and mode=$2 and tracking_complete=true
+          and coverage_kind='causal_from_trigger' and state->'decisionEvidenceEligible'='true'::jsonb
+          and state->'causalTrainingCandidate'='true'::jsonb and state->>'causalEvidenceRevision'='SGRL1-CAUSAL-A2'
+          and state#>>'{economicBasis,version}'='SGRL1-EXACT-ECONOMICS-A3' ${after}
+          order by updated_at_ms desc,id collate "C" asc limit $${args.length}`,args);
+        return r.rows;
+      };
+      const result=await compile(readPage,Date.now()),summary=result?.summary,byStage=result?.byStage;
+      if(summary?.policyRevision!==revision||!byStage||!Number.isSafeInteger(summary.observations)||summary.observations<0
+        ||summary.observations>STOP_GUARD_RECOVERY_LEARNING.maximumEpisodes||!Number.isSafeInteger(summary.recovered)||summary.recovered<0||summary.recovered>summary.observations
+        ||typeof summary.corpusHash!=='string'||!/^[0-9a-f]{64}$/.test(summary.corpusHash))throw Error('sgrl_compiled_publication_invalid');
+      // Acquire generation fences after the read/compile work. Under RR a
+      // concurrent insert/update of either generation row causes serialization
+      // failure; no partial profile replacement can become visible.
+      await client.query("insert into sag_research_input_generations_v1(system_name,family,generation) values($1,'stop_guard',0) on conflict do nothing",[systemName]);
+      const epoch=await client.query("select policy_version,generation::text as epoch from sag_research_input_epochs_v1 where family='stop_guard' for share");
+      const gen=await client.query("select generation::text as generation from sag_research_input_generations_v1 where system_name=$1 and family='stop_guard' for share",[systemName]);
+      if(epoch.rows.length!==1||gen.rows.length!==1||`${epoch.rows[0].policy_version}:${epoch.rows[0].epoch}:${gen.rows[0].generation}`!==generation)throw Error('sgrl_publication_generation_changed');
+      const prefix=revision+'|';
+      // Preserve old raw evidence and derived namespaces for explicit rollback;
+      // the new reader asks only for the current versioned keys.
+      await client.query('delete from sag_stop_guard_profiles_v1 where system_name=$1 and mode=$2 and left(profile_key,length($3))=$3',[systemName,mode,prefix]);
+      let inserted=0;
+      for(const stage of ['SLW1','USG1']){
+        const profiles=byStage[stage];if(!Array.isArray(profiles))throw Error('sgrl_publication_stage_missing');
+        for(let i=0;i<profiles.length;i+=500){
+          const batch=profiles.slice(i,i+500);
+          if(batch.some(p=>typeof p.profileKey!=='string'||!p.profileKey.startsWith(prefix)||!Number.isSafeInteger(p.totalObservations)||p.totalObservations<1||p.totalObservations>summary.observations
+            ||!Number.isSafeInteger(p.recoveredCount)||p.recoveredCount<0||p.recoveredCount>p.totalObservations))throw Error('sgrl_publication_profile_invalid');
+          const insertedRows=await client.query(`insert into sag_stop_guard_profiles_v1(system_name,trigger_stage,mode,profile_key,specificity,concept_name,source_feeder,sport,entry_band,drop_bucket,game_bucket,crash_bucket,total_observations,recovered_count,avg_time_to_recover_ms,confidence_level,updated_at_ms)
+            select $1,$2,$3,p."profileKey",p.specificity,p."conceptName",p."sourceFeeder",p.sport,p."entryBand",p."dropBucket",p."gameBucket",p."crashBucket",p."totalObservations",p."recoveredCount",p."avgTimeToRecoverMs",p."confidenceLevel",p."updatedAtMs"
+            from jsonb_to_recordset($4::jsonb) as p("profileKey" text,specificity text,"conceptName" text,"sourceFeeder" text,sport text,"entryBand" text,"dropBucket" text,"gameBucket" text,"crashBucket" text,"totalObservations" int,"recoveredCount" int,"avgTimeToRecoverMs" bigint,"confidenceLevel" text,"updatedAtMs" bigint)`,[systemName,stage,mode,JSON.stringify(batch)]);
+          if(insertedRows.rowCount!==batch.length)throw Error('sgrl_publication_insert_count_mismatch');inserted+=batch.length;
+        }
+      }
+      if(inserted!==summary.profiles)throw Error('sgrl_publication_profile_count_mismatch');
+      await client.query(`insert into sag_stop_guard_publications_v1(system_name,mode,policy_revision,source_generation,summary,published_at_ms)
+        values($1,$2,$3,$4,$5::jsonb,$6) on conflict(system_name,mode,policy_revision) do update set source_generation=excluded.source_generation,summary=excluded.summary,published_at_ms=excluded.published_at_ms`,
+        [systemName,mode,revision,generation,JSON.stringify(summary),Date.now()]);
+      await client.query('commit');return {...summary,sourceGeneration:generation};
+    }catch(error){await client.query('rollback').catch(()=>{});throw error;}finally{client.release();}
+  }
+
   async replaceStopGuardProfiles(systemName,triggerStage,mode,profiles=[]){
+    const prefix=STOP_GUARD_RECOVERY_LEARNING.decisionPolicyRevision+'|';
+    if(profiles.some(p=>String(p.profileKey||'').startsWith(prefix)))throw Error('sgrl_atomic_publication_required');
     const client=await this.pool.connect();
     try{
       await client.query('begin');
-      await client.query('delete from sag_stop_guard_profiles_v1 where system_name=$1 and trigger_stage=$2 and mode=$3',[systemName,triggerStage,mode]);
+      await client.query('delete from sag_stop_guard_profiles_v1 where system_name=$1 and trigger_stage=$2 and mode=$3 and left(profile_key,length($4))<>$4',[systemName,triggerStage,mode,prefix]);
       for(const p of profiles){
         await client.query(`insert into sag_stop_guard_profiles_v1(
           system_name,trigger_stage,mode,profile_key,specificity,concept_name,source_feeder,sport,entry_band,drop_bucket,game_bucket,crash_bucket,

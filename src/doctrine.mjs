@@ -885,6 +885,7 @@ export const STOP_GUARD_RECOVERY_LEARNING = Object.freeze({
   version: 'SGRL1',
   role: 'hunter_only_full_executable_fee_adjusted_durable_recovery',
   decisionEvidenceMode: 'SIMULATION',
+  decisionPolicyRevision: 'SGRL1-VERIFIED-CORPUS-A5',
   minimumNetPerOriginalContractCents: 1,
   minimumPositiveConfirmations: 2,
   minimumPositiveDurationMs: 1000,

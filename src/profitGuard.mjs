@@ -19,7 +19,7 @@ import { FEEDER_CONCEPTS, PORTFOLIO_CONCEPTS, ULTIMATE_STOP_GUARD, STOP_LOSS_WAT
 import { isShadowSaintEntry } from './doctrine.mjs';
 import { advanceAthenaExitState, athenaExitTelemetry, frozenAthenaX1MinimumProfitNetPerOriginal, athenaX1PolicyRevisionAccepted } from './athenaExit.mjs';
 import { assessAthenaBrain } from './athena.mjs';
-import { classifyDeterministic } from './learning.mjs';
+import { classifyDeterministic, captureStopGuardLearningTrigger, SGRL_CAUSAL_REVISION, stopGuardQuantityPair } from './learning.mjs';
 
 // The capability is module-private and is used ONLY by the hermetic virtual journal below.
 // A fully reconciled losing Aries-Capricorn position may authorize Aquarius;
@@ -1214,10 +1214,10 @@ export class ProfitGuard {
     }).catch(() => null);
   }
 
-  async beginStopGuardLearningEpisode(entry, triggerStage, { triggerPriceCents=0, triggerLossCents=0, dangerLineCents=0, crash=null, coverageKind='causal_from_trigger', atMs=Date.now() } = {}) {
+  async beginStopGuardLearningEpisode(entry, triggerStage, { triggerPriceCents=0, triggerLossCents=0, dangerLineCents=0, crash=null, coverageKind='causal_from_trigger', atMs=Date.now(), triggerWitness=null } = {}) {
     if (typeof this.learning?.beginStopGuardRecoveryEpisode !== 'function') return null;
     try {
-      return await this.learning.beginStopGuardRecoveryEpisode(entry, { triggerStage, triggerPriceCents, triggerLossCents, dangerLineCents, crash, coverageKind, atMs });
+      return await this.learning.beginStopGuardRecoveryEpisode(entry, { triggerStage, triggerPriceCents, triggerLossCents, dangerLineCents, crash, coverageKind, atMs, triggerWitness });
     } catch (error) {
       await this.audit('stop_guard_recovery_learning_episode_error', {
         id:entry?.id, ticker:entry?.ticker, concept:entry?.conceptName, triggerStage,
@@ -1244,16 +1244,18 @@ export class ProfitGuard {
 
   async verifyFrozenAuroraTouch(entry, q, dangerLineCents) {
     const danger=Math.max(0,n(dangerLineCents));
-    const now=Date.now();
     await this.market.ensureFreshBook(entry.ticker, STOP_LOSS_WATCHDOG.maximumBookAgeMs).catch(()=>null);
+    const now=Date.now();
     const freshQ=this.market.getQuote(entry.ticker)||q;
     const book=this.market.getBook?.(entry.ticker);
     const bookMs=n(book?.updatedAtMs,n(freshQ?.updatedAtMs));
     const ageMs=bookMs>0?now-bookMs:Infinity;
     const bid=n(freshQ?.yesBid),ask=n(freshQ?.yesAsk);
     const bookFresh=Boolean(book&&bookMs>0&&ageMs>=-STOP_LOSS_WATCHDOG.maximumFutureBookSkewMs&&ageMs<=STOP_LOSS_WATCHDOG.maximumBookAgeMs&&!freshQ?.bookInvalid&&bid>0&&ask>0&&bid<=ask);
-    const exec=bookFresh?this.market.executableBid?.(entry.ticker,1,1):null;
-    const executable=Boolean(exec&&n(exec.filled)>=1&&n(exec.avgCents)>0);
+    const residual=stopGuardQuantityPair(entry.count,entry.remainingCount)?.trackedCount;
+    const probeQty=residual==null?0:Math.min(1,residual);
+    const exec=bookFresh&&probeQty>0?this.market.executableBid?.(entry.ticker,probeQty,1):null;
+    const executable=Boolean(exec?.full&&n(exec.filled)+1e-9>=probeQty&&probeQty>0&&n(exec.avgCents)>0);
     const executableBidCents=executable?n(exec.avgCents):0;
     const confirmed=Boolean(bookFresh&&executable&&bid<=danger+1e-9&&executableBidCents<=danger+1e-9);
     let reason='verified_executable_touch';
@@ -1325,7 +1327,9 @@ export class ProfitGuard {
 
     const lossThresholds=this.stopLossWatchdogThresholds(entry);
     let state=stopLossWatchdogState(entry);
-    const optimisticNet0=this.aggregateExecutableNetCents(entry,remainingCount(entry),bid0,settings);
+    const quantities=stopGuardQuantityPair(entry.count,entry.remainingCount);
+    if(!quantities)return {handled:true,result:{protected:true,action:'stop_guard_quantity_unverified',guardState:'STOP_GUARD_QUANTITY_UNVERIFIED'}};
+    const optimisticNet0=this.aggregateExecutableNetCents(entry,quantities.trackedCount,bid0,settings);
     const optimisticLoss0=optimisticNet0==null?0:Math.max(0,-optimisticNet0);
     if (!state && optimisticLoss0 + 1e-9 < lossThresholds.wakeLossCents) return { handled:false };
 
@@ -1336,12 +1340,12 @@ export class ProfitGuard {
     const bookMs=n(book?.updatedAtMs,n(freshQ?.updatedAtMs));
     const bookAgeMs=bookMs>0?Date.now()-bookMs:Infinity;
     const bookFresh=Boolean(book&&bookMs>0&&bookAgeMs>=-STOP_LOSS_WATCHDOG.maximumFutureBookSkewMs&&bookAgeMs<=STOP_LOSS_WATCHDOG.maximumBookAgeMs&&!freshQ?.bookInvalid&&bid>0&&ask>0&&bid<=ask);
-    const count=Math.max(1,remainingCount(entry));
+    const count=remainingCount(entry);
     const optimisticNet=this.aggregateExecutableNetCents(entry,count,bid,settings);
     const optimisticLoss=optimisticNet==null?0:Math.max(0,-optimisticNet);
     const exec=bookFresh?this.market.executableBid?.(entry.ticker,count,1):null;
     const executableFull=Boolean(exec?.full&&n(exec.filled)+1e-9>=count&&n(exec.avgCents)>0);
-    const executableNet=executableFull?this.aggregateExecutableNetCents(entry,count,n(exec.avgCents),settings):null;
+    const executableNet=executableFull?this.aggregateExecutableNetCents(entry,count,n(exec.avgCents),settings,exec?.consumedLevels):null;
     const executableLoss=executableNet==null?0:Math.max(0,-executableNet);
     const observedLoss=Math.max(optimisticLoss,executableLoss);
 
@@ -1351,7 +1355,9 @@ export class ProfitGuard {
     const now=Date.now();
     const observedBookMs=Math.max(1,bookMs||n(freshQ?.updatedAtMs,now));
     const currentDrop=Math.max(0,n(entry.entryPriceCents)-bid);
-    const refreshProfile=!state||now-n(state.profileUpdatedAtMs)>=60_000;
+    const triggerSnapshot=!state?captureStopGuardLearningTrigger(entry,{triggerStage:'SLW1',triggerPriceCents:executableFull?n(exec.avgCents,bid):bid,triggerLossCents:observedLoss,dangerLineCents:danger,crash:typeof this.learning?.crashState==='function'?this.learning.crashState(entry.ticker)||{}:{},coverageKind:'causal_from_trigger',atMs:now},freshQ,book):null;
+    const refreshProfile=!state||now-n(state.profileUpdatedAtMs)>=60_000
+      ||(state.profile!=null&&state.profile.decisionPolicyRevision!==STOP_GUARD_RECOVERY_LEARNING.decisionPolicyRevision);
     const profile=refreshProfile?await this.stopLossWatchdogLearningProfile(entry,bid,{triggerDropCents:state?.recoveryLearningTriggerDropCents??currentDrop,crashBucket:state?.recoveryLearningCrashBucket||null}):(state.profile||null);
     const crash=typeof this.learning?.crashState==='function'?(this.learning.crashState(entry.ticker)||{}):{};
 
@@ -1366,8 +1372,9 @@ export class ProfitGuard {
         recoveryLearningTriggerDropCents:currentDrop,recoveryLearningCrashBucket:String(profile?.crashBucket||'UNKNOWN'),recoveryLearningGameMinutesAtEntry:gameMinutesAtHunterEntry(entry),recoveryLearningEpisodeVersion:null,recoveryLearningCoverageKind:'causal_from_trigger',crash:{phase:String(crash.phase||'NORMAL'),lowerLowCount:n(crash.lowerLowCount),reboundCents:n(crash.reboundCents),stableObservations:n(crash.stableObservations),upwardTicks:n(crash.upwardTicks)},
       };
       await this.audit('slw1_armed',{id:entry.id,ticker:entry.ticker,concept:entry.conceptName,bidCents:bid,currentLossCents:observedLoss,wakeLossCents:lossThresholds.wakeLossCents,stakeBasisCents:lossThresholds.basisStakeCents,stakeNormalizationRevision:lossThresholds.policyRevision,executableFull,learningRate:profile?.smoothedRecoveryRate??null,learningObservations:profile?.totalObservations??0,learningSpecificity:profile?.specificity??null,learningEvidenceVersion:profile?.evidenceVersion??STOP_GUARD_RECOVERY_LEARNING.version});
-      const learningEpisode=await this.beginStopGuardLearningEpisode(entry,'SLW1',{triggerPriceCents:executableFull?n(exec.avgCents,bid):bid,triggerLossCents:observedLoss,dangerLineCents:danger,crash,coverageKind:'causal_from_trigger',atMs:now});
-      if(learningEpisode) state={...state,recoveryLearningEpisodeVersion:STOP_GUARD_RECOVERY_LEARNING.version,recoveryLearningCoverageKind:learningEpisode.coverageKind||'causal_from_trigger'};
+      state.recoveryLearningTrigger=triggerSnapshot;
+      const learningEpisode=await this.beginStopGuardLearningEpisode(triggerSnapshot.entry,'SLW1',triggerSnapshot.options);
+      if(learningEpisode) {state={...state,recoveryLearningEpisodeVersion:STOP_GUARD_RECOVERY_LEARNING.version,recoveryLearningCoverageKind:learningEpisode.coverageKind||triggerSnapshot.options.coverageKind};delete state.recoveryLearningTrigger;}
     } else if(bookFresh&&observedBookMs>n(state.lastObservedBookMs)){
       const priorBid=n(state.lastBidCents,bid);
       const newLow=bid<n(state.minBidCents,bid);
@@ -1382,12 +1389,10 @@ export class ProfitGuard {
     }
 
     if(state&&state.recoveryLearningEpisodeVersion!==STOP_GUARD_RECOVERY_LEARNING.version){
-      // A native R41 trigger remains causal even if its first persistence write
-      // transiently fails. Only states that genuinely predate R41 lack the
-      // causal marker and are backfilled as partial_from_upgrade.
-      const retryCoverage=state.recoveryLearningCoverageKind==='causal_from_trigger'?'causal_from_trigger':'partial_from_upgrade';
-      const migratedEpisode=await this.beginStopGuardLearningEpisode(entry,'SLW1',{triggerPriceCents:executableFull?n(exec?.avgCents,bid):bid,triggerLossCents:observedLoss,dangerLineCents:danger,crash,coverageKind:retryCoverage,atMs:now});
-      if(migratedEpisode) state={...state,recoveryLearningEpisodeVersion:STOP_GUARD_RECOVERY_LEARNING.version,recoveryLearningCoverageKind:migratedEpisode.coverageKind||retryCoverage};
+      const snapshot=state.recoveryLearningTrigger?.version===SGRL_CAUSAL_REVISION?state.recoveryLearningTrigger:null;
+      const retryCoverage=snapshot?.options?.coverageKind||'partial_from_upgrade';
+      const migratedEpisode=await this.beginStopGuardLearningEpisode(snapshot?.entry||entry,'SLW1',snapshot?.options||{triggerPriceCents:executableFull?n(exec?.avgCents,bid):bid,triggerLossCents:observedLoss,dangerLineCents:danger,crash,coverageKind:retryCoverage,atMs:now});
+      if(migratedEpisode) {state={...state,recoveryLearningEpisodeVersion:STOP_GUARD_RECOVERY_LEARNING.version,recoveryLearningCoverageKind:migratedEpisode.coverageKind||retryCoverage};delete state.recoveryLearningTrigger;}
     }
 
     const spreadOk=ask>0&&(ask-bid)<=conceptMaxSpread(settings,entry.conceptName);
@@ -1557,6 +1562,7 @@ export class ProfitGuard {
     if (FEEDER_CONCEPTS.has(entry.conceptName) || Boolean(q?.result) || finalMarket(q)) return { handled:false };
     let bid = n(q?.yesBid);
     if (bid <= 0) return { handled:false };
+    if(!stopGuardQuantityPair(entry.count,entry.remainingCount))return {handled:true,result:{protected:true,action:'stop_guard_quantity_unverified',guardState:'STOP_GUARD_QUANTITY_UNVERIFIED'}};
     const coffin=entry?.entryConfig?.freezingCoffin;
     if(!recoveryOwnsIndependentAurora(entry)&&coffin?.frozen===true&&coffin?.enabled===true&&n(coffin.maxDropCents)>0){
       const coffinDanger=n(coffin.dangerPriceCents, n(entry.entryPriceCents)-n(coffin.maxDropCents));
@@ -1608,7 +1614,9 @@ export class ProfitGuard {
     const penetrationCents = Math.max(0, danger - bid);
     const zone = stopGuardZone(penetrationCents);
     const currentDropCents=Math.max(0,n(entry.entryPriceCents)-bid);
-    const refreshProfile = !state || now - n(state.profileUpdatedAtMs) >= 60_000;
+    const triggerSnapshot=!state?captureStopGuardLearningTrigger(entry,{triggerStage:'USG1',triggerPriceCents:bid,triggerLossCents:Math.max(0,-n(this.aggregateExecutableNetCents(entry,remainingCount(entry),bid,settings))),dangerLineCents:danger,crash:typeof this.learning?.crashState==='function'?this.learning.crashState(entry.ticker)||{}:{},coverageKind:'causal_from_trigger',atMs:now},q,this.market.getBook?.(entry.ticker)):null;
+    const refreshProfile = !state || now - n(state.profileUpdatedAtMs) >= 60_000
+      || (state.profile!=null&&state.profile.decisionPolicyRevision!==STOP_GUARD_RECOVERY_LEARNING.decisionPolicyRevision);
     const profile = refreshProfile
       ? await this.stopGuardLearningProfile(entry,bid,penetrationCents,{triggerDropCents:state?.recoveryLearningTriggerDropCents??currentDropCents,crashBucket:state?.recoveryLearningCrashBucket||null})
       : (state.profile || null);
@@ -1658,8 +1666,9 @@ export class ProfitGuard {
         learningEvidenceVersion:profile?.evidenceVersion ?? STOP_GUARD_RECOVERY_LEARNING.version,
         auroraTouchVerified:frozenAurora?Boolean(state.auroraTouchVerifiedAtMs):null,
       });
-      const learningEpisode=await this.beginStopGuardLearningEpisode(entry,'USG1',{triggerPriceCents:bid,triggerLossCents:Math.max(0,-n(this.aggregateExecutableNetCents(entry,Math.max(1,remainingCount(entry)),bid,settings))),dangerLineCents:danger,coverageKind:'causal_from_trigger',atMs:now});
-      if(learningEpisode) state={...state,recoveryLearningEpisodeVersion:STOP_GUARD_RECOVERY_LEARNING.version,recoveryLearningCoverageKind:learningEpisode.coverageKind||'causal_from_trigger'};
+      state.recoveryLearningTrigger=triggerSnapshot;
+      const learningEpisode=await this.beginStopGuardLearningEpisode(triggerSnapshot.entry,'USG1',triggerSnapshot.options);
+      if(learningEpisode) {state={...state,recoveryLearningEpisodeVersion:STOP_GUARD_RECOVERY_LEARNING.version,recoveryLearningCoverageKind:learningEpisode.coverageKind||triggerSnapshot.options.coverageKind};delete state.recoveryLearningTrigger;}
     } else {
       const previousZone = state.zone;
       const freshObservation = observedMs > n(state.lastObservedQuoteMs);
@@ -1708,9 +1717,10 @@ export class ProfitGuard {
     }
 
     if(state&&state.recoveryLearningEpisodeVersion!==STOP_GUARD_RECOVERY_LEARNING.version){
-      const retryCoverage=state.recoveryLearningCoverageKind==='causal_from_trigger'?'causal_from_trigger':'partial_from_upgrade';
-      const migratedEpisode=await this.beginStopGuardLearningEpisode(entry,'USG1',{triggerPriceCents:bid,triggerLossCents:Math.max(0,-n(this.aggregateExecutableNetCents(entry,Math.max(1,remainingCount(entry)),bid,settings))),dangerLineCents:danger,coverageKind:retryCoverage,atMs:now});
-      if(migratedEpisode) state={...state,recoveryLearningEpisodeVersion:STOP_GUARD_RECOVERY_LEARNING.version,recoveryLearningCoverageKind:migratedEpisode.coverageKind||retryCoverage};
+      const snapshot=state.recoveryLearningTrigger?.version===SGRL_CAUSAL_REVISION?state.recoveryLearningTrigger:null;
+      const retryCoverage=snapshot?.options?.coverageKind||'partial_from_upgrade';
+      const migratedEpisode=await this.beginStopGuardLearningEpisode(snapshot?.entry||entry,'USG1',snapshot?.options||{triggerPriceCents:bid,triggerLossCents:Math.max(0,-n(this.aggregateExecutableNetCents(entry,remainingCount(entry),bid,settings))),dangerLineCents:danger,coverageKind:retryCoverage,atMs:now});
+      if(migratedEpisode) {state={...state,recoveryLearningEpisodeVersion:STOP_GUARD_RECOVERY_LEARNING.version,recoveryLearningCoverageKind:migratedEpisode.coverageKind||retryCoverage};delete state.recoveryLearningTrigger;}
     }
 
     if (observedMs > n(state.lastObservedQuoteMs) && bid >= danger + ULTIMATE_STOP_GUARD.reclaimBufferCents) {
@@ -1744,8 +1754,9 @@ export class ProfitGuard {
 
     let executableFull = false;
     let executableAvgCents = null;
+    let executableLevels=null;
     let spreadOk = (n(q?.yesAsk) - bid) <= conceptMaxSpread(settings, entry.conceptName);
-    const qty=Math.max(1,remainingCount(entry));
+    const qty=remainingCount(entry);
     const lossThresholds=this.stopLossWatchdogThresholds(entry);
     const optimisticEconomicNet=this.aggregateExecutableNetCents(entry,qty,bid,settings);
     const optimisticEconomicLoss=optimisticEconomicNet==null?0:Math.max(0,-optimisticEconomicNet);
@@ -1759,11 +1770,12 @@ export class ProfitGuard {
       spreadOk = n(freshQ?.yesAsk) > 0 && (n(freshQ.yesAsk) - freshBid) <= conceptMaxSpread(settings, entry.conceptName);
       const book=this.market.getBook?.(entry.ticker);
       const bookMs=n(book?.updatedAtMs,n(freshQ?.updatedAtMs));
-      const bookAge=bookMs>0?now-bookMs:Infinity;
+      const bookAge=bookMs>0?Date.now()-bookMs:Infinity;
       const bookFresh=Boolean(book&&bookMs>0&&bookAge>=-STOP_LOSS_WATCHDOG.maximumFutureBookSkewMs&&bookAge<=STOP_LOSS_WATCHDOG.maximumBookAgeMs&&!freshQ?.bookInvalid);
       const exec = bookFresh?this.market.executableBid?.(entry.ticker, qty, 1):null;
       executableFull = Boolean(exec?.full && n(exec.filled) + 1e-9 >= qty && n(exec.avgCents) > 0);
       executableAvgCents = executableFull ? n(exec.avgCents) : null;
+      executableLevels=executableFull?exec?.consumedLevels:null;
     }
 
     const structureStrong = n(state.reboundFromTroughCents) >= ULTIMATE_STOP_GUARD.minimumReboundCents
@@ -1776,7 +1788,7 @@ export class ProfitGuard {
     state.executableAvgCents = executableAvgCents;
 
     if(executableFull){
-      const executableEconomicNet=this.aggregateExecutableNetCents(entry,qty,executableAvgCents,settings);
+      const executableEconomicNet=this.aggregateExecutableNetCents(entry,qty,executableAvgCents,settings,executableLevels);
       const executableEconomicLoss=executableEconomicNet==null?0:Math.max(0,-executableEconomicNet);
       const lossAgeMs=Math.max(0,now-n(retainedWatchdog?.armedAtMs,state.armedAtMs));
       const watchdogLiveDeteriorating=Boolean(retainedWatchdog?.liveDeteriorating)
@@ -1864,7 +1876,7 @@ export class ProfitGuard {
     // book contains enough depth. Otherwise retain the observed best bid rather
     // than fabricating depth that was not present.
     const hasExecutableBook = typeof this.market.executableBid === 'function';
-    const exec = this.market.executableBid?.(entry.ticker, Math.max(1, count), 1);
+    const exec = Number.isFinite(Number(count))&&Number(count)>0?this.market.executableBid?.(entry.ticker, Number(count), 1):null;
     if (exec?.full && n(exec.avgCents) > 0) return Math.round(n(exec.avgCents));
     if (requireFull && hasExecutableBook) return null;
     return Math.round(bid);
@@ -6433,7 +6445,7 @@ export class ProfitGuard {
           executableNetCents=this.fullPositionCounterfactualNetCents(e,finalPayout,s,{settlement:true});
           executableObservedAtMs=Math.max(n(q?.updatedAtMs,now),n(e.closedAtMs));
         }else if(bookFresh&&typeof this.market.executableBid==='function'){
-          const qty=Math.max(1,n(e.count));
+          const qty=n(e.count);
           const exec=this.market.executableBid(e.ticker,qty,1);
           if(exec?.full&&n(exec.filled)+1e-9>=qty&&Number.isFinite(Number(exec.avgCents))){
             executableBidCents=n(exec.avgCents);
@@ -6469,7 +6481,7 @@ export class ProfitGuard {
       }
 
       if (needsRecoveryResearch) {
-        const price = this.researchPrice(e, q, Math.max(1, n(e.count)), { requireFull:true });
+        const price = this.researchPrice(e, q, n(e.count), { requireFull:true });
         if (price != null) {
           const observedAtMs = Math.max(n(e.closedAtMs), n(q?.updatedAtMs, now));
           if (e.recoveryToEntryAtMs == null && price >= n(e.entryPriceCents)) patch.recoveryToEntryAtMs = observedAtMs;
