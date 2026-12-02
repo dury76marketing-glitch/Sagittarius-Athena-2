@@ -7,6 +7,13 @@ import {shadowScope,sameShadowScope,executionSettingsHash} from './shadowProtoco
 import {INFINITY_BREAK,ATHENA_EXIT_INTELLIGENCE} from './doctrine.mjs';
 import {athenaAttemptDisposition} from './athenaAttemptDisposition.mjs';
 
+// The LP-V5 parent-funded scale-in route is independent of the legacy
+// commander / CI1 / Galactic initial-entry lanes. An enabled card is not
+// permission to schedule a route that createHunter must always reject.
+export function directAttackRouteRefusal(concept){
+  return String(concept||'')==='Lightning Plasma'?'lightning_parent_scale_in_required':null;
+}
+
 export const R50_EXECUTION_CONTRACT='R50-EXECUTION-CONTRACT-V2';
 const LEGACY_R50_EXECUTION_CONTRACT='R50-EXECUTION-CONTRACT-V1';
 export function captureExecutionAuthority(settings,revision=0,concept='Athena Exclamation'){
@@ -97,7 +104,7 @@ export function classifyEntryRetry(reason,{now=Date.now(),expiresAtMs=null,owned
   if(expires>0&&now>=expires)return {status:'EXPIRED',reason:'authorization_expired',retryNotBeforeMs:null,trigger:null};
   if(/(?:^|_)expired$|authorization_expired|bolt_expired/i.test(reason))
     return {status:'EXPIRED',reason,retryNotBeforeMs:null,trigger:null};
-  if(/one_entry_per_crash_episode|shadow_source_already_consumed|model_disabled|source_identity_missing|ticker_mismatch|(?:^|_)(?:market_final|game_final|game_market_terminal|market_terminal)$/i.test(reason))
+  if(/one_entry_per_crash_episode|shadow_source_already_consumed|model_disabled|source_identity_missing|ticker_mismatch|^lightning_parent_scale_in_required$|(?:^|_)(?:market_final|game_final|game_market_terminal|market_terminal)$/i.test(reason))
     return {status:'TERMINAL',reason,retryNotBeforeMs:null,trigger:null};
   if(/execution_authority_changed|execution_settings_changed|runtime_scope_changed|runtime_fence_changed/i.test(reason))
     return {status:'REQUALIFY',reason,retryNotBeforeMs:now,trigger:'fresh_authority'};

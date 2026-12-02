@@ -906,7 +906,47 @@ function atomicMilestoneType(type) {
   return t.includes('game') || t.includes('match');
 }
 
-// A6: only fields used to establish sporting identity and schedule participate
+// A7: Provider types are schema labels, not a declaration of event scope.
+// Named aliases are accepted ONLY for the provider's sole outcome event and
+// exact related membership. Multi-leg soccer / hockey tournament labels need
+// an additional unique external fixture URN; a tournament, league, tie or
+// series identity alone is never sufficient. No substring alias matching.
+const PROVIDER_MATCH_ALIASES=Object.freeze({
+  tennis_tournament_singles:{series:/^KX(?:ITFW?|ATP(?:CHALLENGER)?|WTA(?:CHALLENGER)?)MATCH$/,singleFixtureRequired:false,liveTypes:['tennis_tournament_singles','tennis_match','tennis_singles_match']},
+  soccer_tournament_multi_leg:{series:/^KX[A-Z0-9]{2,44}GAME$/,singleFixtureRequired:true,liveTypes:['soccer_tournament_multi_leg','soccer_game','soccer_match']},
+  hockey_tournament:{series:/^KX[A-Z0-9]{2,44}GAME$/,singleFixtureRequired:true,liveTypes:['hockey_tournament','hockey_game','hockey_match']},
+});
+function providerFixtureEvidence(m){
+  const ids=m?.source_ids;
+  const malformed=Boolean((ids!=null&&(typeof ids!=='object'||Array.isArray(ids)||Object.values(ids).some(v=>typeof v!=='string')))
+    ||(m?.source_id!=null&&typeof m.source_id!=='string'));
+  const values=[...(typeof m?.source_id==='string'?[m.source_id]:[]),
+    ...(ids&&typeof ids==='object'&&!Array.isArray(ids)?Object.values(ids).filter(v=>typeof v==='string'):[])];
+  const eventIds=[...new Set(values.filter(v=>/^sr:sport_event:[0-9]+$/.test(v)))].sort();
+  const aggregate=values.some(v=>/^sr:(?:tournament|season|stage|competition|tie|series):/i.test(v));
+  return {eventIds,malformed,aggregate};
+}
+function providerMatchScope(m,event){
+  const alias=String(m?.type||'').trim().toLowerCase();
+  const rule=Object.hasOwn(PROVIDER_MATCH_ALIASES,alias)?PROVIDER_MATCH_ALIASES[alias]:null;
+  if(!rule)return {alias:null,accepted:atomicMilestoneType(m?.type),reason:atomicMilestoneType(m?.type)?'native_atomic_type':'unsupported_type'};
+  const p=m.primary_event_tickers||[],r=m.related_event_tickers||[];
+  const shape=/^(KX[A-Z0-9]{3,48})-[0-9]{2}[A-Z]{3}[0-9]{2}[A-Z0-9]+$/.exec(event);
+  const f=providerFixtureEvidence(m);
+  let reason='provider_atomic_match_alias';
+  if(token(m.category)!=='sports')reason='alias_wrong_category';
+  else if(!shape||!rule.series.test(shape[1]))reason='alias_event_family_unverified';
+  else if(p.length!==1||p[0]!==event||!r.includes(event))reason='alias_exact_sole_primary_required';
+  else if(f.malformed||f.aggregate||f.eventIds.length>1)reason='alias_fixture_identity_conflict';
+  else if(rule.singleFixtureRequired&&f.eventIds.length!==1)reason='alias_single_fixture_id_required';
+  return {alias,accepted:reason==='provider_atomic_match_alias',reason,fixtureCount:f.eventIds.length};
+}
+function aliasLiveTypeAccepted(m,liveType){
+  const alias=String(m?.type||'').trim().toLowerCase();
+  return !Object.hasOwn(PROVIDER_MATCH_ALIASES,alias)||PROVIDER_MATCH_ALIASES[alias].liveTypes.includes(String(liveType||'').trim().toLowerCase());
+}
+
+// A6/A7: only fields used to establish sporting identity and schedule participate
 // in duplicate comparison. Descriptions/unused provider details confer no authority.
 export function validMilestoneRow(m){
   const list=v=>Array.isArray(v)&&v.every(x=>typeof x==='string'&&x.trim()!=='');
@@ -922,8 +962,10 @@ export function validMilestoneRow(m){
 }
 function milestoneBindingKey(m){
   const list=v=>[...new Set(v||[])].sort();
+  const alias=String(m.type||'').trim().toLowerCase();
+  const fixture=Object.hasOwn(PROVIDER_MATCH_ALIASES,alias)?{...providerFixtureEvidence(m),primaryCount:(m.primary_event_tickers||[]).length}:null;
   return JSON.stringify([m.id,token(m.category),token(m.type),list(m.primary_event_tickers),
-    list(m.related_event_tickers),ms(m.start_date)||null,ms(m.end_date)||null]);
+    list(m.related_event_tickers),ms(m.start_date)||null,ms(m.end_date)||null,fixture]);
 }
 export function deduplicateMilestoneRows(rows){
   const seen=new Set(),out=[];
@@ -947,11 +989,12 @@ function milestoneCatalogueEvidence(rows,event){
     &&rows.httpFailure!==true&&rows.malformed!==true&&rows.repeatedCursor!==true;
   const counts={rows:Array.isArray(rows)?rows.length:0,malformed,duplicateConflicts:conflicts.length,
     wrongAssociation:valid.filter(m=>!association(m)).length,
-    unsupported:valid.filter(m=>association(m)&&(!['sports','esports'].includes(token(m.category))||!atomicMilestoneType(m.type))).length};
+    unsupported:valid.filter(m=>association(m)&&(!['sports','esports'].includes(token(m.category))||!providerMatchScope(m,event).accepted)).length};
   const details=valid.filter(m=>association(m)||conflicts.includes(m.id)).slice(0,8).map(m=>({
     id:cleanString(m.id,100),category:cleanString(m.category,40),type:cleanString(m.type,80),
     primary:(m.primary_event_tickers||[]).includes(event),related:(m.related_event_tickers||[]).includes(event),
-    startMs:ms(m.start_date)||null,endMs:ms(m.end_date)||null}));
+    primaryCount:(m.primary_event_tickers||[]).length,relatedCount:(m.related_event_tickers||[]).length,
+    scope:providerMatchScope(m,event),startMs:ms(m.start_date)||null,endMs:ms(m.end_date)||null}));
   return {valid,conflicts,summary:{complete,...counts,details,transport:rows?.discoveryReceipt||null}};
 }
 // Restored historical identity is a lookup hint only. Never infer identity
@@ -978,7 +1021,8 @@ export function selectEventMilestone(milestones, eventTicker) {
   for (const m of valid) {
     const category = token(m.category);
     if (category !== 'sports' && category !== 'esports') continue;
-    if (!atomicMilestoneType(m.type)) continue;
+    const scope=providerMatchScope(m,event);
+    if (!scope.accepted) continue;
     const primary = Array.isArray(m.primary_event_tickers) ? m.primary_event_tickers.map(String) : [];
     const related = Array.isArray(m.related_event_tickers) ? m.related_event_tickers.map(String) : [];
     const inPrimary = primary.includes(event);
@@ -986,7 +1030,7 @@ export function selectEventMilestone(milestones, eventTicker) {
     if (!inPrimary && !inRelated) continue;
     let score = inPrimary ? 300 : 200;
     const t = token(m.type);
-    if (t.includes('match')) score += 20;
+    if (t.includes('match') || scope.alias) score += 20;
     if (t.includes('game')) score += 20;
     if (primary.length === 1 && inPrimary) score += 10;
     scored.push({ milestone: m, score });
@@ -1468,12 +1512,12 @@ export class GameClockAuthority {
           const stored=this.setBoundedCache(this.milestoneCache, cacheKey, { atMs:Number(this.now()), value });
           return stored?.value??value;
         }
-        // Scan-time authority resolves whole batches. If the reusable complete
-        // series page has no exact atomic milestone, stop here; the mandatory
-        // force-fresh pre-entry boundary may perform one exact related-event
-        // lookup after the negative-cache interval.
-        if (!forceFresh && !seriesError && !directOnSeriesMiss) {
-          const value = { ...seriesSelection, discoverySource:'series_events_with_milestones', directReason:null, directError:null, seriesError:null };
+        // Ordinary scans reuse the shared series result, including failures.
+        // Never fan a single failed series request out into N direct requests.
+        // Entry, bounded scouts and conflict renewal still get the direct path.
+        if (!forceFresh && !directOnSeriesMiss && !afterObservationMs) {
+          const value = { ...seriesSelection, discoverySource:'series_events_with_milestones', directReason:null, directError:null, seriesError,
+            ...(seriesError?{milestone:null,reason:'milestone_lookup_failed',error:seriesError}: {}) };
           const stored=this.setBoundedCache(this.milestoneCache, cacheKey, { atMs:Number(this.now()), value });
           return stored?.value??value;
         }
@@ -1639,7 +1683,7 @@ export class GameClockAuthority {
     const selected=entry.slice(-32);const remaining=48-selected.length;
     selected.push(...scan.slice(-remaining));
     const retained=entry.length+scan.length;
-    return {version:'A6-SPORTING-DISCOVERY-1',totalResolutions:this.discoveryReceiptCount,
+    return {version:'A7-SPORTING-DISCOVERY-2',totalResolutions:this.discoveryReceiptCount,
       retainedReceipts:retained,maximumRetainedReceipts:256,exportedReceipts:selected.length,
       truncated:this.discoveryReceiptCount>retained||retained>selected.length,
       rule:'Latest per event and intent class; up to 32 entry-intent receipts, then recent scans, maximum 48. Counts are resolutions not distinct trades.',
@@ -1909,6 +1953,19 @@ export class GameClockAuthority {
         liveIdentityProblem = 'missing_milestone_id';
       }
       const liveIdentityValid = liveClass.milestoneId === expectedMilestoneId;
+      // A new alias must also receive a compatible whole-fixture LIVE schema.
+      // Do not turn a mismatched/absent schema into a sticky terminal fact,
+      // or fall through to activity-only start inference. Retry fresh evidence.
+      if(!aliasLiveTypeAccepted(milestone,liveClass.type)){
+        discoveryTrace.liveType=liveClass.type||null;
+        discoveryTrace.expectedMatchType=milestoneMeta.milestoneType;
+        const retained=prior?.phase==='CONFLICT'||prior?.confirmed||prior?.phase==='BOUNDED'||prior?.phase==='SCHEDULE_LIVE';
+        const denied={...milestoneMeta,...retainedPregame,occurrenceTimeMs,entryAuthorized:false,
+          evidenceObservedAtMs:null,authorizationReason:null,authorizationSource:null,
+          reason:'provider_match_live_schema_unverified',evidence:{liveData:liveClass,liveError}};
+        return retained?{...prior,...denied,lastCheckedAtMs:decisionNow()}
+          :makeLiveUnknown(event,decisionNow(),'provider_match_live_schema_unverified',denied);
+      }
 
       if (liveIdentityValid && liveClass.classification === 'final') {
         if(priorConflict&&(!requestAfter(liveRecord,conflictFence)

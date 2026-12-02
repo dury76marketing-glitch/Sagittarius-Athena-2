@@ -59,7 +59,7 @@ import { phoenixSignalActive, revalidatePhoenixQualification } from './phoenix.m
 
 // Opaque, process-local preparation tokens. They never enter a ledger, an API
 // request, a settings card or any broker path.
-import {captureExecutionAuthority,executionAuthorityCurrent,scopedCi1EpisodeKey,scopedCi1EntryConsumes,ci1ScopeSelectors,selectedAthenaTarget,classifyEntryRetry,ci1StableConsumption} from './r50ExecutionContract.mjs';
+import {captureExecutionAuthority,executionAuthorityCurrent,scopedCi1EpisodeKey,scopedCi1EntryConsumes,ci1ScopeSelectors,selectedAthenaTarget,classifyEntryRetry,ci1StableConsumption,directAttackRouteRefusal} from './r50ExecutionContract.mjs';
 const pendingAthenaShadowBatches=new WeakMap();
 const nowId = () => randomUUID();
 
@@ -2584,7 +2584,10 @@ export class StrategyEngine {
     if(concept==='Lightning Plasma' && (lightningPlasmaScaleIn!==true
       ||independentRecovery===true||starlightModelClone===true||legacyCompatibility===true
       ||starlightRecovery===true||!String(parentStarlightId||sourceTradeId||'')
-      ||(parentStarlightId&&sourceTradeId&&String(parentStarlightId)!==String(sourceTradeId))))return null;
+      ||(parentStarlightId&&sourceTradeId&&String(parentStarlightId)!==String(sourceTradeId)))){
+      if(executionOutcome)Object.assign(executionOutcome,{reason:lightningPlasmaScaleIn===true?'lightning_scale_in_parent_authority_invalid':directAttackRouteRefusal(concept),stage:'PARENT_AUTHORITY'});
+      return null;
+    }
     // Snapshot the ORIGINAL committed operator card before deriving clone-only
     // effective LP/Arrow settings. Comparing the derived card to the live raw
     // card would reject every clone at the final setting-authority gate.
@@ -4507,8 +4510,10 @@ export class StrategyEngine {
     };
     const refuse=reason=>{Object.assign(outcome,{reason,stage:'CI1_QUALIFICATION'});evidence('CI1_QUALIFICATION','BLOCKED',reason);return null;};
     if(!current())return refuse('execution_authority_changed');
-    if(!CI1_WALL_CLONE.saints.includes(String(concept||'')))return null;
-    if(concept==='Recovery Hunter'||concept==='Sagittarius Justice Arrow')return null;
+    const directRouteRefusal=directAttackRouteRefusal(concept);
+    if(directRouteRefusal)return refuse(directRouteRefusal);
+    if(!CI1_WALL_CLONE.saints.includes(String(concept||'')))return refuse('ci1_attack_not_supported');
+    if(concept==='Recovery Hunter'||concept==='Sagittarius Justice Arrow')return refuse('ci1_independent_authority_required');
     if(!isModelEnabled(s,concept))return refuse('model_disabled');
     const ticker=String(q?.ticker||''),crashEpisodeId=String(watch?.crashEpisodeId||'');
     const authorizationId=String(watch?.authorizationId||`CI1-WALL-CLONE:${concept}:${crashEpisodeId}`);
@@ -4569,7 +4574,7 @@ export class StrategyEngine {
             shadowAdmissionBatch:token,stackSeat:seat>1,stackIndex:seat,stackParentId:batch.entries[0]?.id||null});
           if(!prepared){await this.audit('shadow_athena_group_deferred',{concept,ticker,multiply:batch.multiply,prepared:batch.entries.length},'warning');return null;}
         }
-        if(s.mode==='SIMULATION'&&this.enterSimulationMutation){release=this.enterSimulationMutation(simulationToken);if(!release)return null;}
+        if(s.mode==='SIMULATION'&&this.enterSimulationMutation){release=this.enterSimulationMutation(simulationToken);if(!release){Object.assign(outcome,{reason:'shadow_runtime_scope_changed',stage:'SHADOW_GROUP'});return null;}}
         const scope=await this.db.captureShadowScope(s);
         const isCurrent=()=>sameShadowScope(this.getSettings(),s)&&executionSettingsHash(this.getSettings(),concept)===batch.settingsHash
           &&batch.confirmations.every(confirm=>confirm().ok===true)
@@ -4590,7 +4595,7 @@ export class StrategyEngine {
           }
           throw error;
         }
-        if(!result.ok){evidence('SHADOW_GROUP','BLOCKED',result.reason);await this.audit('shadow_athena_group_deferred',{concept,ticker,reason:result.reason},'warning');return null;}
+        if(!result.ok){Object.assign(outcome,{reason:result.reason||'shadow_group_admission_denied',stage:'SHADOW_GROUP'});evidence('SHADOW_GROUP','BLOCKED',result.reason);await this.audit('shadow_athena_group_deferred',{concept,ticker,multiply:batch.multiply,reason:result.reason},'warning');return null;}
         evidence('SHADOW_GROUP','PASS','shadow_athena_group_committed');
         await this.audit('shadow_athena_group_opened',{concept,ticker,multiply:batch.multiply,ids:result.entries.map(e=>e.id),brokerOrderAuthority:false});
         return result.entries[0];
@@ -4673,8 +4678,10 @@ export class StrategyEngine {
     this.lastAthenaFireAbort=null;
     if(!executionAuthorityCurrent(authority,s,revision())){this.lastAthenaFireAbort='execution_authority_changed';outcome.reason=this.lastAthenaFireAbort;return null;}
     const command = decision?.fireCommand;
-    if (decision?.decision !== 'FIRE' || !command) { this.lastAthenaFireAbort='athena_fire_required'; return null; }
+    if (decision?.decision !== 'FIRE' || !command) { this.lastAthenaFireAbort='athena_fire_required';outcome.reason=this.lastAthenaFireAbort; return null; }
     const concept = String(command.selectedAttack || '');
+    const directRouteRefusal=directAttackRouteRefusal(concept);
+    if(directRouteRefusal){this.lastAthenaFireAbort=directRouteRefusal;Object.assign(outcome,{reason:directRouteRefusal,stage:'PARENT_AUTHORITY'});return null;}
     const pre = validateAthenaFireCommand(command,{concept,q,settings:s,now:Date.now()});
     if (!pre.ok) {
       this.lastAthenaFireAbort=pre.reason;outcome.reason=pre.reason;
@@ -4787,7 +4794,7 @@ export class StrategyEngine {
     const now=Date.now();
     const features=this.galacticJoinFeatures(q,bolt,sourceEntry,context);
     for(const concept of saints){
-      if(concept===sourceConcept)continue;
+      if(concept===sourceConcept||directAttackRouteRefusal(concept))continue;
       if(!isModelEnabled(s,concept))continue;
       const envelope=hunterEntryEnvelope(s,concept);
       const stakeCents=attackConfiguredStakeCents(s,concept);

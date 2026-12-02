@@ -65,7 +65,7 @@ import { LearningEngine, classifyDeterministic } from './learning.mjs';
 import { Athena, ATHENA_BRAIN, ATHENA_B2, AthenaCommander } from './athena.mjs';
 import { StrategyEngine, starlightRecoverySignalState, starlightRecoveryQuoteOrder, stampLiveEpoch, activeCosmoSources, lightningPlasmaFieldSelection, anotherDimensionQualification, crystalWallSignalState, justiceArrowSignalState, independentCi1SignalState, isModelEnabled, recoverySignalState, plasmaSignalState, isProfitableExecutableParent, followUpConfirmationState, lightningPlasmaScaleInDecision, attackMultiplySeats, lightningPlasmaLossMayArmStarlight } from './strategy.mjs';
 import { ci1EpisodeConsumptionKey, ci1EpisodeEntryConsumes, shadowSportingLifecycleReason } from './strategy.mjs';
-import {captureExecutionAuthority,executionAuthorityCurrent,ci1ScopeSelectors,classifyEntryRetry,ci1StableConsumption} from './r50ExecutionContract.mjs';
+import {captureExecutionAuthority,executionAuthorityCurrent,ci1ScopeSelectors,classifyEntryRetry,ci1StableConsumption,directAttackRouteRefusal} from './r50ExecutionContract.mjs';
 import { ProfitGuard, evaluateShadowWithOriginalGuard } from './profitGuard.mjs';
 import { GoldenEye } from './goldenEye.mjs';
 import { FEEDER_SIGNAL_INTELLIGENCE } from './feederSignalIntel.mjs';
@@ -2608,7 +2608,7 @@ export class SagittariusEngine {
   }
 
   registerObservationWatch(concept, watch={}){
-    if(!watch?.authorizationId||!watch?.crashEpisodeId)return false;
+    if(!watch?.authorizationId||!watch?.crashEpisodeId||directAttackRouteRefusal(concept))return false;
     const row={...watch,concept,parentAuthorizationId:watch.parentAuthorizationId||null};
     if(concept==='Recovery Hunter'){
       if(!(this.crystalWallWatches instanceof Map))this.crystalWallWatches=new Map();
@@ -2631,7 +2631,7 @@ export class SagittariusEngine {
     if(!q?.ticker)return false;
     if(!(this.ci1CloneWatches instanceof Map))this.ci1CloneWatches=new Map();
     const ticker=String(q.ticker),now=Date.now();
-    const saints=(CI1_WALL_CLONE.saints||[]).filter((concept)=>concept!=='Recovery Hunter'&&concept!=='Sagittarius Justice Arrow'&&concept!=='Crash Recovery Hunter'&&isModelEnabled(s,concept));
+    const saints=(CI1_WALL_CLONE.saints||[]).filter((concept)=>concept!=='Recovery Hunter'&&concept!=='Sagittarius Justice Arrow'&&concept!=='Crash Recovery Hunter'&&!directAttackRouteRefusal(concept)&&isModelEnabled(s,concept));
     if(!saints.length)return false;
     let armed=false;
     if(crashState?.episodeId){
@@ -2671,6 +2671,8 @@ export class SagittariusEngine {
     const watches=[...this.ci1CloneWatches.entries()].filter(([,w])=>String(w?.ticker||'')===ticker);
     for(const [priorKey,prior] of watches){
       const concept=String(prior.concept||'');
+      const routeRefusal=directAttackRouteRefusal(concept);
+      if(routeRefusal){this.ci1CloneWatches.delete(priorKey);this.strategy?.discardObservationWait?.(concept,ticker,prior.crashEpisodeId,routeRefusal);continue;}
       const authority=this.r50ExecutionAuthority(concept);
       if(prior.executionAuthority?.hash!==authority.hash){this.ci1CloneWatches.delete(priorKey);continue;}
       if(!saints.includes(concept))continue;
@@ -2715,6 +2717,8 @@ export class SagittariusEngine {
     const gate=this.shadowEntryGate();
     if(!gate.allowed)return defer(gate.reason||'entry_gate_not_ready');
     if(concept==='Crash Recovery Hunter'){this.ci1CloneWatches.delete(String(watchKey));return {status:'IGNORED',reason:'starlight_stop_loss_only'};}
+    const directRouteRefusal=directAttackRouteRefusal(concept);
+    if(directRouteRefusal){if(sameWatch())this.ci1CloneWatches.delete(String(watchKey));return {status:'TERMINAL',reason:directRouteRefusal};}
     if(!isModelEnabled(s,concept)){this.ci1CloneWatches.delete(String(watchKey));return {status:'IGNORED',reason:'model_disabled'};}
     if(this.ci1CloneInFlight.has(String(watchKey)))return {status:'IGNORED',reason:'in_flight'};
     const episodeKey=ci1EpisodeConsumptionKey(concept,watch.crashEpisodeId,s);

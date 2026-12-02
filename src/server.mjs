@@ -609,6 +609,14 @@ async function collectLedgerExportJob(engine,{budgetMs=15000,pageLimit=80,maxPag
       candidateFunnel:(()=>{const f=engine.entryCandidateFunnelSummary?.()||null;return f?{...f,recent:(f.recent||[]).slice(0,24)}:null;})(),
       entryPipeline:(()=>{const p=engine.strategy?.entryPipelineSummary?.()||null;return p?{...p,recent:(p.recent||[]).slice(0,24)}:null;})(),
       boltFilters:engine.atomicThunderBolt?.chokeDiagnosticSummary?.()||null,
+      sportingAuthority:(()=>{const v=engine.gameClock?.discoveryReceiptSnapshot?.();if(!v)return null;
+        const receipts=(v.receipts||[]).filter(r=>r.entryIntent).slice(-12).map(r=>({eventTicker:r.eventTicker,
+          completedAtMs:r.completedAtMs,phase:r.phase,reason:r.reason,authorized:r.authorized,
+          discoveryReason:r.discoveryReason,source:r.source,proof:r.proof,liveType:r.liveType||null,
+          expectedMatchType:r.expectedMatchType||null,seriesError:r.seriesError,directError:r.directError,
+          exactReason:r.exact?.reason||null,catalogueDetails:(r.directCatalogue?.details||r.catalogue?.details||[]).slice(0,4)}));
+        return {version:v.version,totalResolutions:v.totalResolutions,retainedReceipts:v.retainedReceipts,
+          latestEntryReceipts:receipts,scope:'bounded latest entry receipts; full diagnostic retains extended proof'};})(),
     },gaps}});
   engine.ledgerExportJob=incomplete?{status:'partial',exportId,snapshotCutoffMs:cutoff,cursor,rows,rowsBytes,expected,contextKey:key,settings,quoteSnapshot,collectionStartedAtMs}:{status:'complete',exportId,snapshotCutoffMs:cutoff};
   return {built,incomplete,cursor:engine.ledgerExportJob.cursor||null,exportId};

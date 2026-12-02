@@ -1,4 +1,4 @@
-import {selectedAthenaTarget} from './r50ExecutionContract.mjs';
+import {selectedAthenaTarget,directAttackRouteRefusal} from './r50ExecutionContract.mjs';
 import { createHash } from 'node:crypto';
 import { classifyDeterministic, profitEpisodeMetrics, profitLearningProfileKeys } from './learning.mjs';
 import { ATHENA_B2_R2_MODEL } from './athenaB2R2Model.mjs';
@@ -818,9 +818,9 @@ export function rankAthenaAttacks(bolt,settings={},memory=null,context={}){
     // SE2: Starlight Extinction (Crash Recovery Hunter) is a post-stop-loss recovery only.
     // It must not rank or FIRE on a normal Cosmo GREEN / Bolt path.
     if(concept==='Crash Recovery Hunter'&&!context?.starlightRecoveryContext?.eligible)continue;
-    if(concept==='Lightning Plasma'){
-      // AU2: Plasma ranks from eligible GREEN bands like Great Horn. Field saturation is telemetry only.
-    }
+    // LP-V5 has its own verified-parent scheduler; this is a direct FIRE.
+    // Preserve historical learning rows and the enabled parent scale-in card.
+    if(directAttackRouteRefusal(concept))continue;
     if(concept==='Athena Exclamation'){
       const candidate=context?.fieldContext?.athenaExclamationCandidate||null;
       if(!candidate||commandFinite(candidate.saintCount,0)<ATHENA_EXCLAMATION.minimumSaints)continue;
