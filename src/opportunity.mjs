@@ -1,3 +1,4 @@
+import {cosmoBookKey,inCosmoBook} from './cosmoContinuity.mjs';
 import {selectedAthenaTarget} from './r50ExecutionContract.mjs';
 import { randomUUID, createHash } from 'node:crypto';
 import { ATOMIC_THUNDER_BOLT, ATOMIC_THUNDER_PATTERN_GUARDIAN, COSMO_SHADOW_TRADING, INFINITY_BREAK, ATHENA_EXCLAMATION, EXECUTION_ATTACK_DISPLAY, kalshiGeneralTakerFeeEstimateCents } from './doctrine.mjs';
@@ -378,12 +379,22 @@ export class AtomicThunderBoltEngine{
     await this.audit('atomic_thunder_bolt_counterfactual_restart',{restored,incomplete}).catch(()=>{});
     return{restored,incomplete};
   }
+  useExecutionScope(settings=this.getSettings()){
+    const key=cosmoBookKey(settings);
+    if(this.executionScopeKey!==key){
+      this.executionScopeKey=key;this.executionScopeGeneration=Number(this.executionScopeGeneration||0)+1;
+      this.activeByTicker.clear();this.preBolts.clear();this.patternBlockedByTicker.clear();this.lastBolt=null;this.lastPatternBlock=null;
+    }
+    return this.executionScopeGeneration;
+  }
   async detect(q,{cosmos=[],crashSignal=null,crashState=null,recoveryContext=null,fieldContext=null,now=Date.now()}={}){
     for(const [ticker,active] of [...this.activeByTicker])if(now>Number(active?.expiresAtMs||0)){this.activeByTicker.delete(ticker);this.expired+=1;}
     while(this.activeByTicker.size>=ATOMIC_THUNDER_BOLT.maximumActiveBolts){const first=this.activeByTicker.keys().next().value;this.activeByTicker.delete(first);this.expired+=1;}
-    const settings=this.getSettings();
+    const settings={...this.getSettings()},generation=this.useExecutionScope(settings),key=cosmoBookKey(settings);
+    const current=()=>this.executionScopeGeneration===generation&&cosmoBookKey(this.getSettings())===key;
+    const scopedCosmos=(cosmos||[]).filter(e=>inCosmoBook(e,settings));
     const history=this.market?.getHistory?.(q?.ticker)||[];
-    const features=atomicThunderBoltFeatures({q,history,settings,cosmos,crashSignal,recoveryContext,fieldContext,now});
+    const features=atomicThunderBoltFeatures({q,history,settings,cosmos:scopedCosmos,crashSignal,recoveryContext,fieldContext,now});
     const d=atomicThunderBoltDecision(features,settings);
     this.observeChokeDecision(features,d,now);
     const ticker=String(features?.ticker||q?.ticker||'');
@@ -401,7 +412,9 @@ export class AtomicThunderBoltEngine{
     try{
       if(typeof this.db?.acquireHunterTickerLock==='function')unlock=await this.db.acquireHunterTickerLock(this.systemName,`atomic-green:${trigger.shadowTradeId}`);
       if(typeof this.db?.acquireHunterTickerLock==='function'&&!unlock)return null;
-      const freshSource=typeof this.db?.entryById==='function'?await this.db.entryById(trigger.shadowTradeId).catch(()=>null):null;
+      if(!current())return null;
+      const freshSource=typeof this.db?.entryById==='function'?await this.db.entryById(trigger.shadowTradeId).catch(()=>null):scopedCosmos.find(x=>String(x.id)===String(trigger.shadowTradeId));
+      if(!current()||!inCosmoBook(freshSource,settings)||!openLike(freshSource.status)||String(freshSource.ticker)!==ticker)return null;
       if(freshSource?.feederState?.atomicThunderBoltId){this.boltedShadowIds.add(String(trigger.shadowTradeId));return null;}
       const deterministic=createHash('sha256').update(`${this.systemName}|COSMO_GREEN|${trigger.shadowTradeId}`).digest('hex');
       const id=`ATG-${deterministic.slice(0,32)}`;
@@ -411,15 +424,17 @@ export class AtomicThunderBoltEngine{
       const fingerprint=createHash('sha256').update(JSON.stringify(core)).digest('hex');
       const bolt={...core,fingerprint,updatedAtMs:now};
       await this.db.upsertOpportunityEpisode({id,systemName:this.systemName,sourceRelease:this.sourceRelease,cohortId:String(settings.resetTimestampMs||''),ticker:features.ticker,eventTicker:features.eventTicker,side:'YES',sport:features.sport,boltAtMs:now,boltSnapshot:bolt,updatedAtMs:now});
+      if(!current())return null;
       const baseState=freshSource?.feederState&&typeof freshSource.feederState==='object'?freshSource.feederState:{};
       try{await this.db.updateEntry(trigger.shadowTradeId,{feederState:{...baseState,shadowTradeVersion:COSMO_SHADOW_TRADING.version,greenAtMs:now,greenMoveCents:trigger.moveCents,atomicThunderBoltId:id,atomicThunderBoltAtMs:now},updatedAtMs:now});}
       catch(error){await this.audit('cosmo_shadow_bolt_link_persistence_failed',{shadowTradeId:trigger.shadowTradeId,boltId:id,message:String(error?.message||error)},'error').catch(()=>{});throw error;}
       this.boltedShadowIds.add(String(trigger.shadowTradeId));while(this.boltedShadowIds.size>8192)this.boltedShadowIds.delete(this.boltedShadowIds.values().next().value);
+      if(!current())return null;
       this.activeByTicker.set(features.ticker,bolt);this.detected+=1;this.lastBolt=bolt;
       this.candidateStage({candidateId:id,boltId:id,stage:'COSMO_GREEN',status:'PASS',reason:'shadow_trade_crossed_green_threshold',ticker:features.ticker,eventTicker:features.eventTicker,shadowTradeId:trigger.shadowTradeId,cosmo:trigger.conceptName,moveCents:trigger.moveCents});
       this.candidateStage({candidateId:id,boltId:id,stage:'BOLT',status:'PASS',reason:'immediate_cosmo_green_bolt',ticker:features.ticker,eventTicker:features.eventTicker});
       await this.audit('atomic_thunder_cosmo_green_bolt',{boltId:id,ticker:features.ticker,eventTicker:features.eventTicker,shadowTradeId:trigger.shadowTradeId,cosmo:trigger.conceptName,shadowEntryPriceCents:trigger.entryPriceCents,currentExecutableBidCents:trigger.currentExecutableBidCents,moveCents:trigger.moveCents,greenTriggerCents:trigger.greenThresholdCents,score:d.score,eligibleAttacks:features.eligibleAttacks.map(x=>x.concept)}).catch(()=>{});
-      return bolt;
+      return current()?bolt:null;
     }catch(error){
       await this.audit('atomic_thunder_bolt_persistence_failed',{ticker,shadowTradeId:trigger.shadowTradeId,message:String(error?.message||error)},'error').catch(()=>{});return null;
     }finally{if(unlock)try{await unlock();}catch{}}

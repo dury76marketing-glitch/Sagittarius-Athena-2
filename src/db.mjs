@@ -5870,15 +5870,19 @@ export class Database {
       order by e.closed_at_ms desc`,[String(systemName),since]);
     return r.rows.map((x)=>({id:x.id,conceptName:x.concept_name,ticker:x.ticker,eventTicker:x.event_ticker||x.ticker,marketTitle:x.market_title||x.ticker,entryPriceCents:n(x.entry_price_cents),exitPriceCents:n(x.exit_price_cents),closedAtMs:n(x.closed_at_ms),entryConfig:x.entry_config||{}}));
   }
-  async feederEvaluationContext(systemName,{sinceMs=0}={}){
-    const since=Math.max(0,Number(sinceMs)||0);
-    const r=await this.pool.query(`select concept_name,ticker,event_ticker,status,opened_at_ms,execution_class,entry_config->>'executionClass' as config_execution_class,owner_id,mode,shadow_epoch from sag_entries
-      where system_name=$1 and archived=false and (status in ('open','entry_pending','exit_pending','pending_recovery') or opened_at_ms >= $2)
-      order by opened_at_ms asc`,[String(systemName),since]);
-    return r.rows.map((x)=>({conceptName:x.concept_name,ticker:x.ticker,eventTicker:x.event_ticker||x.ticker,status:x.status,openedAtMs:n(x.opened_at_ms),executionClass:x.execution_class||x.config_execution_class||null,ownerId:x.owner_id,mode:x.mode,shadowEpoch:x.shadow_epoch==null?null:n(x.shadow_epoch)}));
+  async feederEvaluationContext(systemName,{sinceMs=0,ownerId,mode,resetTimestampMs=0}={}){
+    const since=Math.max(0,Number(sinceMs)||0),reset=mode==='SIMULATION'?Math.max(0,Number(resetTimestampMs)||0):0;
+    if(!ownerId||!['LIVE','SIMULATION'].includes(mode))throw new Error('cosmo_context_scope_required');
+    const r=await this.pool.query(`select system_name,concept_name,ticker,event_ticker,status,opened_at_ms,execution_class,entry_config->>'executionClass' as config_execution_class,owner_id,mode,shadow_epoch,archived from sag_entries
+      where system_name=$1 and archived=false and owner_id=$3 and mode=$4 and opened_at_ms >= $5
+        and (status in ('open','entry_pending','exit_pending','pending_recovery') or opened_at_ms >= $2)
+      order by opened_at_ms asc`,[String(systemName),since,String(ownerId),mode,reset]);
+    return r.rows.map((x)=>({systemName:x.system_name,conceptName:x.concept_name,ticker:x.ticker,eventTicker:x.event_ticker||x.ticker,status:x.status,openedAtMs:n(x.opened_at_ms),executionClass:x.execution_class||x.config_execution_class||null,ownerId:x.owner_id,mode:x.mode,shadowEpoch:x.shadow_epoch==null?null:n(x.shadow_epoch),archived:Boolean(x.archived)}));
   }
-  async sourceTradeIdsByConcept(systemName,concept){
-    const r=await this.pool.query(`select source_trade_id from sag_entries where system_name=$1 and archived=false and concept_name=$2 and source_trade_id is not null`,[String(systemName),String(concept)]);
+  async sourceTradeIdsByConcept(systemName,concept,{ownerId,mode,resetTimestampMs=0}={}){
+    if(!ownerId||!['LIVE','SIMULATION'].includes(mode))throw new Error('cosmo_context_scope_required');
+    const reset=mode==='SIMULATION'?Math.max(0,Number(resetTimestampMs)||0):0;
+    const r=await this.pool.query(`select source_trade_id from sag_entries where system_name=$1 and archived=false and concept_name=$2 and source_trade_id is not null and owner_id=$3 and mode=$4 and opened_at_ms >= $5`,[String(systemName),String(concept),String(ownerId),mode,reset]);
     return r.rows.map((x)=>String(x.source_trade_id||'')).filter(Boolean);
   }
   async recoveryObservationsByOriginalEntryIds(systemName,originalEntryIds=[]){
@@ -5920,9 +5924,25 @@ export class Database {
       from sag_entries where system_name=$1 and ($5::text is null or mode=$5) and archived=false and (coalesce(execution_class,'CAPITAL') <> 'SHADOW_SAINT' and coalesce(entry_config->>'executionClass','CAPITAL') <> 'SHADOW_SAINT') and concept_name = any($2::text[]) and status='closed' and ($3::bigint=0 or closed_at_ms >= $3) order by closed_at_ms desc nulls last limit $4`,[String(systemName),['Crash Recovery Hunter'],reset,lim,mode]);
     return r.rows.map(rowEntry);
   }
-  async conceptStatsAggregate(systemName,{resetTimestampMs=0,mode=null}={}){
-    const reset=Math.max(0,Number(resetTimestampMs)||0), book=mode?String(mode):null;
-    const r=await this.pool.query(`with portfolio as (
+  cosmoReportingHeadroom(){
+    const pool=this.pool;
+    if(!pool)return false;
+    const max=Number(pool.options?.max||8),busy=Math.max(0,Number(pool.totalCount||0)-Number(pool.idleCount||0));
+    return !this.dbInterrupted&&Number(pool.waitingCount||0)===0&&busy<Math.max(1,max-2);
+  }
+  async conceptStatsAggregate(systemName,{resetTimestampMs=0,mode=null,ownerId=null}={}){
+    if(!systemName||!ownerId||!['SIMULATION','LIVE'].includes(mode))throw new Error('cosmo_reporting_scope_required');
+    if(!this.cosmoReportingHeadroom()){const e=new Error('cosmo_reporting_db_headroom');e.code='DB_HEADROOM';throw e;}
+    // SIM reset is not a LIVE-book reset. Use the existing LIVE book, not the
+    // unrelated SIM epoch, for the LIVE reference display.
+    const reset=Math.max(0,Number(resetTimestampMs)||0),book=String(mode);
+    const client=await this.pool.connect();let destroy=null;
+    const query=(text,values)=>client.query({text,values,query_timeout:2500});
+    try{
+      await query('BEGIN READ ONLY');
+      await query("set local statement_timeout='1800ms'");
+      await query("set local lock_timeout='250ms'");
+      const r=await query(`with portfolio as (
       select concept_name,
         count(*)::int as total,
         count(*) filter(where status in ('open','entry_pending','exit_pending','pending_recovery'))::int as open,
@@ -5933,13 +5953,14 @@ export class Database {
         coalesce(avg(entry_price_cents),0)::double precision as avg_entry_cents,
         coalesce(avg(current_price_cents),0)::double precision as avg_current_cents,
         coalesce(avg(volume_24h),0)::double precision as avg_liquidity
-      from sag_entries where system_name=$1 and archived=false and ($4::bigint=0 or ((status in ('open','entry_pending','exit_pending','pending_recovery') and opened_at_ms >= $4) or (status='closed' and closed_at_ms >= $4))) and ($5::text is null or mode=$5) and (coalesce(execution_class,'CAPITAL') <> 'SHADOW_SAINT' and coalesce(entry_config->>'executionClass','CAPITAL') <> 'SHADOW_SAINT') and concept_name = any($2::text[]) and (concept_name <> 'Lightning Plasma' or status <> 'rejected' or coalesce(remaining_count,0) > 0) group by concept_name
+      from sag_entries where system_name=$1 and owner_id=$6 and archived=false and ($4::bigint=0 or ((status in ('open','entry_pending','exit_pending','pending_recovery') and opened_at_ms >= $4) or (status='closed' and closed_at_ms >= $4))) and ($5::text is null or mode=$5) and (coalesce(execution_class,'CAPITAL') <> 'SHADOW_SAINT' and coalesce(entry_config->>'executionClass','CAPITAL') <> 'SHADOW_SAINT') and concept_name = any($2::text[]) and (concept_name <> 'Lightning Plasma' or status <> 'rejected' or coalesce(remaining_count,0) > 0) group by concept_name
     ), signals as (
       select concept_name,count(*)::int as feeder_signals,
-        coalesce(avg(case when concept_name='Dragon' then coalesce(nullif(entry_config#>>'{dragonSource,signalPriceCents}','')::double precision,entry_price_cents::double precision) when concept_name='Phoenix' then coalesce(nullif(entry_config#>>'{phoenixSource,signalAskCents}','')::double precision,entry_price_cents::double precision) else entry_price_cents::double precision end),0)::double precision as avg_entry_cents,
+        count(*) filter(where status in ('open','entry_pending','exit_pending','pending_recovery'))::int as signal_open,
+        coalesce(avg(case when concept_name='Dragon' then case when jsonb_typeof(entry_config#>'{dragonSource,signalPriceCents}')='number' then (entry_config#>>'{dragonSource,signalPriceCents}')::double precision else entry_price_cents::double precision end when concept_name='Phoenix' then case when jsonb_typeof(entry_config#>'{phoenixSource,signalAskCents}')='number' then (entry_config#>>'{phoenixSource,signalAskCents}')::double precision else entry_price_cents::double precision end else entry_price_cents::double precision end),0)::double precision as avg_entry_cents,
         coalesce(avg(current_price_cents),0)::double precision as avg_current_cents,
         coalesce(avg(volume_24h),0)::double precision as avg_liquidity
-      from sag_entries where system_name=$1 and archived=false and ($4::bigint=0 or ((status in ('open','entry_pending','exit_pending','pending_recovery') and opened_at_ms >= $4) or (status='closed' and closed_at_ms >= $4))) and ($5::text is null or mode=$5) and concept_name = any($3::text[]) group by concept_name
+      from sag_entries where system_name=$1 and owner_id=$6 and archived=false and ($5::text='LIVE' or opened_at_ms >= $4) and mode=$5 and concept_name = any($3::text[]) group by concept_name
     ), linked as (
       select source_feeder,
         count(*)::int as total,
@@ -5949,21 +5970,31 @@ export class Database {
         count(*) filter(where status='closed' and pnl_cents<0)::int as losses,
         count(*) filter(where status='closed' and pnl_cents=0)::int as scratches,
         coalesce(sum(pnl_cents) filter(where status='closed'),0)::double precision as pnl_cents
-      from sag_entries where system_name=$1 and archived=false and ($4::bigint=0 or ((status in ('open','entry_pending','exit_pending','pending_recovery') and opened_at_ms >= $4) or (status='closed' and closed_at_ms >= $4))) and ($5::text is null or mode=$5) and (coalesce(execution_class,'CAPITAL') <> 'SHADOW_SAINT' and coalesce(entry_config->>'executionClass','CAPITAL') <> 'SHADOW_SAINT') and concept_name = 'Crash Recovery Hunter' and source_feeder = any($3::text[]) group by source_feeder
+      from sag_entries where system_name=$1 and owner_id=$6 and archived=false and ($4::bigint=0 or ((status in ('open','entry_pending','exit_pending','pending_recovery') and opened_at_ms >= $4) or (status='closed' and closed_at_ms >= $4))) and ($5::text is null or mode=$5) and (coalesce(execution_class,'CAPITAL') <> 'SHADOW_SAINT' and coalesce(entry_config->>'executionClass','CAPITAL') <> 'SHADOW_SAINT') and concept_name = 'Crash Recovery Hunter' and source_feeder = any($3::text[]) group by source_feeder
     ) select
       coalesce((select jsonb_agg(to_jsonb(p)) from portfolio p),'[]'::jsonb) as portfolio,
       coalesce((select jsonb_agg(to_jsonb(s)) from signals s),'[]'::jsonb) as signals,
-      coalesce((select jsonb_agg(to_jsonb(l)) from linked l),'[]'::jsonb) as linked`,[String(systemName),['Crash Recovery Hunter','Lightning Plasma','Great Horn Recovery','Crystal Wall Recovery'],FEEDER_CONCEPT_NAMES,reset,book]);
-    const x=r.rows[0]||{};return{portfolio:Array.isArray(x.portfolio)?x.portfolio:[],signals:Array.isArray(x.signals)?x.signals:[],linked:Array.isArray(x.linked)?x.linked:[]};
+      coalesce((select jsonb_agg(to_jsonb(l)) from linked l),'[]'::jsonb) as linked`,[String(systemName),['Crash Recovery Hunter','Lightning Plasma','Great Horn Recovery','Crystal Wall Recovery'],FEEDER_CONCEPT_NAMES,reset,book,String(ownerId)]);
+      const x=r.rows?.[0];
+      if(!x||!['portfolio','signals','linked'].every(key=>Array.isArray(x[key])))throw new Error('COSMO_AGGREGATE_INVALID');
+      await query('COMMIT');
+      return {portfolio:x.portfolio,signals:x.signals,linked:x.linked};
+    }catch(error){
+      // Read-only transaction: destroy the connection on any failure so a
+      // client-side deadline cannot leave a query/transaction behind in the pool.
+      destroy=error;throw error;
+    }finally{client.release(destroy||undefined);}
   }
-  async expirePhoenixSignals(systemName, nowMs=Date.now(), {forceAll=false,limit=256}={}){
+  async expirePhoenixSignals(systemName, nowMs=Date.now(), {forceAll=false,limit=256,ownerId,mode,resetTimestampMs=0}={}){
+    if(!ownerId||!['LIVE','SIMULATION'].includes(mode))throw new Error('cosmo_context_scope_required');
+    const reset=mode==='SIMULATION'?Math.max(0,Number(resetTimestampMs)||0):0;
     const lim=Math.max(1,Math.min(1024,Math.floor(Number(limit)||256))),now=Math.max(0,Number(nowMs)||Date.now());
     const r=await this.pool.query(`with stale as (
-      select id from sag_entries where system_name=$1 and archived=false and concept_name='Phoenix' and status='open'
+      select id from sag_entries where system_name=$1 and archived=false and concept_name='Phoenix' and status='open' and owner_id=$5 and mode=$6 and opened_at_ms >= $7
         and ($3::boolean=true or coalesce(nullif(entry_config#>>'{phoenixSource,expiresAtMs}','')::bigint,0) <= $2)
       order by opened_at_ms asc limit $4
     ) update sag_entries e set status='closed',close_reason='phoenix_signal_expired',closed_at_ms=$2,updated_at_ms=$2
-      from stale where e.id=stale.id returning e.id,e.ticker`,[String(systemName),now,Boolean(forceAll),lim]);
+      from stale where e.id=stale.id returning e.id,e.ticker`,[String(systemName),now,Boolean(forceAll),lim,String(ownerId),mode,reset]);
     return r.rows.map((x)=>({id:x.id,ticker:x.ticker}));
   }
 

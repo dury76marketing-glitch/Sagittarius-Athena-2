@@ -1040,7 +1040,11 @@ const marksTimer=setInterval(pushMarks,500);
     if(u.pathname==='/api/run-scan'&&req.method==='POST'){engine.requestScan();return json(res,202,{ok:true,requested:true});}
     if(u.pathname==='/api/reset-defaults'&&req.method==='POST')return json(res,200,await engine.resetOperatorSettingsToFactory());
     if(u.pathname==='/api/reset-dashboard'&&req.method==='POST')return json(res,200,await engine.resetDashboard());
-    if(u.pathname==='/api/reset-simulation'&&req.method==='POST')return json(res,200,{archived:await engine.resetSimulation()});
+    if(u.pathname==='/api/reset-simulation'&&req.method==='POST'){
+      const archived=await engine.resetSimulation(),receipt=engine.simulationResetReceipt;
+      if(!receipt||receipt.mode!=='SIMULATION'||Number(receipt.toEpoch)!==Number(engine.settings.resetTimestampMs))throw new Error('simulation_reset_receipt_unverified');
+      return json(res,200,{archived,receipt});
+    }
     if(u.pathname==='/api/emergency-exit'&&req.method==='POST')return json(res,200,await engine.emergencyExit(await body(req)));
     if(u.pathname==='/api/manual-cashout'&&req.method==='POST')return json(res,200,await engine.manualCashout(await body(req)));
     if(u.pathname==='/api/credentials'&&req.method==='POST')return json(res,403,{error:'q17_credentials_mutation_disabled'});

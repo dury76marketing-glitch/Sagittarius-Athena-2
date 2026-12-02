@@ -1,3 +1,4 @@
+import {CosmoAggregateRead,cosmoBookKey,inCosmoBook,operatorViewKey} from './cosmoContinuity.mjs';
 import {isAthenaCapitalEntry,isAthenaCapitalNetLossCandidate} from './doctrine.mjs';
 import {capitalStoredEntryFee,capitalExitFee} from './capitalEconomicContinuity.mjs';
 import { liveArmingReconciliationDecision } from './liveArmingDecision.mjs';
@@ -3215,6 +3216,9 @@ export class SagittariusEngine {
         // The old research debounce below returned early before calling R17,
         // silently deleting fast rising ticks and losing LIVE/SIM parity.
         this.r17?.onQuote(q);
+        // A genuine new quote at the same price is still a Phoenix confirmation.
+        // Observe the canonical price receipt before the generic research debounce.
+        this.observePhoenixReferenceQuote(q);
         // Unchanged chatter on a non-protected ticker does no work for 2s.
         // A price move, an open position, or a watch always runs the full path.
         if(q?.ticker){
@@ -3231,15 +3235,6 @@ export class SagittariusEngine {
             this.quoteWorkStamp.set(q.ticker,{bid,ask,atMs:nowQ});
             if(this.quoteWorkStamp.size>1500){const first=this.quoteWorkStamp.keys().next().value;this.quoteWorkStamp.delete(first);}
           }
-        }
-        // R55/PC1 Phoenix is a lightweight event-driven observer on the already
-        // subscribed market stream. It has no entry/order authority; only a
-        // fully confirmed ignition is queued for durable Cosmo materialization.
-        try {
-          const phoenix=this.phoenixCosmo?.observe?.(q,Date.now());
-          if(phoenix?.qualified)this.queuePhoenixSignal(phoenix,q);
-        } catch(error) {
-          void this.db.audit('warning','phoenix_quote_observer',{ticker:q?.ticker||null,message:String(error?.message||error)}).catch(()=>{});
         }
         try { this.atomicThunderBolt?.observeCounterfactual?.(q,Date.now()); } catch {}
         this.queueQuoteProtection(q?.ticker);
@@ -3368,6 +3363,7 @@ export class SagittariusEngine {
         this.registerFundedEntryProtection(entry);
       },
       onFeederOpened: (entry) => {
+        if(!inCosmoBook(entry,this.settings))return;
         this.invalidateStateSnapshot();
         if(entry?.ticker)this.feederPriorityTickers.add(entry.ticker);
         if(entry?.ticker&&ACTIVE_FEEDER_CONCEPTS.has(String(entry.conceptName||''))){
@@ -4330,6 +4326,24 @@ export class SagittariusEngine {
     this.quoteProtectionTimers.set(ticker, timer);
   }
 
+  observePhoenixReferenceQuote(q){
+    if(!this.running||!this.settings?.engineActive||this.settings?.phoenixEnabled!==true||this.shuttingDown||this.simulationResetPending||this.simulationMutationGate?.blocked||!this.phoenixCosmo||!q?.ticker)return;
+    // Canonical revision/receipt: repeated metadata/lifecycle packets do not
+    // count as confirmations, even if the caller's wall clock advances.
+    const o=q.quoteObservation,at=Number(o?.receivedAtMs||q.quoteAtMs||q.updatedAtMs||0);
+    if(!Number.isFinite(at)||at<=0||o?.source==='LIFECYCLE'||Date.now()-at>5000||at>Date.now()+1000)return;
+    const stamp=JSON.stringify([o?.epoch||'',o?.revision??null,at]);
+    this.phoenixQuoteStamp??=new Map();
+    const prior=this.phoenixQuoteStamp.get(q.ticker);
+    if(prior?.stamp===stamp||prior?.at>=at)return;
+    this.phoenixQuoteStamp.set(q.ticker,{stamp,at});
+    if(this.phoenixQuoteStamp.size>1500)this.phoenixQuoteStamp.delete(this.phoenixQuoteStamp.keys().next().value);
+    try{
+      const phoenix=this.phoenixCosmo.observe(q,at);
+      if(phoenix?.qualified)this.queuePhoenixSignal(phoenix,q);
+    }catch(error){void Promise.resolve(this.db?.audit?.('warning','phoenix_quote_observer',{ticker:q.ticker,message:String(error?.message||error)})).catch(()=>{});}
+  }
+
   queuePhoenixSignal(qualification,q=null) {
     const ticker=String(qualification?.ticker||q?.ticker||'');
     if(!ticker||!this.running||!this.strategy||!this.referenceSignalGate().allowed)return;
@@ -4429,7 +4443,7 @@ export class SagittariusEngine {
     ]);
     if(!current())return [];
     const rows=openRows||[];
-    const cosmosRows=rows.filter(e=>ACTIVE_FEEDER_CONCEPTS.has(e.conceptName)&&openLike(e.status));
+    const cosmosRows=activeCosmoSources(rows,s,{now});
     const recoveryLosses=typeof this.db?.recoverySourceEntries==='function'?(recoveryRows||[]):this.strategy.recoverySourcesFromEntries(recoveryRows||[],s);
     const observations=await this.strategy.recoveryObservationsBySource(recoveryLosses.map((e)=>e.id)).catch(()=>new Map());
     const maxRays=Math.max(1,Math.floor(Number(s.lightningPlasmaMaxStrikes||1)));
@@ -4805,11 +4819,13 @@ export class SagittariusEngine {
       this.anotherDimensionSourcePeaks = new Map();
       return this.feederPriorityTickers;
     }
+    const settings={...this.settings};
     const rows = (typeof this.db.openFeederEntries === 'function'
-      ? await this.db.openFeederEntries(this.settings.systemName)
-      : await this.db.openEntries(this.settings.systemName).catch(() => [])
+      ? await this.db.openFeederEntries(settings.systemName)
+      : await this.db.openEntries(settings.systemName).catch(() => [])
     );
-    const active=activeCosmoSources(rows || [],this.settings,{now:Date.now()});
+    if(!sameShadowScope(settings,this.settings))return this.feederPriorityTickers;
+    const active=activeCosmoSources(rows || [],settings,{now:Date.now()});
     this.feederPriorityTickers = new Set(active.map((e) => e.ticker).filter(Boolean));
     const byTicker=new Map(),activeIds=new Set();
     for(const e of active){
@@ -6091,6 +6107,9 @@ export class SagittariusEngine {
         {safetyRevision,changedKeys:['engineActive','liveArmed']});
       if(on&&committed.superseded)throw new Error('engine_start_superseded_by_safety_control');
       if(on){
+        // Quotes can arrive while stopped. Resume with fresh reference work,
+        // not an unchanged-price suppression stamp or stopped-phase ignition.
+        this.quoteWorkStamp?.clear?.();this.phoenixQuoteStamp?.clear?.();this.phoenixCosmo?.clear?.();
         this.r17?.resetScope?.(this.settings);
         this.r17?.start?.();
         this.r17?.requestTick?.();
@@ -6151,6 +6170,12 @@ export class SagittariusEngine {
     this.anotherDimensionSourcePeaks?.clear?.();
     this.geminiOpenAttemptBookMs?.clear?.();
     this.activeCosmosByTicker?.clear?.();
+    this.feederPriorityTickers?.clear?.();
+    this.quoteWorkStamp?.clear?.();this.phoenixQuoteStamp?.clear?.();
+    this.phoenixCosmo?.clear?.();
+    this.atomicThunderBolt?.useExecutionScope?.(settings);
+    this.cosmoAggregateRead?.useScope(cosmoBookKey(settings));
+    this.athenaDecisionMemo?.clear?.();
     this.refreshCrashPriorityTickers();
     this.haltNewEntries('simulation_reset_committed');
     this.ci1ConsumedEpisodes?.clear?.();
@@ -7573,7 +7598,7 @@ export class SagittariusEngine {
 
   async performance({ fullHistory=false, dashboard=false }={}) {
     const settings={...this.settings};const reportingStartMs=dashboardReportingStartMs(settings);let now=Date.now();
-    let rows,openRows,closedRows,report,account,legacyClosedRows=[],greatHornClosedRows=[],crystalWallClosedRows=[],megawaveClosedRows=[],conceptAggregate=null,snapshot=null;
+    let rows,openRows,closedRows,report,account,legacyClosedRows=[],greatHornClosedRows=[],crystalWallClosedRows=[],megawaveClosedRows=[],conceptAggregate=null,conceptAggregateReport=null,snapshot=null;
     const marks=new Map();
     const getQuote=(ticker)=>{
       if(!marks.has(ticker)){const q=this.market?.getQuote?.(ticker)||this.market?.quotes?.get?.(ticker)||null;marks.set(ticker,q?{...q}:null);}
@@ -7586,15 +7611,17 @@ export class SagittariusEngine {
       openRows=snapshot.openRows;closedRows=snapshot.closedRows;greatHornClosedRows=snapshot.greatHornClosedRows||[];crystalWallClosedRows=snapshot.crystalWallClosedRows||[];megawaveClosedRows=snapshot.megawaveClosedRows||[];legacyClosedRows=snapshot.legacyClosedRows||[];now=Date.now();
       report=statisticsFromSnapshot(snapshot,settings,{getQuote,now});
       account=snapshot.account;
-      // An OPTIONAL aggregate must not hold the authoritative financial snapshot
-      // hostage. The read lane limits still-running PostgreSQL work even after
-      // its display deadline. Financial totals above remain from the coherent
-      // read-only executionPerformanceSnapshot; this is only a secondary card.
-      if(!this.resourceResearchDeferred&&typeof this.db.conceptStatsAggregate==='function'){
-        const scopeKey=JSON.stringify([settings.systemName,settings.ownerId,settings.mode,Number(settings.resetTimestampMs||0)]);
-        conceptAggregate=await this.operatorOptionalRead(`concept_aggregate:${scopeKey}`,
-          ()=>this.db.conceptStatsAggregate(settings.systemName,{resetTimestampMs:settings.resetTimestampMs,mode:settings.mode}))
-          .catch(error=>{console.error('sag_operator_optional_concept_aggregate_failed',String(error?.code||'optional_read_failed'));return null;});
+      // A8: this bounded display read is independent of historical research
+      // shedding. One actual query, no extra pool, no waiting for Cosmos in
+      // the financial state response. Failures expose pending/stale evidence.
+      if(dashboard&&!this.simulationResetPromise&&!this.simulationResetPending&&!this.simulationMutationGate?.blocked&&cosmoBookKey(settings)===cosmoBookKey(this.settings)&&typeof this.db.conceptStatsAggregate==='function'){
+        const key=cosmoBookKey(settings);
+        this.cosmoAggregateRead??=new CosmoAggregateRead();
+        conceptAggregateReport=this.cosmoAggregateRead.poll({key,
+          canRead:()=>this.db.cosmoReportingHeadroom?.()!==false,
+          isCurrent:()=>cosmoBookKey(this.settings)===key&&!this.shuttingDown,
+          read:()=>this.db.conceptStatsAggregate(settings.systemName,{ownerId:settings.ownerId,resetTimestampMs:settings.resetTimestampMs,mode:settings.mode})});
+        conceptAggregate=conceptAggregateReport.aggregate;
       }
       rows=fullHistory?(typeof this.db.tradingLogRows==='function'
         ?await this.db.tradingLogRows(settings.systemName,{limit:5000})
@@ -7644,7 +7671,7 @@ export class SagittariusEngine {
       hunterUnrealizedCents:c.unrealizedCents,knownUnrealizedCents:c.knownUnrealizedCents,valuationComplete:c.valuationComplete,missingValuations:c.missingValuations,
       periodsComplete:c.periodsComplete,byAttack:report.byAttack,legacyCapitalPerformance,accountExecutionSummary:report.combined,reportingVersion:LIGHTNING_REPORT_VERSION,asOfMs:now,
       reportingScope:{systemName:settings.systemName,ownerId:settings.ownerId,mode:settings.mode,resetTimestampMs:Number(settings.resetTimestampMs||0),dashboardStartMs:Number((settings.mode==='LIVE'?settings.liveDashboardStartMs:settings.simulationDashboardStartMs)||0),conceptName:'Lightning Plasma',executionClass:'CAPITAL'},
-      feederRealizedCents:0,feederUnrealizedCents:feederUnrealized,portfolioValueCents,simulationCashCents,conceptAggregate,operationalHistory:!!snapshot,
+      feederRealizedCents:0,feederUnrealizedCents:feederUnrealized,portfolioValueCents,simulationCashCents,conceptAggregate,conceptAggregateReport,operationalHistory:!!snapshot,
       shadowSaints:rows.filter(isShadowSaintEntry),crystalWallOpenDashboardRows:crystalWallOpen.slice(0,OPERATOR_PLANE_ISOLATION.maximumClosedRows),crystalWallClosedDashboardRows:crystalWallClosed.sort((a,b)=>Number(b.closedAtMs||0)-Number(a.closedAtMs||0)).slice(0,OPERATOR_PLANE_ISOLATION.maximumClosedRows),greatHornOpenDashboardRows:greatHornOpen.slice(0,OPERATOR_PLANE_ISOLATION.maximumClosedRows),greatHornClosedDashboardRows:greatHornClosed.sort((a,b)=>Number(b.closedAtMs||0)-Number(a.closedAtMs||0)).slice(0,OPERATOR_PLANE_ISOLATION.maximumClosedRows),legacyClosedDashboardRows:legacyClosed.sort((a,b)=>Number(b.closedAtMs||0)-Number(a.closedAtMs||0)).slice(0,OPERATOR_PLANE_ISOLATION.maximumClosedRows),closedDashboardRows:closedRows.filter(e=>(R17_GOLDEN_CAPITAL_CONCEPTS.includes(e.conceptName)||isAthenaCapitalEntry(e))&&executionScopeMatches(e,settings)&&e.status==='closed').concat(closed).sort((a,b)=>Number(b.closedAtMs||0)-Number(a.closedAtMs||0)).slice(0,OPERATOR_PLANE_ISOLATION.maximumClosedRows)};
   }
 
@@ -7902,7 +7929,7 @@ export class SagittariusEngine {
       const [trackers,trackerAggregate,audit,recoveryTracking,atomicThunder,opportunitySummary]=queryResults.map((v,i)=>v===undefined?prior[fields[i]]:v);
       const value={trackers:trackers||[],trackerAggregate:trackerAggregate||null,audit:audit||[],recoveryTracking:Number(recoveryTracking||0),atomicThunder:atomicThunder||{},opportunitySummary:opportunitySummary||{},
         diagnosticTelemetryComplete:failed.length===0,diagnosticTelemetryFailedFields:failed.map(i=>fields[i])};
-      this.operatorTelemetryCache=value;this.operatorTelemetryAtMs=Date.now();this.operatorTelemetryCacheScopeKey=scopeKey;return value;
+      if(cosmoBookKey(this.settings)===scopeKey){this.operatorTelemetryCache=value;this.operatorTelemetryAtMs=Date.now();this.operatorTelemetryCacheScopeKey=scopeKey;}return value;
     })();
     this.operatorTelemetryPromise=run;this.operatorTelemetryPromiseScopeKey=scopeKey;
     try{return await run;}finally{if(this.operatorTelemetryPromise===run){this.operatorTelemetryPromise=null;this.operatorTelemetryPromiseScopeKey=null;}}
@@ -7951,30 +7978,46 @@ export class SagittariusEngine {
 
   invalidateStateSnapshot() { this.stateSnapshotAtMs=0; this.stateSnapshotCache=null; }
 
-  async state({ force=false }={}) {
-    const now=Date.now();
-    const pressure=String(this.resourcePressureState||'GREEN');
-    const ttl=['PRESSURE','TRADE_PRIORITY','HARD_RESEARCH_SHED'].includes(pressure)?8_000:STATE_SNAPSHOT_TTL_MS;
-    if(!force&&this.stateSnapshotCache&&now-this.stateSnapshotAtMs<=ttl)return this.stateSnapshotCache;
-    if(this.stateCollectionPromise)return this.stateCollectionPromise;
-    const run=this.collectState().then((snapshot)=>{
-      this.stateSnapshotCache=snapshot;this.stateSnapshotAtMs=Date.now();this.stateCollectionCount+=1;
-      this.operatorStateLastCompletedAtMs=this.stateSnapshotAtMs;
-      this.operatorStateLastDurationMs=Math.max(0,this.stateSnapshotAtMs-Number(this.operatorStateCollectionStartedAtMs||this.stateSnapshotAtMs));
-      this.operatorStateLastFailureStage=null;this.operatorStateLastFailureCode=null;
-      return snapshot;
-    }).catch(error=>{
-      this.operatorStateLastFailedAtMs=Date.now();this.operatorStateFailures=Number(this.operatorStateFailures||0)+1;
-      this.operatorStateLastDurationMs=Math.max(0,this.operatorStateLastFailedAtMs-Number(this.operatorStateCollectionStartedAtMs||this.operatorStateLastFailedAtMs));
-      this.operatorStateLastFailureStage=String(this.operatorStateCollectionStage||'unknown').slice(0,40);
-      const code=String(error?.code||error?.name||'unknown');
-      this.operatorStateLastFailureCode=/^[a-zA-Z0-9_-]{1,64}$/.test(code)?code:'unknown';
-      this.operatorStateCollectionStage='idle';
-      throw error;
-    });
-    this.stateCollectionPromise=run;
-    try{return await run;}
-    finally{if(this.stateCollectionPromise===run)this.stateCollectionPromise=null;}
+  operatorStateViewKey(){
+    return operatorViewKey(this.settings,this.runtimeSettingsSafetyRevision,Boolean(this.simulationResetPromise||this.simulationResetPending||this.simulationMutationGate?.blocked));
+  }
+
+  async state({force=false}={}){
+    // Reset/mode/Stop may complete while an older read is in flight. Drain
+    // that single flight, discard its projection, and retry the new scope.
+    for(let attempt=0;attempt<3;attempt++){
+      const key=this.operatorStateViewKey();
+      const now=Date.now(),pressure=String(this.resourcePressureState||'GREEN');
+      const ttl=['PRESSURE','TRADE_PRIORITY','HARD_RESEARCH_SHED'].includes(pressure)?8_000:STATE_SNAPSHOT_TTL_MS;
+      if(!force&&this.stateSnapshotCache&&this.stateSnapshotScopeKey===key&&now-this.stateSnapshotAtMs<=ttl)return this.stateSnapshotCache;
+      if(!this.stateCollectionPromise){
+        let run;
+        run=Promise.resolve().then(()=>this.collectState()).then(snapshot=>{
+          if(this.operatorStateViewKey()!==key){const e=new Error('operator_state_scope_superseded');e.code='STATE_SCOPE_SUPERSEDED';throw e;}
+          this.stateSnapshotCache=snapshot;this.stateSnapshotScopeKey=key;this.stateSnapshotAtMs=Date.now();this.stateCollectionCount+=1;
+          this.operatorStateLastCompletedAtMs=this.stateSnapshotAtMs;
+          this.operatorStateLastDurationMs=Math.max(0,this.stateSnapshotAtMs-Number(this.operatorStateCollectionStartedAtMs||this.stateSnapshotAtMs));
+          this.operatorStateLastFailureStage=null;this.operatorStateLastFailureCode=null;return snapshot;
+        }).catch(error=>{
+          if(error?.code==='STATE_SCOPE_SUPERSEDED')throw error;
+          if(this.operatorStateViewKey()!==key||error?.message==='dashboard_scope_changed_during_collection'){const e=new Error('operator_state_scope_superseded');e.code='STATE_SCOPE_SUPERSEDED';throw e;}
+          this.operatorStateLastFailedAtMs=Date.now();this.operatorStateFailures=Number(this.operatorStateFailures||0)+1;
+          this.operatorStateLastDurationMs=Math.max(0,this.operatorStateLastFailedAtMs-Number(this.operatorStateCollectionStartedAtMs||this.operatorStateLastFailedAtMs));
+          this.operatorStateLastFailureStage=String(this.operatorStateCollectionStage||'unknown').slice(0,40);
+          const code=String(error?.code||error?.name||'unknown');
+          this.operatorStateLastFailureCode=/^[a-zA-Z0-9_-]{1,64}$/.test(code)?code:'unknown';
+          this.operatorStateCollectionStage='idle';throw error;
+        }).finally(()=>{if(this.stateCollectionPromise===run)this.stateCollectionPromise=null;});
+        this.stateCollectionPromise=run;this.stateCollectionScopeKey=key;
+      }
+      const flightKey=this.stateCollectionScopeKey;
+      try{
+        const snapshot=await this.stateCollectionPromise;
+        if(flightKey===key&&this.operatorStateViewKey()===key)return snapshot;
+      }catch(error){if(error?.code!=='STATE_SCOPE_SUPERSEDED')throw error;}
+      force=false;
+    }
+    const e=new Error('operator_state_scope_unstable');e.code='STATE_SCOPE_SUPERSEDED';throw e;
   }
 
   async collectState() {
@@ -8050,7 +8093,7 @@ export class SagittariusEngine {
     if (referenceGate.allowed && !executionGate.allowed) entryPathWarnings.push(`Real Hunter execution blocked by ${executionGate.reason}; reference feeders remain active`);
     const entryPathConfiguration = {
       version:'APS2-ENTRY-PATH',capitalAttack:'Starlight Extinction (when enabled) + independent Lightning Plasma + independent Sagittarius Arrow',virtualRecoveryAttack:'Starlight Extinction (capital OFF)', authorityChain:'ATHENA_EXCLAMATION_VERIFIED_SHADOW_LOSS->(STARLIGHT_EXTINCTION_INDEPENDENT + LIGHTNING_PLASMA_CAPITAL_INDEPENDENT + SAGITTARIUS_ARROW_CAPITAL_INDEPENDENT); LIGHTNING_PLASMA_VERIFIED_CAPITAL_LOSS->GREAT_HORN->CRYSTAL_WALL; SAGITTARIUS_ARROW_VERIFIED_CAPITAL_LOSS->SCARLET_NEEDLE->PEGASUS_RYU_SEI_KEN', noBoltNoAttack:true, noBoltNoAttackExceptions:['SAGITTARIUS_JUSTICE_ARROW_V2_CRASH_RECOVERY_AUTHORITY','CRYSTAL_WALL_V3_CRASH_RECOVERY_AUTHORITY','CI1_WALL_CLONE_CRASH_RECOVERY_AUTHORITY'], cosmoGreenRequired:true, initialExposureEnabled, scarletNeedleContinuationEnabled:false, geminiEnabled:this.settings.geminiEnabled===true, anotherDimensionAttackEnabled:this.settings.geminiEnabled===true, justiceArrowIndependentEnabled:this.settings.justiceArrowEnabled===true, justiceArrowContinuationEnabled:false, crystalWallIndependentEnabled:this.settings.recoveryHunterEnabled===true, crystalWallContinuationEnabled:false, lightningPlasmaContinuationEnabled:false, lightningPlasmaLegacyFollowOnEnabled:false, lightningPlasmaProfitContinuation:{version:'Q17-R4-RETIRED',authority:'INDEPENDENT_VERIFIED_ATHENA_SHADOW_LOSS_ONLY',reference:'DURABLE_ATHENA_SHADOW_STOP',lossPolicy:'PLASMA_CAPITAL_LOSS_TO_GREAT_HORN_ONLY'}, recoveryFollowOnEnabled:false, warnings:entryPathWarnings,
-      entryModeIsolation:'EMI1', referenceSignalEvaluationActive:referenceGate.allowed,
+      entryModeIsolation:'EMI1', referenceSignalEvaluationActive:referenceGate.allowed, referenceSignalGateReason:referenceGate.reason,
       realHunterExecutionAuthorized:executionGate.allowed, executionGateReason:executionGate.reason,
     };
     const conceptStats = p.conceptAggregate ? this.buildConceptStatsFromAggregate(p.conceptAggregate) : this.buildConceptStats(entries);
@@ -8090,7 +8133,7 @@ export class SagittariusEngine {
       if (!sourceId || !PORTFOLIO_CONCEPTS.has(hunter?.conceptName)) continue;
       realEntryByShadowId.set(sourceId,hunter);
     }
-    const openFeeders = entries.filter((e) => ACTIVE_FEEDER_CONCEPTS.has(e.conceptName) && openLike(e.status)).map((e) => {
+    const openFeeders = entries.filter((e) => ACTIVE_FEEDER_CONCEPTS.has(e.conceptName) && openLike(e.status)&&inCosmoBook(e,this.settings)).map((e) => {
       const decorated=this.compactDashboardEntry(e);
       const linked=realEntryByShadowId.get(String(e.id));
       if (!linked) return decorated;
@@ -8161,6 +8204,7 @@ export class SagittariusEngine {
         resetSafetyVersion:'R38-ATOMIC-SIMULATION-RESET',
         simulationResetInProgress:Boolean(this.simulationResetPromise||this.simulationResetPending||this.simulationMutationGate?.blocked),
         simulationResetOutcome:this.simulationResetPending?'reconciliation_pending':this.simulationResetReceipt?'committed':null,
+        simulationResetReceipt:this.simulationResetReceipt||null,
         simulationMutationGate:this.simulationMutationGate?.snapshot?.()||null,
         intelligenceHydration:{...(this.intelligenceHydration||{}),tradingBlocked:false},
         athenaHistoricalMemoryLoad:{...(this.athenaCommander?.memoryLoad||{}),entryAuthorityBlockedUntilLoaded:false},
@@ -8642,7 +8686,7 @@ export class SagittariusEngine {
       starlightCapitalPerformance:{...p.byAttack['Crash Recovery Hunter'],scope:{...p.reportingScope,conceptName:'Crash Recovery Hunter',executionClass:'CAPITAL'},reportingVersion:'SC1-CAPITAL-REPORT-V1',asOfMs:p.asOfMs},
       legacyCapitalPerformance:{...p.legacyCapitalPerformance,scope:{...p.reportingScope,conceptName:'Crash Recovery Hunter'},asOfMs:p.asOfMs},
       starlightDashboard:{...(shadowView.summary?.byConcept?.['Crash Recovery Hunter']||{}),conceptName:'Crash Recovery Hunter',asOfMs:p.asOfMs,executionClass:'SHADOW_SAINT',includedInCombined:false},legacyClosedHunters,
-      conceptStats, conceptAggregateComplete:p.conceptAggregate!==null, feederSummary, entryPipeline, entryCandidateFunnel, entryPathConfiguration, auroraExecution, resourceUsage, openHunters, openFeeders, cosmoShadowTrades, shadowSaints:shadowView.rows.map(e=>this.compactShadowDiagnostic(e)),shadowDiagnostics:{...shadowView,rows:undefined},legacyRealExposure:legacyRealExposure.map(e=>this.compactDashboardEntry(e)), gemini:geminiSummary, geminiTrades, anotherDimension:{...(this.anotherDimensionStats||{}),active:Number(this.anotherDimensionOpenByTicker?.size||0),recent:Number(this.anotherDimensionRecent?.size||0)}, justiceArrow:{...(this.justiceArrowStats||{})}, closedHunters,
+      conceptStats, conceptAggregateComplete:p.conceptAggregateReport?.complete??p.conceptAggregate!==null, conceptAggregateHasValue:p.conceptAggregateReport?.hasValue??p.conceptAggregate!==null, conceptAggregateReport:p.conceptAggregateReport?{...p.conceptAggregateReport,aggregate:undefined}:null, feederSummary, entryPipeline, entryCandidateFunnel, entryPathConfiguration, auroraExecution, resourceUsage, openHunters, openFeeders, cosmoShadowTrades, shadowSaints:shadowView.rows.map(e=>this.compactShadowDiagnostic(e)),shadowDiagnostics:{...shadowView,rows:undefined},legacyRealExposure:legacyRealExposure.map(e=>this.compactDashboardEntry(e)), gemini:geminiSummary, geminiTrades, anotherDimension:{...(this.anotherDimensionStats||{}),active:Number(this.anotherDimensionOpenByTicker?.size||0),recent:Number(this.anotherDimensionRecent?.size||0)}, justiceArrow:{...(this.justiceArrowStats||{})}, closedHunters,
       trackedMarkets: trackers, trackerSummary, patterns, recoveryTracking, sports,
       crashLearning, crashEpisodes, profitLearning, stopGuardRecoveryLearning, athena, atomicThunderBolt, infinityBreak, legacyAtomicThunder:{ version:ATOMIC_THUNDER.version, policyRevision:ATOMIC_THUNDER.policyRevision, legacyCompatibilityOnly:true, ...atomicThunder }, goldenEye:this.goldenEye?.summary?.() || {version:GOLDEN_EYE.version,ready:false,enabled:false},
       liveMarkets: scanned,
@@ -8745,7 +8789,7 @@ export class SagittariusEngine {
     for(const name of names){
       if(ACTIVE_FEEDER_CONCEPTS.has(name)){
         const sig=signals.get(name)||{},link=linked.get(name)||{},closed=Number(link.closed||0),wins=Number(link.wins||0),losses=Number(link.losses||0);
-        out.push({name,displayName:name,legacyName:null,total:Number(link.total||0),open:Number(link.open||0),closed,wins,losses,winRate:closed?wins/closed:0,pnlCents:Number(link.pnl_cents||0),avgEntryCents:Math.round(Number(sig.avg_entry_cents||0)),avgCurrentCents:Math.round(Number(sig.avg_current_cents||0)),avgLiquidity:Number(sig.avg_liquidity||0),fedHunters:Number(link.total||0),feederSignals:Number(sig.feeder_signals||0),statsBasis:'fed_hunters'});
+        out.push({name,displayName:name,legacyName:null,total:Number(link.total||0),open:Number(link.open||0),closed,wins,losses,winRate:closed?wins/closed:0,pnlCents:Number(link.pnl_cents||0),avgEntryCents:Math.round(Number(sig.avg_entry_cents||0)),avgCurrentCents:Math.round(Number(sig.avg_current_cents||0)),avgLiquidity:Number(sig.avg_liquidity||0),fedHunters:Number(link.total||0),feederSignals:Number(sig.feeder_signals||0),shadowOpen:Number(sig.signal_open||0),statsBasis:'fed_hunters'});
       }else{
         const r=portfolio.get(name)||{},closed=Number(r.closed||0),wins=Number(r.wins||0),losses=Number(r.losses||0);
         out.push({name,displayName:EXECUTION_ATTACK_DISPLAY[name]?.name||name,legacyName:EXECUTION_ATTACK_DISPLAY[name]?.legacy||name,total:Number(r.total||0),open:Number(r.open||0),closed,wins,losses,winRate:closed?wins/closed:0,pnlCents:Number(r.pnl_cents||0),avgEntryCents:Math.round(Number(r.avg_entry_cents||0)),avgCurrentCents:Math.round(Number(r.avg_current_cents||0)),avgLiquidity:Number(r.avg_liquidity||0),fedHunters:null});
@@ -8788,6 +8832,7 @@ export class SagittariusEngine {
           avgLiquidity: signals.length ? signals.reduce((sum, e) => sum + e.volume24h, 0) / signals.length : 0,
           fedHunters: linked.length,
           feederSignals: signals.length,
+          shadowOpen:signals.filter(e=>openLike(e.status)).length,
           statsBasis: 'fed_hunters',
         });
         continue;

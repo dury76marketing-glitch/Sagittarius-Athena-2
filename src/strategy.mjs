@@ -1,3 +1,4 @@
+import {inCosmoBook} from './cosmoContinuity.mjs';
 import {executeAthenaCapitalGroup,athenaCapitalSelected} from './athenaCapital.mjs';
 import {makeCapitalFeePolicy,capitalAdmissionFee,capitalAurora} from './capitalEconomicContinuity.mjs';
 import {isAthenaCapitalEntry} from './doctrine.mjs';
@@ -329,7 +330,7 @@ export function plasmaSignalState(loss, q, observation, settings, runtimeTroughC
 export function activeCosmoSources(entries, settings, { ticker = null, now = Date.now() } = {}) {
   const wantedTicker = ticker == null ? null : String(ticker);
   return (entries || [])
-    .filter((e) => ACTIVE_FEEDER_CONCEPTS.has(e?.conceptName) && isModelEnabled(settings, e.conceptName) && openLike(e?.status))
+    .filter((e) => inCosmoBook(e,settings)&&ACTIVE_FEEDER_CONCEPTS.has(e?.conceptName) && isModelEnabled(settings, e.conceptName) && openLike(e?.status))
     .filter((e) => e?.conceptName !== 'Phoenix' || phoenixSignalActive(e, settings, now))
     .filter((e) => wantedTicker == null || String(e?.ticker || '') === wantedTicker);
 }
@@ -1727,6 +1728,7 @@ export class StrategyEngine {
   async createGhost(name, q, entryPrice, gameStartTimeMs, options = {}) {
     const s = this.getSettings();
     const simulationMutationToken=s.mode==='SIMULATION'?this.captureSimulationMutationToken?.():null;
+    if(s.engineActive!==true)return null;
     if (!isModelEnabled(s, name)) {
       await this.audit('model_entry_disabled', { concept: name, ticker: q.ticker, kind: 'feeder' });
       return null;
@@ -1763,6 +1765,7 @@ export class StrategyEngine {
     }
     try{await this.db.insertEntry(e);}finally{try{releaseSimulationMutation?.();}catch{}}
     this.recordAthenaR2FeederContext(e);
+    if(!sameShadowScope(s,this.getSettings()))return e;
     // FSI1 is diagnostics-only. Feeder creation must never depend on telemetry
     // persistence, so registration is fire-and-forget and isolated from the
     // reference feeder / Hunter execution path.
@@ -4884,7 +4887,7 @@ export class StrategyEngine {
       const open=typeof this.db?.openEntriesByTicker==='function'?await this.db.openEntriesByTicker(s.systemName,ticker):[];
       if(!currentWork())return null;
       for(const e of open||[]){
-        if(e.conceptName!=='Phoenix')continue;
+        if(e.conceptName!=='Phoenix'||!inCosmoBook(e,s))continue;
         if(phoenixSignalActive(e,s,at))return null;
         await this.db.updateEntry?.(e.id,{status:'closed',closeReason:'phoenix_signal_expired',closedAtMs:at,updatedAtMs:at});
         if(!currentWork())return null;
@@ -4908,7 +4911,7 @@ export class StrategyEngine {
     const s=this.getSettings();
     if(typeof this.db?.expirePhoenixSignals!=='function')return[];
     const forceAll=!isModelEnabled(s,'Phoenix');
-    const task=()=>this.db.expirePhoenixSignals(s.systemName,Number(now),{forceAll});
+    const task=()=>this.db.expirePhoenixSignals(s.systemName,Number(now),{forceAll,ownerId:s.ownerId,mode:s.mode,resetTimestampMs:s.resetTimestampMs});
     const expired=typeof this.db?.runLowPriorityPersistence==='function'?await this.db.runLowPriorityPersistence(task):await task();
     if(expired?.length)await this.audit('phoenix_cosmo_expired',{count:expired.length,tickers:expired.slice(0,32).map(x=>x.ticker),forceAll});
     return expired||[];
@@ -4917,7 +4920,8 @@ export class StrategyEngine {
   async evaluateFeeders(markets, trackerMap) {
     const s = this.getSettings();
     const cutoff = Date.now() - (s.eventCooldownMinutes ?? 5) * 60000;
-    const all = typeof this.db?.feederEvaluationContext==='function'?await this.db.feederEvaluationContext(s.systemName,{sinceMs:cutoff}):await this.db.entries(s.systemName,{limit:5000});
+    const all = (typeof this.db?.feederEvaluationContext==='function'?await this.db.feederEvaluationContext(s.systemName,{sinceMs:cutoff,ownerId:s.ownerId,mode:s.mode,resetTimestampMs:s.resetTimestampMs}):await this.db.entries(s.systemName,{limit:5000})).filter(e=>inCosmoBook(e,s));
+    if(!sameShadowScope(s,this.getSettings())||this.getSettings().engineActive!==true)return [];
     const open = all.filter((e) => openLike(e.status));
     // EMI1: active Cosmo feeders are reference-only observers. Hunter capacity
     // must never suppress feeder learning or signal materialization. Real
@@ -4935,6 +4939,7 @@ export class StrategyEngine {
     }
     const created = [];
     for (const q of markets) {
+      if(!sameShadowScope(s,this.getSettings())||this.getSettings().engineActive!==true)break;
       const history = this.market.getHistory(q.ticker);
       for (const f of FEEDERS) {
         if (!isModelEnabled(s, f.name)) continue;
@@ -4975,11 +4980,13 @@ export class StrategyEngine {
     const s = this.getSettings();
     if (!isModelEnabled(s, 'Dragon')) return [];
     const existingEpisodes = new Set(typeof this.db?.sourceTradeIdsByConcept==='function'
-      ? await this.db.sourceTradeIdsByConcept(s.systemName,'Dragon')
-      : (await this.db.entries(s.systemName,{limit:5000})).filter((e)=>e.conceptName==='Dragon'&&e.sourceTradeId).map((e)=>String(e.sourceTradeId)));
+      ? await this.db.sourceTradeIdsByConcept(s.systemName,'Dragon',{ownerId:s.ownerId,mode:s.mode,resetTimestampMs:s.resetTimestampMs})
+      : (await this.db.entries(s.systemName,{limit:5000})).filter((e)=>inCosmoBook(e,s)&&e.conceptName==='Dragon'&&e.sourceTradeId).map((e)=>String(e.sourceTradeId)));
+    if(!sameShadowScope(s,this.getSettings())||this.getSettings().engineActive!==true)return [];
     const tickers = onlyTicker ? [onlyTicker] : [...marketMap.keys()];
     const created = [];
     for (const ticker of tickers) {
+      if(!sameShadowScope(s,this.getSettings())||this.getSettings().engineActive!==true)break;
       const signal = typeof this.learning?.crashEntrySignal === 'function' ? this.learning.crashEntrySignal(ticker) : null;
       if (!signal?.episodeId || existingEpisodes.has(String(signal.episodeId))) continue;
       const q = marketMap.get(ticker);
