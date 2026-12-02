@@ -1045,9 +1045,14 @@ const marksTimer=setInterval(pushMarks,500);
         let files=built.files;
         let zip=zipStore(files);
         if(zip.length>FULL_TRADING_DIAGNOSTIC_MAX_BYTES){
-          files=files.filter(f=>['diagnostic-manifest.json','live-mode-authorization.json','trading-choke-analysis.json','athena-golden-saints-lifecycle.json','diagnostic-coverage.json','linked-trading-funnel.json','native-trading-funnel.json'].includes(f.name));
+          files=files.filter(f=>['diagnostic-manifest.json','live-mode-authorization.json','trading-choke-analysis.json','athena-golden-saints-lifecycle.json','diagnostic-coverage.json','linked-trading-funnel.json','native-trading-funnel.json','sporting-authority-receipts.json'].includes(f.name));
           zip=zipStore(files);
+          if(zip.length>FULL_TRADING_DIAGNOSTIC_MAX_BYTES){
+            files=files.filter(f=>['diagnostic-manifest.json','live-mode-authorization.json','diagnostic-coverage.json','sporting-authority-receipts.json'].includes(f.name));
+            zip=zipStore(files);
+          }
         }
+        if(zip.length>FULL_TRADING_DIAGNOSTIC_MAX_BYTES)return json(res,503,{error:'full_trading_diagnostic_size_limit'});
         const stamp=new Date().toISOString().replace(/[:.]/g,'-');
         res.writeHead(200,{'content-type':'application/zip','content-disposition':`attachment; filename="sagittarius-full-trading-diagnostic-${stamp}.zip"`,'cache-control':'no-store'});
         res.end(zip);

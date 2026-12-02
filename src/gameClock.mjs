@@ -906,15 +906,76 @@ function atomicMilestoneType(type) {
   return t.includes('game') || t.includes('match');
 }
 
+// A6: only fields used to establish sporting identity and schedule participate
+// in duplicate comparison. Descriptions/unused provider details confer no authority.
+export function validMilestoneRow(m){
+  const list=v=>Array.isArray(v)&&v.every(x=>typeof x==='string'&&x.trim()!=='');
+  const date=v=>v==null||(typeof v==='string'&&v.trim()!==''&&Number.isFinite(Date.parse(v)));
+  return Boolean(m&&typeof m==='object'&&!Array.isArray(m)
+    &&typeof m.id==='string'&&m.id.trim()!==''
+    &&typeof m.category==='string'&&m.category.trim()!==''
+    &&typeof m.type==='string'&&m.type.trim()!==''
+    &&(m.primary_event_tickers!=null||m.related_event_tickers!=null)
+    &&(m.primary_event_tickers==null||list(m.primary_event_tickers))
+    &&(m.related_event_tickers==null||list(m.related_event_tickers))
+    &&date(m.start_date)&&date(m.end_date));
+}
+function milestoneBindingKey(m){
+  const list=v=>[...new Set(v||[])].sort();
+  return JSON.stringify([m.id,token(m.category),token(m.type),list(m.primary_event_tickers),
+    list(m.related_event_tickers),ms(m.start_date)||null,ms(m.end_date)||null]);
+}
+export function deduplicateMilestoneRows(rows){
+  const seen=new Set(),out=[];
+  for(const row of rows){
+    // Keep malformed rows and contradictory revisions for the resolver to
+    // classify. A last-wins Map must not make uncertainty disappear.
+    if(!validMilestoneRow(row)){out.push(row);continue;}
+    const key=milestoneBindingKey(row);if(seen.has(key))continue;
+    seen.add(key);out.push(row);
+  }
+  return out;
+}
+function milestoneCatalogueEvidence(rows,event){
+  const records=Array.isArray(rows)?deduplicateMilestoneRows(rows):[];
+  const valid=records.filter(validMilestoneRow),malformed=records.length-valid.length;
+  const association=m=>(m.primary_event_tickers||[]).includes(event)||(m.related_event_tickers||[]).includes(event);
+  const groups=new Map();
+  for(const m of valid){const group=groups.get(m.id)||[];group.push(m);groups.set(m.id,group);}
+  const conflicts=[...groups].filter(([,group])=>group.length>1&&group.some(association)).map(([id])=>id).sort();
+  const complete=Array.isArray(rows)&&!malformed&&rows.complete!==false&&rows.truncated!==true
+    &&rows.httpFailure!==true&&rows.malformed!==true&&rows.repeatedCursor!==true;
+  const counts={rows:Array.isArray(rows)?rows.length:0,malformed,duplicateConflicts:conflicts.length,
+    wrongAssociation:valid.filter(m=>!association(m)).length,
+    unsupported:valid.filter(m=>association(m)&&(!['sports','esports'].includes(token(m.category))||!atomicMilestoneType(m.type))).length};
+  const details=valid.filter(m=>association(m)||conflicts.includes(m.id)).slice(0,8).map(m=>({
+    id:cleanString(m.id,100),category:cleanString(m.category,40),type:cleanString(m.type,80),
+    primary:(m.primary_event_tickers||[]).includes(event),related:(m.related_event_tickers||[]).includes(event),
+    startMs:ms(m.start_date)||null,endMs:ms(m.end_date)||null}));
+  return {valid,conflicts,summary:{complete,...counts,details,transport:rows?.discoveryReceipt||null}};
+}
+// Restored historical identity is a lookup hint only. Never infer identity
+// from trade activity, scheduled occurrence, a raw ID or a naked pregame time.
+function verifiedMilestoneHint(prior){
+  if(!prior||prior.phase==='FINAL'||prior.phase==='CONFLICT'||prior.identityConflictUnresolved===true)return '';
+  const id=String(prior.milestoneId||'');
+  if(id&&clockSourceObservationMs(prior)>0&&(prior.confirmed===true
+    ||prior.phase==='BOUNDED'||prior.phase==='SCHEDULE_LIVE'))return id;
+  if(prior.pregameObservationAccepted===true&&prior.pregameMilestoneId
+    &&(!id||id===String(prior.pregameMilestoneId)))return String(prior.pregameMilestoneId);
+  return '';
+}
+
 export function selectEventMilestone(milestones, eventTicker) {
   const event = String(eventTicker || '');
   if (!event) return { milestone: null, reason: 'missing_event_ticker', candidates: 0 };
-  const unique = new Map();
-  for (const m of Array.isArray(milestones) ? milestones : []) {
-    if (m?.id && !unique.has(String(m.id))) unique.set(String(m.id), m);
-  }
+  const {valid,conflicts,summary:catalogue}=milestoneCatalogueEvidence(milestones,event);
+  if(conflicts.length)return {milestone:null,reason:'ambiguous_atomic_milestone',
+    candidates:conflicts.length,candidateIds:conflicts.slice(0,8),catalogue};
+  const incomplete=()=>({milestone:null,reason:'milestone_lookup_failed',candidates:0,
+    error:catalogue.malformed?'malformed_milestone_rows':'incomplete_milestone_catalogue',catalogue});
   const scored = [];
-  for (const m of unique.values()) {
+  for (const m of valid) {
     const category = token(m.category);
     if (category !== 'sports' && category !== 'esports') continue;
     if (!atomicMilestoneType(m.type)) continue;
@@ -931,7 +992,7 @@ export function selectEventMilestone(milestones, eventTicker) {
     scored.push({ milestone: m, score });
   }
   scored.sort((a, b) => b.score - a.score || String(a.milestone.id).localeCompare(String(b.milestone.id)));
-  if (!scored.length) return { milestone: null, reason: 'no_atomic_event_milestone', candidates: 0 };
+  if (!scored.length) return catalogue.complete?{ milestone: null, reason: 'no_atomic_event_milestone', candidates: 0, catalogue }:incomplete();
   const best = scored[0];
   const tied = scored.filter((x) => x.score === best.score);
   if (tied.length > 1) {
@@ -939,10 +1000,11 @@ export function selectEventMilestone(milestones, eventTicker) {
       milestone: null,
       reason: 'ambiguous_atomic_milestone',
       candidates: tied.length,
-      candidateIds: tied.map((x) => String(x.milestone.id)).slice(0, 8),
+      candidateIds: tied.map((x) => String(x.milestone.id)).slice(0, 8), catalogue,
     };
   }
-  return { milestone: best.milestone, reason: 'selected', candidates: scored.length };
+  if(!catalogue.complete)return incomplete();
+  return { milestone: best.milestone, reason: 'selected', candidates: scored.length, catalogue };
 }
 
 function broadLive(quotes = []) {
@@ -1163,6 +1225,11 @@ export class GameClockAuthority {
     this.seriesMilestoneCache = new Map();
     this.milestonePromises = new Map();
     this.seriesMilestonePromises = new Map();
+    this.exactMilestoneCache = new Map();
+    this.exactMilestonePromises = new Map();
+    this.discoveryReceipts = new Map();
+    this.entryDiscoveryReceipts = new Map();
+    this.discoveryReceiptCount=0;
     this.liveCache = new Map();
     this.statsCache = new Map();
     this.livePromises = new Map();
@@ -1186,7 +1253,9 @@ export class GameClockAuthority {
       const nextPositive = Boolean(record?.value?.milestone);
       const priorAt = generation(prior);
       const nextAt = generation(record);
-      if (prior && priorPositive && !nextPositive && nextAt <= priorAt) return prior;
+      if (prior && priorPositive && !nextPositive && nextAt <= priorAt
+        &&record.value?.reason!=='ambiguous_atomic_milestone') return prior;
+      if(prior?.value?.reason==='ambiguous_atomic_milestone'&&nextPositive&&nextAt<=priorAt)return prior;
     }
     if (cache.has(key)) cache.delete(key);
     cache.set(key, record);
@@ -1195,7 +1264,7 @@ export class GameClockAuthority {
   }
 
   pruneCaches() {
-    for (const cache of [this.milestoneCache,this.seriesMilestoneCache,this.liveCache,this.statsCache]) {
+    for (const cache of [this.milestoneCache,this.seriesMilestoneCache,this.exactMilestoneCache,this.liveCache,this.statsCache]) {
       while (cache.size > this.maximumCacheEntries) cache.delete(cache.keys().next().value);
     }
   }
@@ -1204,7 +1273,8 @@ export class GameClockAuthority {
     return {
       milestones:this.milestoneCache.size,
       milestoneSeries:this.seriesMilestoneCache.size,
-      milestoneLookupsInFlight:this.milestonePromises.size + this.seriesMilestonePromises.size,
+      milestoneLookupsInFlight:this.milestonePromises.size + this.seriesMilestonePromises.size + this.exactMilestonePromises.size,
+      exactMilestones:this.exactMilestoneCache.size,
       live:this.liveCache.size,
       stats:this.statsCache.size,
       liveLookupsInFlight:this.livePromises.size,
@@ -1257,8 +1327,9 @@ export class GameClockAuthority {
     const promise = (async () => {
       let rows = [];
       let error = null;
-      try { rows = await this.kalshi.getMilestonesForSeries(series,200,{entryIntent,clockPriority:signal}) || []; }
-      catch (e) { error = cleanString(e?.message || e, 240); }
+      try { rows = await this.kalshi.getMilestonesForSeries(series,200,{entryIntent,clockPriority:signal});
+        if(!Array.isArray(rows))throw Error('invalid_series_catalogue'); } 
+      catch (e) { rows=Array.isArray(e?.partialMilestones)?e.partialMilestones:[];error = cleanString(e?.message || e, 240); }
       const record = { rows, error, requestedAtMs:now, observedAtMs: Number(this.now()) };
       return this.setBoundedCache(this.seriesMilestoneCache, series, record);
     })().finally(() => {detach();this.seriesMilestonePromises.delete(series);});
@@ -1274,6 +1345,8 @@ export class GameClockAuthority {
     const event=String(eventTicker||'');
     if(!event||typeof this.kalshi?.getMilestonesForEvent!=='function')return 0;
     if(quotes.some(q=>String(q?.eventTicker||q?.ticker||'')!==event))return 0;
+    if(typeof this.kalshi?.getMilestoneById==='function'&&quotes.some(q=>
+      verifiedMilestoneHint(normalizeGameClockState(q?.gameClockState,event))))return 0;
     const seriesValues=[...new Set(quotes.map(researchSeriesForMarket).filter(Boolean))];
     const series=seriesValues.length===1?seriesValues[0]:'';
     const key=`${event}|${series}`,record=this.milestoneCache.get(key),value=record?.value;
@@ -1284,7 +1357,7 @@ export class GameClockAuthority {
       ||value?.reason!=='no_atomic_event_milestone'
       ||value?.directReason!=='no_atomic_event_milestone'
       ||value?.discoverySource!=='related_event_ticker'
-      ||value?.error||value?.directError||value?.seriesError)return 0;
+      ||value?.error||value?.directError||value?.seriesError||value?.identityProof?.complete!==true)return 0;
     if(series&&typeof this.kalshi?.getMilestonesForSeries==='function'){
       const seriesRecord=this.seriesMilestoneCache.get(series);
       const seriesAge=checkAt-Number(seriesRecord?.observedAtMs);
@@ -1308,22 +1381,27 @@ export class GameClockAuthority {
     const identitySelection=(selection,record,source,rows)=>({...selection,
       identityProof:{eventTicker:event,milestoneId:selection.milestone?String(selection.milestone.id):null,
         source,requestedAtMs:Number(record?.requestedAtMs||0),observedAtMs:Number(record?.observedAtMs||0),
-        complete:!record?.error&&complete(rows),unique:Boolean(selection.milestone&&selection.reason==='selected')}});
+        complete:!record?.error&&complete(rows)&&selection.catalogue?.complete===true,unique:Boolean(selection.milestone&&selection.reason==='selected')}});
     const scanOnlyMiss=value=>Boolean(value&&!value.milestone
       &&value.discoverySource==='series_events_with_milestones'
-      &&value.directReason==null&&value.reason==='no_atomic_event_milestone');
+      &&value.directReason==null&&['no_atomic_event_milestone','milestone_lookup_failed'].includes(value.reason));
     const hit = this.milestoneCache.get(cacheKey);
     const entryEscalation=forceFresh&&scanOnlyMiss(hit?.value);
     // RC5-01: a newer verified exact positive series match supersedes an older
     // negative event cache immediately. Do not wait for the negative TTL.
-    if (hit && !hit.value?.milestone && series) {
+    if (hit && series) {
       const seriesRecord = this.seriesMilestoneCache.get(series);
       const seriesAge = now - Number(seriesRecord?.observedAtMs || 0);
-      if (seriesRecord && !seriesRecord.error && Number.isFinite(seriesAge)
+      if (seriesRecord && Number.isFinite(seriesAge)
         && seriesAge >= 0 && seriesAge <= GAME_CLOCK_AUTHORITY.seriesMilestoneCacheMs
-        && Number(seriesRecord.observedAtMs) > Number(hit.atMs || 0)) {
+        && Number(seriesRecord.requestedAtMs||seriesRecord.observedAtMs) > Number(hit.value?.identityProof?.requestedAtMs||hit.atMs||0)) {
         const seriesSelection = selectEventMilestone(seriesRecord.rows || [], event);
-        if (seriesSelection.milestone) {
+        const priorId=hit.value?.milestone?.id;
+        const changedBinding=priorId&&(seriesRecord.rows||[]).some(m=>validMilestoneRow(m)&&m.id===priorId
+          &&!selectEventMilestone([m],event).milestone);
+        if (seriesSelection.reason==='ambiguous_atomic_milestone'||changedBinding
+          ||(!seriesRecord.error&&seriesSelection.milestone&&(!hit.value?.milestone
+            ||String(hit.value.milestone.id)!==String(seriesSelection.milestone.id)))) {
           this.milestoneCache.delete(cacheKey);
         }
       }
@@ -1404,13 +1482,24 @@ export class GameClockAuthority {
       let direct = [];
       let directError = null;
       const directRequestedAtMs=Number(this.now());
-      try { direct = await this.kalshi?.getMilestonesForEvent?.(event,500,{entryIntent:forceFresh,clockPriority:signal}) || []; }
-      catch (e) { directError = cleanString(e?.message || e, 240); }
+      try { if(typeof this.kalshi?.getMilestonesForEvent!=='function')throw Error('exact_event_lookup_unavailable');
+        direct = await this.kalshi.getMilestonesForEvent(event,500,{entryIntent:forceFresh,clockPriority:signal});
+        if(!Array.isArray(direct))throw Error('invalid_exact_event_catalogue'); }
+      catch (e) { direct=Array.isArray(e?.partialMilestones)?e.partialMilestones:[];directError = cleanString(e?.message || e, 240); }
       const directRecord={requestedAtMs:directRequestedAtMs,observedAtMs:Number(this.now()),error:directError};
       const directSelection = identitySelection(selectEventMilestone(direct, event),directRecord,'related_event_ticker',direct);
-      if (directSelection.milestone) {
-        const value = { ...directSelection, discoverySource:'related_event_ticker', directError, seriesError };
-        const stored=this.setBoundedCache(this.milestoneCache, cacheKey, { atMs:Number(this.now()), value });
+      const rejectedBindings=[...new Set((Array.isArray(direct)?direct:[]).filter(validMilestoneRow)
+        .filter(m=>!selectEventMilestone([m],event).milestone).map(m=>m.id))];
+      const directRejected={ids:rejectedBindings.slice(0,64),truncated:rejectedBindings.length>64};
+      // If the series also mentioned this ID, contradictory membership or
+      // schedule revisions must not disappear behind the successful exact query.
+      const combinedRows=deduplicateMilestoneRows([...(Array.isArray(direct)?direct:[]),...(Array.isArray(seriesRows)?seriesRows:[])]);
+      const combinedIdentity=selectEventMilestone(combinedRows,event);
+      if(directSelection.milestone&&directSelection.identityProof.complete
+        &&combinedIdentity.reason!=='ambiguous_atomic_milestone'){
+        const value={...directSelection,discoverySource:'related_event_ticker',directError,seriesError,directRejected,
+          seriesCatalogue:seriesRecord?milestoneCatalogueEvidence(seriesRows,event).summary:null};
+        const stored=this.setBoundedCache(this.milestoneCache,cacheKey,{atMs:Number(this.now()),value});
         return stored?.value??value;
       }
 
@@ -1419,13 +1508,12 @@ export class GameClockAuthority {
       let viaSeries = seriesRows;
       if (!viaSeries.length && typeof this.kalshi?.getMilestonesForSeries !== 'function' && typeof this.kalshi?.getMilestonesForSeriesEvent === 'function') {
         const requestedAtMs=Number(this.now());
-        try { viaSeries = await this.kalshi.getMilestonesForSeriesEvent(event, series) || []; }
-        catch (e) { seriesError = cleanString(e?.message || e, 240); }
+        try { viaSeries = await this.kalshi.getMilestonesForSeriesEvent(event, series);
+          if(!Array.isArray(viaSeries))throw Error('invalid_series_event_catalogue'); }
+        catch (e) { viaSeries=Array.isArray(e?.partialMilestones)?e.partialMilestones:[];seriesError = cleanString(e?.message || e, 240); }
         seriesRecord={requestedAtMs,observedAtMs:Number(this.now()),error:seriesError};
       }
-      const merged = new Map();
-      for (const m of [...direct, ...viaSeries]) if (m?.id) merged.set(String(m.id), m);
-      const combined=selectEventMilestone([...merged.values()], event);
+      const combined=selectEventMilestone(deduplicateMilestoneRows([...(Array.isArray(direct)?direct:[]),...(Array.isArray(viaSeries)?viaSeries:[])]),event);
       const fromSeries=Boolean(combined.milestone&&viaSeries.some(m=>String(m?.id||'')===String(combined.milestone.id)));
       const combinedSelection = identitySelection(combined,fromSeries?seriesRecord:directRecord,
         fromSeries?'series_events_with_milestones':'related_event_ticker',fromSeries?viaSeries:direct);
@@ -1438,8 +1526,19 @@ export class GameClockAuthority {
         directError,
         seriesError,
       };
-      if (!combinedSelection.milestone && directError && (!viaSeries.length || seriesError)) {
-        value = { ...value, reason:'milestone_lookup_failed', error:`related=${directError}${seriesError ? `; series=${seriesError}` : ''}` };
+      value.directCatalogue=directSelection.catalogue||null;
+      value.directRejected=directRejected;
+      value.seriesCatalogue=seriesRecord?milestoneCatalogueEvidence(viaSeries,event).summary:null;
+      // A transport error/incomplete response is never a clean negative and
+      // must not be used to mint uniqueness. Explicit ambiguity wins over error.
+      if(value.reason!=='ambiguous_atomic_milestone'&&!(value.milestone&&value.identityProof.complete&&directError==='exact_event_lookup_unavailable'&&!seriesError)
+        &&(directError||seriesError
+        ||directSelection.reason==='milestone_lookup_failed'||combined.reason==='milestone_lookup_failed'
+        ||(value.seriesCatalogue&&value.seriesCatalogue.complete!==true)
+        ||(value.milestone&&!value.identityProof.complete))){
+        value={...value,milestone:null,reason:'milestone_lookup_failed',
+          error:directError||seriesError||directSelection.error||combined.error||'incomplete_milestone_catalogue',
+          identityProof:{...value.identityProof,complete:false,unique:false,milestoneId:null}};
       }
       const stored=this.setBoundedCache(this.milestoneCache, cacheKey, { atMs:Number(this.now()), value });
       return stored?.value??value;
@@ -1459,7 +1558,7 @@ export class GameClockAuthority {
     return liveRecoveryReason(record,id)?at:0;
   }
 
-  async liveForMilestone(id, { forceFresh = false,clockPriority=null } = {}) {
+  async liveForMilestone(id, { forceFresh = false,clockPriority=null,afterObservationMs=0 } = {}) {
     const key=String(id),prior=this.liveCache.get(key);
     const recoveryAt=this.nextLiveRecoveryAtMs(key);
     return this.cached(
@@ -1473,8 +1572,8 @@ export class GameClockAuthority {
       { forceFresh, inFlight: this.livePromises,clockPriority,retryUnusable:unusableScanLive,
         // cached() uses an inclusive freshness age. Subtract one millisecond
         // so the recovery deadline itself is eligible, with no polling race.
-        forceRefreshMinAgeMs:recoveryAt
-          ?recoveryAt-Number(prior.observedAtMs)-1
+        forceRefreshMinAgeMs:afterObservationMs>0&&Number(prior?.requestedAtMs||0)<afterObservationMs
+          ?-1:recoveryAt?recoveryAt-Number(prior.observedAtMs)-1
           :GAME_CLOCK_AUTHORITY.entryAuthorizationMaxAgeMs,
         annotateRecord:(record,previous)=>{
           const reason=liveRecoveryReason(record,key);
@@ -1517,9 +1616,40 @@ export class GameClockAuthority {
     );
   }
 
+  async exactMilestoneForEvent(event,id,{forceFresh=false,clockPriority=null}={}){
+    const key=JSON.stringify([event,id]);
+    return this.cached(this.exactMilestoneCache,key,GAME_CLOCK_AUTHORITY.milestoneFailureBackoffMs,
+      signal=>this.kalshi.getMilestoneById(id,{entryIntent:forceFresh,clockPriority:signal}),
+      {forceFresh,inFlight:this.exactMilestonePromises,clockPriority,
+        forceRefreshMinAgeMs:GAME_CLOCK_AUTHORITY.milestoneFailureBackoffMs-1});
+  }
+
+  // Bounded, read-only diagnostics. IDs are public market identities; no raw
+  // HTTP body, headers, account fields or provider-supplied error text.
+  recordDiscoveryReceipt(event,receipt){
+    this.discoveryReceiptCount++;
+    const map=receipt.entryIntent?this.entryDiscoveryReceipts:this.discoveryReceipts;
+    const previous=map.get(event);
+    if(previous&&Number(previous.requestedAtMs)>Number(receipt.requestedAtMs))return;
+    map.delete(event);map.set(event,receipt);
+    while(map.size>128)map.delete(map.keys().next().value);
+  }
+  discoveryReceiptSnapshot(){
+    const entry=[...this.entryDiscoveryReceipts.values()],scan=[...this.discoveryReceipts.values()];
+    const selected=entry.slice(-32);const remaining=48-selected.length;
+    selected.push(...scan.slice(-remaining));
+    const retained=entry.length+scan.length;
+    return {version:'A6-SPORTING-DISCOVERY-1',totalResolutions:this.discoveryReceiptCount,
+      retainedReceipts:retained,maximumRetainedReceipts:256,exportedReceipts:selected.length,
+      truncated:this.discoveryReceiptCount>retained||retained>selected.length,
+      rule:'Latest per event and intent class; up to 32 entry-intent receipts, then recent scans, maximum 48. Counts are resolutions not distinct trades.',
+      receipts:selected.sort((a,b)=>a.completedAtMs-b.completedAtMs)};
+  }
+
   async resolveEvent(options={}){
     let optionalStatsExpiredLive=false;
-    let state=await this.resolveEventEvidence({...options,
+    const trace={requestedAtMs:Number(this.now()),entryIntent:options.forceFresh===true};
+    let state=await this.resolveEventEvidence({...options,discoveryTrace:trace,
       onOptionalStatsExpiry:()=>{optionalStatsExpiredLive=true;}});
     const event=String(options.eventTicker||options.quotes?.[0]?.eventTicker
       ||options.quotes?.[0]?.ticker||'');
@@ -1530,14 +1660,22 @@ export class GameClockAuthority {
     if(options.forceFresh===true&&optionalStatsExpiredLive
       &&!['FINAL','CONFLICT'].includes(state.phase)
       &&!isEntryAuthorizedGameClockState(state,event,now)){
-      state=await this.resolveEventEvidence({...options,now,
+      state=await this.resolveEventEvidence({...options,now,discoveryTrace:trace,
         priorState:latestSameEventClockState(event,options.priorState,state)});
       now=Math.max(now,Number(this.now())||0);
     }
     // Optional stats, lookup queues and later work may consume the original
     // freshness budget. Resolve permissions at completion, not request start.
     state=recordCurrentBindingReceipts(state?{...state,lastCheckedAtMs:now}:state,options.quotes,event,now);
-    return expireGameClockAuthorization(state,event,now);
+    state=expireGameClockAuthorization(state,event,now);
+    this.recordDiscoveryReceipt(event,{...trace,eventTicker:cleanString(event,160),completedAtMs:now,
+      phase:state?.phase||null,reason:cleanString(state?.reason||'',100),
+      authorized:isEntryAuthorizedGameClockState(state,event,now),
+      matchedMilestoneId:cleanString(state?.milestoneId||'',100)||null,
+      liveRequestedAtMs:state?.liveStatusRequestedAtMs||null,liveObservedAtMs:state?.liveStatusObservedAtMs||null,
+      conflictKinds:state?.clockConflict?.kinds||[],
+      nextDiscoveryAtMs:this.nextMilestoneDiscoveryAtMs(event,{quotes:options.quotes||[],now})||null});
+    return state;
   }
 
   async resolveEventEvidence({
@@ -1551,6 +1689,7 @@ export class GameClockAuthority {
     minimumElapsedMs = 0,
     onOptionalStatsExpiry = null,
     clockPriority=null,
+    discoveryTrace={},
   } = {}) {
     const event = String(eventTicker || quotes[0]?.eventTicker || quotes[0]?.ticker || '');
     // Market payloads often omit series_ticker. Recover a strictly shaped
@@ -1566,6 +1705,8 @@ export class GameClockAuthority {
     const normalizedPrior = normalizeGameClockState(priorState, event);
     const prior=normalizedPrior?.eventTicker===event?normalizedPrior:null;
     const priorConflict=clockConflict(prior);
+    discoveryTrace.priorPhase=prior?.phase||null;
+    discoveryTrace.priorMilestoneId=cleanString(prior?.milestoneId||prior?.pregameMilestoneId||'',100)||null;
     const conflictFence=priorConflict?.evidenceAtMs||0;
     const occurrence = coherentOccurrence(quotes);
     const occurrenceTimeMs = occurrence.value || null;
@@ -1620,6 +1761,13 @@ export class GameClockAuthority {
       milestoneSelection = { milestone: null, reason: 'milestone_lookup_failed', candidates: 0 };
     }
     const selectionReason = String(milestoneSelection?.reason || '');
+    const errorReceipt=error=>!error?null:{kind:/pagination/i.test(error)?'pagination':/invalid|malformed|incomplete/i.test(error)?'malformed_or_incomplete':'request_failure',
+      httpStatus:Number(/(?:^|\s)([1-5][0-9]{2})(?=[:\s]|$)/.exec(String(error))?.[1])||null};
+    Object.assign(discoveryTrace,{discoveryReason:selectionReason,source:milestoneSelection?.discoverySource||null,
+      proof:milestoneSelection?.identityProof||null,catalogue:milestoneSelection?.catalogue||null,
+      directCatalogue:milestoneSelection?.directCatalogue||null,seriesCatalogue:milestoneSelection?.seriesCatalogue||null,
+      directError:errorReceipt(milestoneSelection?.directError),seriesError:errorReceipt(milestoneSelection?.seriesError),
+      error:errorReceipt(milestoneSelection?.error)});
     if (selectionReason === 'ambiguous_atomic_milestone') {
       return makeConflict(event, decisionNow(), prior, 'ambiguous_atomic_milestone', {
         milestoneCandidates: Number(milestoneSelection?.candidates || 0),
@@ -1643,17 +1791,52 @@ export class GameClockAuthority {
     const temporaryUnavailable = !milestone && (
       selectionReason === '' || selectionReason === 'no_atomic_event_milestone' || selectionReason === 'milestone_lookup_failed'
     ) && selectionReason !== 'ambiguous_atomic_milestone' && selectionReason !== 'provider_milestone_changed';
-    if (temporaryUnavailable && prior?.milestoneId && prior?.phase !== 'CONFLICT' && prior?.identityConflictUnresolved !== true
-      && (prior.confirmed === true || prior.phase === 'BOUNDED' || prior.phase === 'SCHEDULE_LIVE')) {
-      milestone = { id: String(prior.milestoneId), type: prior.milestoneType || '', start_date: null };
-      milestoneSelection = {
-        milestone,
-        reason: 'prior_verified_identity_hint',
-        discoverySource: 'restart_identity_continuity',
-        identityHint: true,
-        candidates: 1,
-      };
+    const priorHint=verifiedMilestoneHint(prior);
+    let exactReceipt=null;
+    const currentSeries=this.seriesMilestoneCache.get(seriesTicker);
+    const seriesCurrent=currentSeries&&decisionNow()>=Number(currentSeries.observedAtMs)
+      &&decisionNow()-Number(currentSeries.observedAtMs)<=GAME_CLOCK_AUTHORITY.seriesMilestoneCacheMs;
+    const explicitWrongBinding=priorHint&&!milestone&&(milestoneSelection?.directRejected?.ids?.includes(priorHint)
+      ||(seriesCurrent&&Array.isArray(currentSeries.rows)&&currentSeries.rows.some(m=>validMilestoneRow(m)
+        &&m.id===priorHint&&!selectEventMilestone([m],event).milestone)));
+    if(explicitWrongBinding){
+      const proof=milestoneSelection?.identityProof;
+      const observed=Math.max(Number(proof?.observedAtMs||0),seriesCurrent?Number(currentSeries.observedAtMs||0):0);
+      discoveryTrace.exact={id:cleanString(priorHint,100),reason:'catalogue_binding_changed'};
+      return makeConflict(event,decisionNow(),prior,'provider_milestone_changed',{
+        sourceObservationAtMs:observed,evidenceRequestedAtMs:Number(proof?.requestedAtMs||0),
+        conflictMilestoneIds:[priorHint],evidence:{expectedMilestoneId:priorHint,exactIdReason:'catalogue_binding_changed'}});
     }
+    if(temporaryUnavailable&&priorHint&&!milestoneSelection?.directRejected?.truncated&&typeof this.kalshi?.getMilestoneById==='function'){
+      const record=await this.exactMilestoneForEvent(event,priorHint,{forceFresh,clockPriority});
+      const row=record.value,at=decisionNow(),age=at-Number(record.observedAtMs||0);
+      const observed=Number(record.observedAtMs||0),requested=Number(record.requestedAtMs||0);
+      const timely=Number.isSafeInteger(requested)&&Number.isSafeInteger(observed)&&requested>0
+        &&observed>=requested&&age>=0&&age<=GAME_CLOCK_AUTHORITY.milestoneFailureBackoffMs;
+      const selected=selectEventMilestone(row?[row]:[],event);
+      exactReceipt={id:cleanString(priorHint,100),requestedAtMs:requested,observedAtMs:observed,error:errorReceipt(record.error),
+        reason:record.error?'exact_id_request_failed':!timely?'exact_id_stale':!row?'exact_id_missing':
+          !validMilestoneRow(row)?'exact_id_malformed':String(row.id)!==priorHint?'exact_id_mismatch':
+          !selected.milestone?'exact_id_binding_changed':'exact_id_verified',
+        catalogue:selected.catalogue||null};
+      if(!record.error&&timely&&validMilestoneRow(row)){
+        if(String(row.id)!==priorHint||!selected.milestone){
+          discoveryTrace.exact=exactReceipt;
+          return makeConflict(event,at,prior,'provider_milestone_changed',{
+            evidenceRequestedAtMs:requested,sourceObservationAtMs:observed,
+            conflictMilestoneIds:[priorHint,String(row.id)],
+            evidence:{expectedMilestoneId:priorHint,receivedMilestoneId:String(row.id),exactIdReason:exactReceipt.reason}});
+        }
+        milestone=row;
+        milestoneSelection={...selected,reason:'selected',discoverySource:'verified_exact_milestone_id',
+          reacquiredExactId:true,identityProof:{eventTicker:event,milestoneId:priorHint,
+            source:'verified_exact_milestone_id',requestedAtMs:requested,observedAtMs:observed,
+            complete:false,unique:false}};
+      }
+    }
+    discoveryTrace.exact=exactReceipt;
+    discoveryTrace.selectedSource=milestoneSelection?.discoverySource||null;
+    discoveryTrace.selectedProof=milestoneSelection?.identityProof||null;
 
     const milestoneMeta = milestone ? {
       milestoneId: String(milestone.id),
@@ -1665,7 +1848,9 @@ export class GameClockAuthority {
       metadataIdentityResolutions:prior?.metadataIdentityResolutions||[],
       conflictResolution:prior?.phase!=='CONFLICT'&&String(prior?.milestoneId||'')===String(milestone.id)
         ?prior?.conflictResolution||null:null,
-    } : { milestoneDiscoverySource: milestoneSelection?.discoverySource || null };
+    } : { milestoneDiscoverySource: milestoneSelection?.discoverySource || null,
+      ...(priorHint?{milestoneId:priorHint,milestoneType:prior.milestoneType||null,
+        milestoneStartMs:prior.milestoneStartMs||null,milestoneEndMs:prior.milestoneEndMs||null}: {}) };
 
     // Preserve a previously verified pregame bound through evidence gaps.
     // This is provenance only, never permission to enter.
@@ -1681,14 +1866,19 @@ export class GameClockAuthority {
     if (milestone) {
       // Restart-safe event identity: an old proven or bounded game cannot
       // silently migrate to a different provider game milestone.
-      if((prior?.confirmed||prior?.phase==='BOUNDED'||prior?.phase==='SCHEDULE_LIVE'||prior?.r48RecoveryPending)&&prior?.milestoneId
-        &&String(prior.milestoneId)!==String(milestone.id))
+      const expectedPriorId=priorHint||(prior?.r48RecoveryPending?String(prior.milestoneId||''):'');
+      if(expectedPriorId&&expectedPriorId!==String(milestone.id))
         return makeConflict(event,decisionNow(),prior,'provider_milestone_changed',{
           ...milestoneMeta,occurrenceTimeMs,entryAuthorized:false,
           evidenceRequestedAtMs:Number(milestoneSelection?.identityProof?.requestedAtMs||0),
           sourceObservationAtMs:Number(milestoneSelection?.identityProof?.observedAtMs||0),
-          evidence:{expectedMilestoneId:String(prior.milestoneId),receivedMilestoneId:String(milestone.id)}});
-      const liveRecord = await this.liveForMilestone(milestone.id, { forceFresh,clockPriority });
+          evidence:{expectedMilestoneId:expectedPriorId,receivedMilestoneId:String(milestone.id)}});
+      const reacquiredAt=milestoneSelection?.reacquiredExactId?Number(milestoneSelection.identityProof.observedAtMs):0;
+      const liveRecord = await this.liveForMilestone(milestone.id, { forceFresh:forceFresh||reacquiredAt>0,clockPriority,afterObservationMs:reacquiredAt });
+      if(reacquiredAt&&Number(liveRecord.requestedAtMs||0)<reacquiredAt){
+        return {...prior,entryAuthorized:false,evidenceObservedAtMs:null,authorizationReason:null,
+          authorizationSource:null,lastCheckedAtMs:decisionNow(),reason:'exact_identity_requires_current_live_receipt'};
+      }
       liveError = liveRecord.error || null;
       const rawLive = liveRecord.value;
       const liveData = rawLive?.live_data || rawLive;

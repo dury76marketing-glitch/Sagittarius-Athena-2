@@ -1,4 +1,4 @@
-import { BUILD_INFO } from './authority.mjs';
+import { BUILD_INFO,authorityHash } from './authority.mjs';
 import { RELEASE } from './config.mjs';
 import { GOLDEN_SAINTS } from './goldenSaintCards.mjs';
 
@@ -249,6 +249,9 @@ export function buildFullTradingDiagnostic(engine, now = Date.now(), nativeFunne
     'recovery-chain-transitions.json': chains,
     'sim-live-parity.json': parity,
     'runtime-liveness.json': liveness,
+    'sporting-authority-receipts.json':{sourceSha256:BUILD_INFO.sourceSha256,
+      settingsFingerprint:authorityHash(safeSettings(settings)),
+      ...(engine?.gameClock?.discoveryReceiptSnapshot?.()||{status:'UNAVAILABLE'})},
     'decision-settings-observations.json': settingsSnapshots,
     'financial-reconciliation-summary.json': finance,
     'diagnostic-coverage.json': coverage,

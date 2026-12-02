@@ -1,3 +1,4 @@
+import {validMilestoneRow,deduplicateMilestoneRows} from './gameClock.mjs';
 import {OPS_LIMITS,RequestLane,requestLaneNoSendEvidence,validateBalance,validateRestingOrders,finiteNumber,brokerReceiptDirection} from './operationalSafety.mjs';
 import {r44ValidAttemptIdentity,r44LocalNoSendReceipt} from './r44CapitalContinuity.mjs';
 import {q17AssertPublicMarketRequest} from './q17Profile.mjs';
@@ -39,6 +40,17 @@ function milestoneDiscoveryPage(data,label,{optionalMilestones=false}={}){
   if(!omitted&&!Array.isArray(data.milestones))throw new Error(`${label} invalid_milestones`);
   if(data.cursor!=null&&typeof data.cursor!=='string')throw new Error(`${label} invalid_cursor`);
   return {rows:omitted?[]:data.milestones,cursor:data.cursor||''};
+}
+
+// Preserve already observed contradictions when a later catalogue page
+// fails. Partial rows may deny identity, but never establish a clean miss or
+// a unique positive. The public method still rejects on incomplete traversal.
+function milestoneDiscoveryFailure(message,rows,endpoint,pages,httpStatus=null){
+  const error=new Error(message),partial=deduplicateMilestoneRows(rows);
+  Object.defineProperties(partial,{complete:{value:false},truncated:{value:true},
+    discoveryReceipt:{value:{endpoint,pages,httpStatus,complete:false}}});
+  error.partialMilestones=partial;
+  return error;
 }
 
 // RC5.3: discovery arrays/maps retain their original public shape. Coverage
@@ -560,7 +572,9 @@ export class KalshiClient {
     if(/^\/portfolio\//.test(path))return 'portfolio';
     if(/^\/live_data\/milestone\/[^/]+\/game_stats$/.test(path))return 'sporting_stats';
     if(/^\/live_data\/milestone\/[^/]+$/.test(path))return 'sporting_live';
-    if(/^\/milestones(?:\/|$)/.test(path))return 'sporting_milestone';
+    if(/^\/milestones\/[^/]+$/.test(path))return 'sporting_milestone_id';
+    if(path==='/milestones')return 'sporting_milestone';
+    if(path==='/events'&&/(?:[?&])with_milestones=true(?:&|$)/.test(String(apiPath)))return 'sporting_milestone_series';
     if(/^\/markets\/[^/]+\/orderbook$/.test(path))return 'market_orderbook';
     if(/^\/markets\/[^/]+$/.test(path))return 'market_single';
     if(path==='/markets/trades')return 'market_trades';
@@ -1119,21 +1133,21 @@ export class KalshiClient {
     // result set rather than spending unbounded scanner time.
     for (let page = 0; page < 5; page += 1) {
       const suffix = cursor ? `&cursor=${encodeURIComponent(cursor)}` : '';
-      const r = await this.request(
+      let r;try{r = await this.request(
         'GET',
         `/milestones?limit=${cap}&related_event_ticker=${encodeURIComponent(event)}${suffix}`,
         null,
         { timeoutMs: 1800, maxAttempts: 2, authenticated: false, preferFallbackHost: true,entryIntent,clockPriority },
-      );
-      if (!r.ok) throw new Error(`milestones ${r.status}: ${String(r.data?.error || r.data?.message || 'request_failed')}`);
-      const result=milestoneDiscoveryPage(r.data,'milestones');
+      );}catch{throw milestoneDiscoveryFailure('milestones request_failed',out,'exact_event',page);}
+      if (!r.ok) throw milestoneDiscoveryFailure(`milestones ${r.status}: request_failed`,out,'exact_event',page,Number(r.status)||null);
+      let result;try{result=milestoneDiscoveryPage(r.data,'milestones');}catch(error){throw milestoneDiscoveryFailure(error.message,out,'exact_event',page,200);}
       out.push(...result.rows);
       cursor=result.cursor;
-      if (!cursor) return out;
-      if(seenCursors.has(cursor))throw new Error('milestones pagination_repeated_cursor');
+      if (!cursor){const rows=deduplicateMilestoneRows(out);Object.defineProperty(rows,'discoveryReceipt',{value:{endpoint:'exact_event',pages:page+1,httpStatus:200,complete:rows.every(validMilestoneRow)}});return rows;}
+      if(seenCursors.has(cursor))throw milestoneDiscoveryFailure('milestones pagination_repeated_cursor',out,'exact_event',page+1,200);
       seenCursors.add(cursor);
     }
-    throw new Error('milestones pagination_exceeded');
+    throw milestoneDiscoveryFailure('milestones pagination_exceeded',out,'exact_event',5,200);
   }
 
 
@@ -1146,28 +1160,26 @@ export class KalshiClient {
     const series = String(seriesTicker || '');
     if (!series) return [];
     const cap = Math.max(1, Math.min(200, Math.floor(Number(limit) || 200)));
-    const milestones = new Map();
+    const milestones = [];
     let cursor = '';
     const seenCursors=new Set();
     for (let page = 0; page < 5; page += 1) {
       const suffix = cursor ? `&cursor=${encodeURIComponent(cursor)}` : '';
-      const r = await this.request(
+      let r;try{r = await this.request(
         'GET',
         `/events?limit=${cap}&series_ticker=${encodeURIComponent(series)}&with_milestones=true&status=open${suffix}`,
         null,
         { timeoutMs: 1800, maxAttempts: 2, authenticated: false, preferFallbackHost: true,entryIntent,clockPriority },
-      );
-      if (!r.ok) throw new Error(`events_with_milestones ${r.status}: ${String(r.data?.error || r.data?.message || 'request_failed')}`);
-      const result=milestoneDiscoveryPage(r.data,'events_with_milestones',{optionalMilestones:true});
-      for (const m of result.rows) {
-        if (m?.id) milestones.set(String(m.id), m);
-      }
+      );}catch{throw milestoneDiscoveryFailure('events_with_milestones request_failed',milestones,'series',page);}
+      if (!r.ok) throw milestoneDiscoveryFailure(`events_with_milestones ${r.status}: request_failed`,milestones,'series',page,Number(r.status)||null);
+      let result;try{result=milestoneDiscoveryPage(r.data,'events_with_milestones',{optionalMilestones:true});}catch(error){throw milestoneDiscoveryFailure(error.message,milestones,'series',page,200);}
+      milestones.push(...result.rows);
       cursor=result.cursor;
-      if (!cursor) return [...milestones.values()];
-      if(seenCursors.has(cursor))throw new Error('events_with_milestones pagination_repeated_cursor');
+      if (!cursor){const rows=deduplicateMilestoneRows(milestones);Object.defineProperty(rows,'discoveryReceipt',{value:{endpoint:'series',pages:page+1,httpStatus:200,complete:rows.every(validMilestoneRow)}});return rows;}
+      if(seenCursors.has(cursor))throw milestoneDiscoveryFailure('events_with_milestones pagination_repeated_cursor',milestones,'series',page+1,200);
       seenCursors.add(cursor);
     }
-    throw new Error('events_with_milestones pagination_exceeded');
+    throw milestoneDiscoveryFailure('events_with_milestones pagination_exceeded',milestones,'series',5,200);
   }
 
   // R28/GCA2 exact-event compatibility wrapper. The bulk series fetch above is
@@ -1189,11 +1201,24 @@ export class KalshiClient {
     }
     if (!series) return [];
     const rows = await this.getMilestonesForSeries(series, limit);
-    return rows.filter((m) => {
-      const primary = Array.isArray(m?.primary_event_tickers) ? m.primary_event_tickers.map(String) : [];
-      const related = Array.isArray(m?.related_event_tickers) ? m.related_event_tickers.map(String) : [];
-      return primary.includes(event) || related.includes(event);
-    });
+    if(!rows.every(validMilestoneRow))throw new Error('series_event malformed_milestone_rows');
+    const ids=new Set(rows.filter(m=>(m.primary_event_tickers||[]).includes(event)
+      ||(m.related_event_tickers||[]).includes(event)).map(m=>m.id));
+    const selected=rows.filter(m=>ids.has(m.id));
+    Object.defineProperty(selected,'discoveryReceipt',{value:rows.discoveryReceipt||null});
+    return selected;
+  }
+
+  // A6: independent metadata reacquisition. No order endpoints, no private
+  // credentials, same existing bounded sporting request lane and priority.
+  async getMilestoneById(milestoneId,{entryIntent=false,clockPriority=null}={}){
+    const id=String(milestoneId||'');if(!id)return null;
+    const r=await this.request('GET',`/milestones/${encodeURIComponent(id)}`,null,
+      {timeoutMs:1800,maxAttempts:2,authenticated:false,preferFallbackHost:true,entryIntent,clockPriority});
+    if(!r.ok)throw new Error(`milestone_id ${r.status}: request_failed`);
+    if(!r.data||typeof r.data!=='object'||Array.isArray(r.data)
+      ||!validMilestoneRow(r.data.milestone))throw new Error('milestone_id invalid_response');
+    return r.data.milestone;
   }
 
   async getLiveData(milestoneId,{entryIntent=false,clockPriority=null}={}) {

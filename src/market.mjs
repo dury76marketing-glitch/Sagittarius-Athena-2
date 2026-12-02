@@ -6,7 +6,7 @@ import { isMatchDecisionMarket, MAX_HISTORY } from './doctrine.mjs';
 import { parseMarket, signKalshi } from './kalshi.mjs';
 import {BackgroundBookRecovery} from './backgroundBookRecovery.mjs';
 import {R17_FEED_POLICY,stableR17WatchWindow,r17WatchQuoteNeedsRefresh} from './goldenSaintFeedPolicy.mjs';
-import {researchSeriesForMarket,GAME_CLOCK_AUTHORITY,latestSameEventClockState,isEntryAuthorizedGameClockState} from './gameClock.mjs';
+import {researchSeriesForMarket,GAME_CLOCK_AUTHORITY,latestSameEventClockState,isEntryAuthorizedGameClockState,validMilestoneRow,deduplicateMilestoneRows} from './gameClock.mjs';
 
 export const MARKET_TRUTH_REVISION = 'R67-MHF5-VERIFIED-SNAPSHOT-ISOLATION-2026-09-06';
 // R40: only capital-entry consumers opt into incomplete-evidence recovery.
@@ -498,9 +498,13 @@ export class MarketHub {
     if(seriesCache instanceof Map)for(const [series,record] of seriesCache){
       const observed=Number(record?.observedAtMs||0);
       if(!(observed>0&&now-observed>=-2000&&now-observed<=60*60_000)
-        ||!Array.isArray(record.rows))continue;
+        ||record.error||!Array.isArray(record.rows)||!record.rows.every(validMilestoneRow)
+        ||record.rows.complete===false||record.rows.truncated===true)continue;
       sourceSeries++;
-      for(const m of record.rows){
+      const rows=deduplicateMilestoneRows(record.rows),counts=new Map();
+      for(const m of rows)counts.set(m.id,(counts.get(m.id)||0)+1);
+      for(const m of rows){
+        if(counts.get(m.id)>1)continue;
         const type=String(m?.type||'').toLowerCase();
         const category=String(m?.category||'').toLowerCase();
         if(!m?.id||!['sports','esports'].includes(category)
