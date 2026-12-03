@@ -29,7 +29,10 @@ export const GAME_CLOCK_AUTHORITY = Object.freeze({
   observedActivityMinimumObservations: 2,
   liveDataCacheMs: 20 * 1000,
   gameStatsCacheMs: 30 * 1000,
-  entryAuthorizationMaxAgeMs: 10 * 1000,
+  // A15: authorization age matches the live-data cache. A still-valid
+  // cached observation authorizes until the cache expires. The prior 10s
+  // window expired while the 20s cache still served the same evidence.
+  entryAuthorizationMaxAgeMs: 20 * 1000,
   // A non-authorizing slow/delayed response is not a positive cache hit.
   // Recover once promptly, then back off to the normal entry refresh cadence.
   liveRecoveryInitialDelayMs: 2 * 1000,
