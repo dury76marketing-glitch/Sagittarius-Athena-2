@@ -3354,8 +3354,8 @@ export class SagittariusEngine {
       getExecutionRevision:()=>this.runtimeSettingsSafetyRevision||0,
       getLiveReady: (capitalConcept=null) => capitalConcept==='Athena Exclamation'?this.isGoldSaintLiveReady():(capitalConcept==='Lightning Plasma'||capitalConcept==='Sagittarius Arrow Recovery')?this.isLiveReadyForQ17Recovery():this.isLiveReady(),
       refreshGameClock: (q, options) => this.refreshGameClockForQuote(q, options),
-      athenaCapitalClockPreflight: q => this.r17?.regularClockPreflight(q),
-      athenaCapitalClockDecision: q => this.r17?.regularClockDecision(q),
+      athenaCapitalClockPreflight: q => this.r17?.regularClockPreflight(q,'ATHENA'),
+      athenaCapitalClockDecision: q => this.r17?.regularClockDecision(q,'ATHENA'),
       onHunterOpened: (entry) => {
         // R33: use only durable open/exit-pending positions or a broker-proven
         // partial fill. Ambiguous unfilled entry_pending attempts cannot create
@@ -5110,18 +5110,36 @@ export class SagittariusEngine {
   }
 
   async sweepShadowSaints(){
-    if(this.shadowSweepPromise)return this.shadowSweepPromise;
-    this.shadowSweepPromise=this._sweepShadowSaints().finally(()=>{this.shadowSweepPromise=null;});
-    return this.shadowSweepPromise;
+    let scope;
+    try{scope=shadowScope(this.settings);}
+    catch(error){return {ok:false,reason:'shadow_scope_invalid',sweepOpenEntries:0};}
+    if(this.shadowSweepPromise){
+      if(JSON.stringify(this.shadowSweepScope)!==JSON.stringify(scope)){
+        this.shadowPendingWake=true;
+        this.shadowPendingWakeScope=scope;
+        return {ok:false,reason:'shadow_sweep_scope_pending',sweepOpenEntries:0};
+      }
+      return this.shadowSweepPromise;
+    }
+    this.shadowSweepScope=scope;
+    const task=this._sweepShadowSaints().finally(()=>{
+      if(this.shadowSweepPromise===task)this.shadowSweepPromise=null;
+      if(this.shadowPendingWake&&sameShadowScope(this.settings,this.shadowPendingWakeScope||{})){
+        this.shadowPendingWake=false;
+        void this.sweepShadowSaints().catch(()=>{});
+      }
+    });
+    this.shadowSweepPromise=task;
+    return task;
   }
 
   async _sweepShadowSaints(){
     const settings=structuredClone(this.settings||{});
     const stats=this.shadowSaintStats||(this.shadowSaintStats={version:SHADOW_PROTOCOL,examined:0,closed:0,
       armed:0,waits:0,conflicts:0,errors:0,lastStartedAtMs:0,lastSuccessAtMs:0,lastError:null,degraded:false});
-    stats.lastStartedAtMs=Date.now();
     const token=settings.mode==='SIMULATION'?this.simulationMutationGate?.capture():null;
     const isCurrent=()=>this.shadowStopping!==true&&sameShadowScope(this.settings,settings);
+    if(isCurrent())stats.lastStartedAtMs=Date.now();
     let scope,hadError=false,sweepOpenEntries=0;
     const denyParentLocally=async(parentId,error)=>{
       const reason=String(error?.message||error).slice(0,200);
@@ -5130,8 +5148,8 @@ export class SagittariusEngine {
         'r17_athena_scope_mismatch'].includes(reason))return false;
       // One invalid parent's capital authority is refused, not the entire
       // shadow worker. Real database/protection failures still fail closed.
-      stats.errors++;stats.parentProofDenials=Number(stats.parentProofDenials||0)+1;
-      stats.lastParentProofDenial={parentId:String(parentId).slice(0,256),reason,atMs:Date.now()};
+      if(isCurrent()){stats.errors++;stats.parentProofDenials=Number(stats.parentProofDenials||0)+1;
+        stats.lastParentProofDenial={parentId:String(parentId).slice(0,256),reason,atMs:Date.now()};}
       // A durable invalid proof can be replayed repeatedly until addressed.
       // Limit optional audit IO; never weaken the authority check.
       this.shadowProofAuditThrottle ||= new Map();
@@ -5182,7 +5200,7 @@ export class SagittariusEngine {
               try{await this.acceptCommittedShadowStop(result.entry.id,scope);stats.armed++;}
               catch(error){
                 if(!(await denyParentLocally(result.entry.id,error))){
-                  hadError=true;stats.errors++;stats.lastError=String(error?.message||error).slice(0,500);
+                  hadError=true;if(isCurrent()){stats.errors++;stats.lastError=String(error?.message||error).slice(0,500);}
                   await this.db.audit('error','r17_athena_post_close_arm_failed',{
                     parentId:result.entry.id,reason:stats.lastError}).catch(()=>{});
                 }
@@ -5207,20 +5225,19 @@ export class SagittariusEngine {
             if(isCurrent())await this.db.recordShadowWait(entry,scope,'shadow_runtime_transaction_busy',{isCurrent}).catch(()=>{});
             continue;
           }
-          hadError=true;stats.errors++;stats.lastError=message;
+          hadError=true;if(isCurrent()){stats.errors++;stats.lastError=message;}
           if(isCurrent())await this.db.recordShadowWait(entry,scope,stats.lastError,{isCurrent}).catch(()=>{});
           await this.db.audit('error','shadow_lifecycle_failed',{id:entry.id,scope,message:stats.lastError}).catch(()=>{});
         }finally{release?.();}
       }
       if(isCurrent()){
         const replayScope=JSON.stringify([scope.systemName,scope.ownerId,scope.mode,scope.resetEpoch]);
-        if(this.shadowPendingCursorScope!==replayScope){
-          this.shadowPendingCursorScope=replayScope;this.shadowPendingCursor=null;
+        const after=this.shadowPendingCursorScope===replayScope?this.shadowPendingCursor:null;
+        const pending=await this.db.pendingShadowStops(scope,{limit:32,after});
+        if(isCurrent()){
+          this.shadowPendingCursorScope=replayScope;
+          this.shadowPendingCursor=pending.length===32?pending[pending.length-1]:null;
         }
-        const pending=await this.db.pendingShadowStops(scope,{limit:32,after:this.shadowPendingCursor});
-        // The page cursor is not acknowledgement. A failed parent remains
-        // PENDING, and will be visited again after the bounded cursor wraps.
-        this.shadowPendingCursor=pending.length===32?pending[pending.length-1]:null;
         sweepOpenEntries+=pending.length;
         for(const parentId of pending){
           if(!isCurrent())break;
@@ -5234,11 +5251,13 @@ export class SagittariusEngine {
       }
       if(!hadError&&isCurrent()){stats.lastSuccessAtMs=Date.now();stats.lastSuccessScope=shadowScope(settings);stats.lastError=null;}
     }catch(error){
-      hadError=true;stats.errors++;stats.lastError=String(error?.message||error).slice(0,500);
-      await this.db?.audit?.('error','shadow_sweep_failed',{message:stats.lastError}).catch(()=>{});
+      hadError=true;
+      // A17: old-scope errors are counted as obsolete, not as current health.
+      if(isCurrent()){stats.errors++;stats.lastError=String(error?.message||error).slice(0,500);
+        await this.db?.audit?.('error','shadow_sweep_failed',{message:stats.lastError}).catch(()=>{});}
     }
-    stats.degraded=hadError;
-    if(this.health)this.recomputeHealth();
+    if(isCurrent()){stats.degraded=hadError;if(this.health)this.recomputeHealth();}
+    else this.shadowObsoleteCompletions=(this.shadowObsoleteCompletions||0)+1;
     return {...stats,sweepOpenEntries:hadError?0:sweepOpenEntries};
   }
 
@@ -6011,6 +6030,7 @@ export class SagittariusEngine {
     if(next.maxGameMinutes<0||!Number.isInteger(next.maxGameMinutes))throw new Error('maxGameMinutes must be a non-negative integer');
     if(next.maxGameMinutes>0&&next.maxGameMinutes<next.minGameMinutes)throw new Error('maxGameMinutes must be zero (disabled) or greater than or equal to minGameMinutes');
     if(next.regularSaintMaxGameMinutes!=null&&(!Number.isInteger(Number(next.regularSaintMaxGameMinutes))||Number(next.regularSaintMaxGameMinutes)<0))throw new Error('regularSaintMaxGameMinutes must be a non-negative integer or zero');
+    if(Number(next.regularSaintMaxGameMinutes)>0&&Number(next.regularSaintMaxGameMinutes)<Number(next.minGameMinutes))throw new Error('regularSaintMaxGameMinutes must be zero or greater than or equal to minGameMinutes');
     if(next.eventCooldownMinutes<0)throw new Error('eventCooldownMinutes cannot be negative');
     if(next.maxSpreadCents<0||next.maxSpreadCents>99)throw new Error('maxSpreadCents must be between 0 and 99');
     if(!Number.isInteger(next.sagittariusArrowMaxSpreadCents)||next.sagittariusArrowMaxSpreadCents<0||next.sagittariusArrowMaxSpreadCents>99)
@@ -6277,6 +6297,8 @@ export class SagittariusEngine {
         this.r17?.start?.();
         this.r17?.requestTick?.();
         this.requestScan({urgent:true});
+        // A17: Start must request a current-scope shadow sweep.
+        void this.sweepShadowSaints().catch(()=>{});
       }
       await Promise.resolve(this.db.audit?.('info',on?'engine_started':'engine_stopped',
         {release:RELEASE,engineActive:this.settings.engineActive===true})).catch(()=>{});
@@ -6327,6 +6349,19 @@ export class SagittariusEngine {
     }
     const scopeChanged=!sameShadowScope(current,settings);
     this.settings=settings;
+    // A17: a new epoch must not inherit old worker health or an old wake.
+    if(scopeChanged){
+      this.shadowPendingWake=false;
+      this.shadowPendingWakeScope=null;
+      this.shadowPendingCursor=null;
+      this.shadowPendingCursorScope=null;
+      if(this.shadowSaintStats){
+        this.shadowSaintStats.lastSuccessScope=null;
+        this.shadowSaintStats.lastSuccessAtMs=0;
+        this.shadowSaintStats.degraded=false;
+        this.shadowSaintStats.lastError=null;
+      }
+    }
     this.runtimeSettingsSafetyState={...this.runtimeSettingsSafetyState,mode:settings.mode,
       engineActive:false,liveArmed:false,resetTimestampMs:settings.resetTimestampMs,
       liveDashboardStartMs:settings.liveDashboardStartMs??null,
@@ -7292,7 +7327,7 @@ export class SagittariusEngine {
       if(w.expiresAtMs<=now||w.authority.hash!==hash||!this.r50AthenaWakeOwner(w)){this.r50AthenaWaits.delete(key);continue;}
       if(w.eventTicker!==String(eventTicker)||w.disposition.trigger!=='sporting_authority')continue;
       const q=related.find(x=>String(x.ticker)===w.ticker)||this.market?.getQuote?.(w.ticker);
-      if(!q||this.r17?.regularClockDecision?.(q)?.action!=='ALLOW')continue;
+      if(!q||this.r17?.regularClockDecision?.(q,this.settings(),Date.now(),'ATHENA')?.action!=='ALLOW')continue;
       if(this.r50WakeAthena(w,now))this.r50AthenaWaits.delete(key);
     }
     if(this.r50AthenaWaits?.size)this.r50ScheduleAthenaWake();

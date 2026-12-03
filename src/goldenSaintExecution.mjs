@@ -32,7 +32,7 @@ const REQUALIFICATION_FAILURES=new Set(['quote_unavailable','stream_epoch_change
   'same_card_signal_unqualified','authority_changed','deadline_exceeded','second_preparation_expired']);
 const CONTINUITY_LATENCY_BOUNDS_MS=Object.freeze([1,5,10,25,50,100,250,500,1000,2500,5000,10000,30000]);
 
-export function regularWindowDecision(quote, settings, now=Date.now()){
+export function regularWindowDecision(quote, settings, now=Date.now(), stage='REGULAR_SAINT'){
   const event=String(quote?.eventTicker||quote?.ticker||'');
   const state=normalizeGameClockState(quote?.gameClockState,event);
   if(state?.phase==='FINAL')return {action:'BLOCK',reason:'game_final'};
@@ -65,7 +65,9 @@ export function regularWindowDecision(quote, settings, now=Date.now()){
   const minMs=Math.max(0,Number(settings.minGameMinutes||0))*60_000;
   // A16: optional regular-Saint maximum. 0 means use the shared window.
   // Athena continues to use maxGameMinutes. Existing installs are unchanged.
-  const saintMax=Number(settings.regularSaintMaxGameMinutes||0);
+  // A17: stage-specific maximum. Athena always uses the shared window.
+  // Saints use regularSaintMaxGameMinutes only when the owner set it.
+  const saintMax=stage==='REGULAR_SAINT'?Number(settings.regularSaintMaxGameMinutes||0):0;
   const maxMin=Math.max(0,saintMax>0?saintMax:Number(settings.maxGameMinutes||0));
   if(earliestElapsed+1e-9<minMs)
     return {action:'BLOCK',reason:'minimum_game_time_wait',
@@ -286,22 +288,22 @@ export class GoldenSaintRuntime {
       gameClockState:state||quote?.gameClockState,
       gameStartTimeMs:state?.confirmed===true?Number(state.actualStartMs)||null:null};
   }
-  regularClockAssessment(quote,settings=this.settings(),now=Date.now()){
+  regularClockAssessment(quote,settings=this.settings(),now=Date.now(),stage='REGULAR_SAINT'){
     const current=this.regularClockQuote(quote);
     return {quote:current,decision:current.gameClockIdentityMismatch
       ?{action:'BLOCK',reason:'clock_event_identity_mismatch'}
-      :regularWindowDecision(current,settings,now)};
+      :regularWindowDecision(current,settings,now,stage)};
   }
-  regularClockDecision(quote,settings=this.settings(),now=Date.now()){
-    return this.regularClockAssessment(quote,settings,now).decision;
+  regularClockDecision(quote,settings=this.settings(),now=Date.now(),stage='REGULAR_SAINT'){
+    return this.regularClockAssessment(quote,settings,now,stage).decision;
   }
   // Only qualified REGULAR capital entries request official data. All gates
   // consume the same inexpensive snapshot contract; network/SQL work happens
   // only when existing sporting evidence is missing or actually stale.
-  async regularClockPreflight(quote){
+  async regularClockPreflight(quote,stage='REGULAR_SAINT'){
     const scopeKey=JSON.stringify(this.scope()),generation=this.executionGeneration,now=Date.now();
     const applyCurrent=()=>{
-      const {quote:current,decision}=this.regularClockAssessment(quote);
+      const {quote:current,decision}=this.regularClockAssessment(quote,this.settings(),Date.now(),stage);
       if(current.gameClockState){
         quote.gameClockState=current.gameClockState;
         quote.gameStartTimeMs=current.gameStartTimeMs;
