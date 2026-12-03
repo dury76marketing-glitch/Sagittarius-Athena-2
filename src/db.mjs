@@ -252,13 +252,21 @@ export class Database {
     // to run its next policy/capital query. The lock pool is deliberately
     // small and bounded; contention becomes backpressure instead of query-pool
     // starvation, while all ordinary database work keeps its own capacity.
-    // Keep the total configured PostgreSQL connection footprint at the historical
+    // Keep the execution PostgreSQL connection footprint at the historical
     // node-postgres default of ten: eight clients are reserved for ordinary
     // ledger/protection/diagnostic work and two are isolated for short-lived
     // session advisory locks. This fixes lock/query self-starvation without
     // silently increasing Railway/PostgreSQL connection demand.
     this.pool = new Pool({ ...base, max:8, connectionTimeoutMillis:5000, idleTimeoutMillis:10000 });
     this.lockPool = new Pool({ ...base, max:2, connectionTimeoutMillis:2000, idleTimeoutMillis:10000 });
+    // A12: one bounded observation-only connection. Do not borrow execution
+    // or advisory-lock slots, and do not admit heavyweight financial reads
+    // through this pool. Total configured footprint: 8 + 2 + 1 = 11.
+    this.cosmoReportPool = new Pool({ ...base, max:1, connectionTimeoutMillis:1500,
+      idleTimeoutMillis:30000, statement_timeout:1800, lock_timeout:250,
+      idle_in_transaction_session_timeout:5000, application_name:'sagittarius_cosmo_report' });
+    this.cosmoReportInFlight=false;this.cosmoReportLastError=null;
+    this.cosmoReportLastSuccessMs=0;this.cosmoReportAttempts=0;this.cosmoReportFailures=0;
     this.dbInterrupted=false;this.dbInterruptionRevision=0;this.dbAvailabilityProbePromise=null;this.lastDbError=null;this.dbRecoveredAtMs=0;
     this.dbAvailabilityProbeAtMs=0;this.dbAvailabilityProbeFailures=0;
     const onPoolError=(poolName)=>(err)=>{
@@ -268,6 +276,9 @@ export class Database {
     };
     this.pool.on('error', onPoolError('main'));
     this.lockPool.on('error', onPoolError('lock'));
+    // A reporting-only idle socket error must not disarm the execution pools.
+    // Main/lock errors still own the existing interruption/recovery fence.
+    this.cosmoReportPool.on('error', err=>this.recordCosmoReportError(err,'idle_connection'));
     this.markDbRecovered=()=>{if(this.dbInterrupted){this.dbInterrupted=false;this.dbRecoveredAtMs=Date.now();}};
     this.lowPriorityPersistenceGate = new BoundedDbWorkGate(LOW_PRIORITY_DB_PERSISTENCE.maximumConcurrency);
     // SE2-R5: watch truth has a dedicated two-wide lane; preserve six main
@@ -298,11 +309,26 @@ export class Database {
     this.dbAvailabilityProbePromise=task;
     return task;
   }
+  recordCosmoReportError(error,phase){
+    this.cosmoReportFailures=Number(this.cosmoReportFailures||0)+1;
+    const code=String(error?.code||'REPORT_READ_FAILED');
+    this.cosmoReportLastError={code:/^[a-zA-Z0-9_-]{1,64}$/.test(code)?code:'REPORT_READ_FAILED',phase,atMs:Date.now()};
+  }
+  cosmoReportPoolStatus(){
+    const pool=this.cosmoReportPool,main=this.pool;
+    const counters=p=>({total:Number(p?.totalCount||0),idle:Number(p?.idleCount||0),waiting:Number(p?.waitingCount||0)});
+    return {version:'A12-ISOLATED-COSMO-READ-V1',configured:!!pool,max:1,
+      ...counters(pool),inFlight:this.cosmoReportInFlight===true,
+      attempts:Number(this.cosmoReportAttempts||0),failures:Number(this.cosmoReportFailures||0),
+      lastSuccessMs:Number(this.cosmoReportLastSuccessMs||0),lastError:this.cosmoReportLastError||null,
+      mainPool:{max:Number(main?.options?.max||8),...counters(main)},
+      mainFinancialHeadroom:this.financialSnapshotHeadroom(),databaseInterrupted:this.dbInterrupted===true};
+  }
   resourceSnapshot(){
     const snap=(pool,max)=>({max,total:Number(pool?.totalCount||0),idle:Number(pool?.idleCount||0),waiting:Number(pool?.waitingCount||0)});
     return {bounded:true,dbInterrupted:this.dbInterrupted===true,dbRecoveredAtMs:this.dbRecoveredAtMs,
       dbAvailabilityProbeAtMs:this.dbAvailabilityProbeAtMs,dbAvailabilityProbeFailures:this.dbAvailabilityProbeFailures,
-      memoryReads:{...(this.memoryReadStats||{})},mainPool:snap(this.pool,8),lockPool:snap(this.lockPool,2),maximumConnections:10,lowPriorityPersistence:this.lowPriorityPersistenceGate?.snapshot?.()||null,starlightWatchPersistence:this.starlightPersistenceGate?.snapshot?.()||null};
+      memoryReads:{...(this.memoryReadStats||{})},mainPool:snap(this.pool,8),lockPool:snap(this.lockPool,2),cosmoReportPool:this.cosmoReportPoolStatus(),maximumConnections:11,lowPriorityPersistence:this.lowPriorityPersistenceGate?.snapshot?.()||null,starlightWatchPersistence:this.starlightPersistenceGate?.snapshot?.()||null};
   }
   runLowPriorityPersistence(task){
     if(!this.lowPriorityPersistenceGate)return Promise.resolve().then(task);
@@ -2099,7 +2125,7 @@ export class Database {
       latestByConcept:Object.fromEntries(r.rows.map(x=>[x.concept_name,Number(x.latest||0)]))};
   }
 
-  async close(){ await Promise.allSettled([this.pool.end(),this.lockPool.end()]); }
+  async close(){ await Promise.allSettled([this.pool.end(),this.lockPool.end(),this.cosmoReportPool.end()]); }
   async loadSettings(defaults,{preserveRuntimeArm=false}={}){
     const r=await this.pool.query("select value from sag_settings where key='runtime'");
     const raw=r.rows[0]?.value||{},clean=sanitizeRuntimeSettings(raw,defaults);
@@ -3840,7 +3866,7 @@ export class Database {
       latestByConcept:Object.fromEntries(r.rows.map(x=>[x.concept_name,Number(x.latest||0)]))};
   }
 
-  async close(){ await Promise.allSettled([this.pool.end(),this.lockPool.end()]); }
+  async close(){ await Promise.allSettled([this.pool.end(),this.lockPool.end(),this.cosmoReportPool.end()]); }
   async loadSettings(defaults,{preserveRuntimeArm=false}={}){
     const r=await this.pool.query("select value from sag_settings where key='runtime'");
     const raw=r.rows[0]?.value||{},clean=sanitizeRuntimeSettings(raw,defaults);
@@ -5936,7 +5962,8 @@ export class Database {
       from sag_entries where system_name=$1 and ($5::text is null or mode=$5) and archived=false and (coalesce(execution_class,'CAPITAL') <> 'SHADOW_SAINT' and coalesce(entry_config->>'executionClass','CAPITAL') <> 'SHADOW_SAINT') and concept_name = any($2::text[]) and status='closed' and ($3::bigint=0 or closed_at_ms >= $3) order by closed_at_ms desc nulls last limit $4`,[String(systemName),['Crash Recovery Hunter'],reset,lim,mode]);
     return r.rows.map(rowEntry);
   }
-  cosmoReportingHeadroom(){
+  // Retain the original execution-pool guard for optional heavyweight snapshots only.
+  financialSnapshotHeadroom(){
     const pool=this.pool;
     if(!pool)return false;
     const max=Number(pool.options?.max||8),busy=Math.max(0,Number(pool.totalCount||0)-Number(pool.idleCount||0));
@@ -5944,13 +5971,24 @@ export class Database {
   }
   async conceptStatsAggregate(systemName,{resetTimestampMs=0,mode=null,ownerId=null}={}){
     if(!systemName||!ownerId||!['SIMULATION','LIVE'].includes(mode))throw new Error('cosmo_reporting_scope_required');
-    if(!this.cosmoReportingHeadroom()){const e=new Error('cosmo_reporting_db_headroom');e.code='DB_HEADROOM';throw e;}
+    const refuse=code=>{const e=new Error(code);e.code=code;throw e;};
+    if(this.dbInterrupted===true)refuse('DB_INTERRUPTED');
+    const pool=this.cosmoReportPool;
+    if(!pool)refuse('REPORT_POOL_UNAVAILABLE');
+    // Reserve synchronously before connect: no queued report requests, even
+    // if this DB method is called directly rather than via the shared worker.
+    if(this.cosmoReportInFlight||Number(pool.waitingCount||0)>0||Number(pool.totalCount||0)>Number(pool.idleCount||0))refuse('REPORT_LANE_BUSY');
+    this.cosmoReportInFlight=true;this.cosmoReportAttempts=Number(this.cosmoReportAttempts||0)+1;
     // SIM reset is not a LIVE-book reset. Use the existing LIVE book, not the
     // unrelated SIM epoch, for the LIVE reference display.
     const reset=Math.max(0,Number(resetTimestampMs)||0),book=String(mode);
-    const client=await this.pool.connect();let destroy=null;
+    let client=null,destroy=null,phase='connect';
     const query=(text,values)=>client.query({text,values,query_timeout:2500});
     try{
+      client=await pool.connect();phase='read';
+      // A newer execution-pool interruption during acquisition must not
+      // authorize a report under uncertain global database availability.
+      if(this.dbInterrupted===true)refuse('DB_INTERRUPTED');
       await query('BEGIN READ ONLY');
       await query("set local statement_timeout='1800ms'");
       await query("set local lock_timeout='250ms'");
@@ -5990,12 +6028,17 @@ export class Database {
       const x=r.rows?.[0];
       if(!x||!['portfolio','signals','linked'].every(key=>Array.isArray(x[key])))throw new Error('COSMO_AGGREGATE_INVALID');
       await query('COMMIT');
+      this.cosmoReportLastSuccessMs=Date.now();this.cosmoReportLastError=null;
       return {portfolio:x.portfolio,signals:x.signals,linked:x.linked};
     }catch(error){
-      // Read-only transaction: destroy the connection on any failure so a
-      // client-side deadline cannot leave a query/transaction behind in the pool.
-      destroy=error;throw error;
-    }finally{client.release(destroy||undefined);}
+      // Destroy failed clients, including uncertain client-side timeouts. The
+      // next bounded read can reconnect; never fabricate empty statistics.
+      destroy=error;this.recordCosmoReportError(error,phase);
+      if(phase==='connect'&&!error?.code){const e=new Error('REPORT_CONNECT_FAILED',{cause:error});e.code='REPORT_CONNECT_FAILED';throw e;}
+      throw error;
+    }finally{
+      try{if(client)client.release(destroy||undefined);}finally{this.cosmoReportInFlight=false;}
+    }
   }
   async expirePhoenixSignals(systemName, nowMs=Date.now(), {forceAll=false,limit=256,ownerId,mode,resetTimestampMs=0}={}){
     if(!ownerId||!['LIVE','SIMULATION'].includes(mode))throw new Error('cosmo_context_scope_required');

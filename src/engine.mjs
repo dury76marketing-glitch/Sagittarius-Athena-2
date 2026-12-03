@@ -6149,7 +6149,8 @@ export class SagittariusEngine {
     }
     const interruptionRevision=Number(this.db.dbInterruptionRevision||0);
     return this.cosmoAggregateRead.poll({key,
-      canRead:()=>this.db.cosmoReportingHeadroom?.()!==false,
+      // A12: the bounded independent DB reader owns admission. Main-pool
+      // headroom must not starve this observation-only lane.
       isCurrent:()=>cosmoBookKey(this.settings)===key&&!this.shuttingDown&&this.db.dbInterrupted!==true&&Number(this.db.dbInterruptionRevision||0)===interruptionRevision&&!this.simulationResetPending&&!this.simulationResetPromise&&!this.simulationMutationGate?.blocked,
       read:()=>this.db.conceptStatsAggregate(settings.systemName,{ownerId:settings.ownerId,resetTimestampMs:settings.resetTimestampMs,mode:settings.mode})});
   }
@@ -6163,7 +6164,7 @@ export class SagittariusEngine {
         ...Object.fromEntries(Object.entries(settings).filter(([k])=>/^(pegasus|dragon|phoenix|gemini)(Enabled|ReferenceStakeCents|MinPriceCents|MaxPriceCents|DropCents|MinSignalPriceCents|MaxSignalPriceCents|MaxEpisode)$/.test(k)))},
       conceptStats:report.aggregate?this.buildConceptStatsFromAggregate(report.aggregate).filter(x=>ACTIVE_FEEDER_CONCEPTS.has(x.name)):[],
       conceptAggregateComplete:report.complete===true,conceptAggregateHasValue:report.hasValue===true,
-      conceptAggregateReport:{...report,aggregate:undefined},
+      conceptAggregateReport:{...report,aggregate:undefined,database:this.db?.cosmoReportPoolStatus?.()||null},
       entryPathConfiguration:{referenceSignalEvaluationActive:control.referenceGate.allowed,referenceSignalGateReason:control.referenceGate.reason},
       riskControls:{simulationResetInProgress:control.pending}};
   }
@@ -7499,7 +7500,7 @@ export class SagittariusEngine {
   }
 
   scheduleScanSnapshot() {
-    if(!this.running||this.shuttingDown||this.scanSnapshotPromise||this.simulationResetPromise||this.simulationResetPending||this.simulationMutationGate?.blocked||this.db?.cosmoReportingHeadroom?.()===false)return false;
+    if(!this.running||this.shuttingDown||this.scanSnapshotPromise||this.simulationResetPromise||this.simulationResetPending||this.simulationMutationGate?.blocked||this.db?.financialSnapshotHeadroom?.()===false)return false;
     const key=this.operatorStateViewKey();let task;
     task=Promise.resolve().then(()=>this.snapshot({expectedViewKey:key})).then(()=>{this.scanSnapshotLastError=null;})
       .catch(error=>{this.scanSnapshotLastError=String(error?.code||error?.name||'snapshot_error').slice(0,64);})
