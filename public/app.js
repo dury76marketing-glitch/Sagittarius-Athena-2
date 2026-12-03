@@ -1320,6 +1320,14 @@ $('liveRearmBtn').onclick=async()=>{
   }
 };
 const scan=async()=>{try{await post('/api/run-scan');msg('Scan requested.');}catch(e){msg(e.message,true);}};$('scanBtn').onclick=scan;$('modelScanBtn').onclick=scan;
+function factorySaintCardsMatch(expected,actual){
+  if(!expected||!actual||Object.keys(expected).length!==R17_SAINTS.length||Object.keys(actual).length!==R17_SAINTS.length)return false;
+  return R17_SAINTS.every(name=>{
+    const a=expected[name],b=actual[name];
+    return !!a&&!!b&&Object.keys(a).length===Object.keys(b).length
+      &&Object.entries(a).every(([field,value])=>Object.hasOwn(b,field)&&b[field]===value);
+  });
+}
 $('resetDefaultsBtn').onclick=async()=>{
   const button=$('resetDefaultsBtn');
   if(button.disabled||!confirm('Reset all operator settings to factory defaults? Open trades stay. This does not wipe learning.'))return;
@@ -1372,7 +1380,12 @@ $('resetDefaultsBtn').onclick=async()=>{
     }
     for(const [key,value] of Object.entries(committed)){
       if(runtimeKeys.has(key)||!Object.hasOwn(fresh.settings,key))continue;
-      if(fresh.settings[key]!==value)
+      // Each HTTP response owns a different object. Verify the twelve cards
+      // by value, not object identity; key order in JSON is irrelevant.
+      const same=key==='goldenSaints'
+        ? factorySaintCardsMatch(value,fresh.settings[key])
+        : fresh.settings[key]===value;
+      if(!same)
         throw new Error(`Factory settings saved, but the refreshed value for ${key} differs. Reload the dashboard.`);
     }
     msg('Factory settings restored and verified.');

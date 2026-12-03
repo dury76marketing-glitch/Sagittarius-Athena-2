@@ -1,6 +1,6 @@
 import { createHash, createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import {q17SimSettings} from './q17Profile.mjs';
-import {normalizeGoldenSaintCards} from './goldenSaintCards.mjs';
+import {normalizeGoldenSaintCards, GOLDEN_SAINTS, GOLDEN_SAINTS_RECOVERY} from './goldenSaintCards.mjs';
 // Owner-selected System 1 factory profile, exact settingsAtExport from ledger
 // 2026-11-30T10:38:05.052Z (R49.1). Identity, mode/arm and session epochs
 // are not imported. Applies to new installations and explicit Factory Reset.
@@ -438,6 +438,61 @@ const FACTORY_PROFILE_20261130_103805 = Object.freeze({
   "winningCard20261005Applied": true
 });
 
+// Owner-approved Golden Key Factory Profile V1 (2026-12-03).
+// Factory-only: no new migration, hot-path dependency, epoch, mode or arm override.
+const GOLDEN_KEY_FACTORY_V1 = Object.freeze({
+  "minGameMinutes": 15,
+  "maxGameMinutes": 60,
+  "athenaExclamationEnabled": true,
+  "athenaExclamationRealTradeEnabled": false,
+  "athenaExclamationMinEntryCents": 30,
+  "athenaExclamationMaxEntryCents": 35,
+  "athenaExclamationMinCrashCents": 0,
+  "athenaExclamationMinReboundCents": 0,
+  "athenaExclamationMinUpwardTicks": 0,
+  "athenaExclamationObservationMinutes": 0,
+  "athenaExclamationMinProfitNetPerOriginalContractCents": 4,
+  "athenaExclamationStarlightTriggerCents": 1,
+  "auroraDamageControlPercent": 35,
+  "freezingCoffinEnabled": true,
+  "freezingCoffinMaxDropCents": 5,
+  "athenaExclamationAthenaX1Enabled": true
+});
+const GOLDEN_KEY_REGULAR_CARD = Object.freeze({
+  "enabled": true,
+  "linkEnabled": false,
+  "athenaX1Enabled": true,
+  "observationMinutes": 0,
+  "stakeCents": 100,
+  "multiply": 1,
+  "minEntryCents": 30,
+  "maxEntryCents": 39,
+  "maxSpreadCents": 2,
+  "parentEntryRiseCents": 1,
+  "minCrashCents": 0,
+  "minReboundCents": 5,
+  "minUpwardTicks": 0,
+  "auroraDamageControlPercent": 35,
+  "minProfitNetPerOriginalContractCents": 35
+});
+const GOLDEN_KEY_RECOVERY_CARD = Object.freeze({
+  "enabled": true,
+  "linkEnabled": false,
+  "athenaX1Enabled": true,
+  "observationMinutes": 0,
+  "stakeCents": 100,
+  "multiply": 1,
+  "minEntryCents": 30,
+  "maxEntryCents": 90,
+  "maxSpreadCents": 4,
+  "parentEntryRiseCents": 0,
+  "minCrashCents": 0,
+  "minReboundCents": 2,
+  "minUpwardTicks": 0,
+  "auroraDamageControlPercent": 35,
+  "minProfitNetPerOriginalContractCents": 1
+});
+
 const num = (name, fallback) => {
   const v = Number(process.env[name]);
   return Number.isFinite(v) ? v : fallback;
@@ -448,7 +503,7 @@ const bool = (name, fallback) => {
 };
 const pem = (v='') => String(v).replace(/\\n/g, '\n').trim();
 
-export const RELEASE = 'SAGITTARIUS-R50-RC5.4-A15-SPORTING-AUTHORIZATION-WINDOW-20261203';
+export const RELEASE = 'SAGITTARIUS-R50-RC5.4-A15-GK1-GOLDEN-KEY-FACTORY-20261203';
 
 export const env = Object.freeze({
   port: num('PORT', 3000),
@@ -1455,8 +1510,11 @@ export function freshInstallSettings() {
     // 2026-11-30 System 1 SAGITTARIUS ledger snapshot. Applies only to fresh
     // installs / explicit factory reset, never an existing persisted card.
     ...FACTORY_PROFILE_20261130_103805,
+    // The approved profile overrides only its named operator settings.
+    ...GOLDEN_KEY_FACTORY_V1,
     // Never share mutable card objects between clones or engine instances.
-    goldenSaints:structuredClone(FACTORY_PROFILE_20261130_103805.goldenSaints),
+    goldenSaints:Object.fromEntries(GOLDEN_SAINTS.map(name=>[name,
+      {...(GOLDEN_SAINTS_RECOVERY.includes(name)?GOLDEN_KEY_RECOVERY_CARD:GOLDEN_KEY_REGULAR_CARD)}])),
     // These epochs must be installation/session-specific, not imported.
     resetTimestampMs:null,
     liveDashboardStartMs:null,
