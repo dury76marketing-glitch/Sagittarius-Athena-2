@@ -1365,16 +1365,18 @@ export class GameClockAuthority {
     const now = Number(this.now());
     const hit = this.seriesMilestoneCache.get(series);
     const forceAllowed = !hit || now - Number(hit.observedAtMs || 0) >= GAME_CLOCK_AUTHORITY.milestoneForceRefreshMinIntervalMs;
-    if (hit && (!forceFresh || !forceAllowed) && now - Number(hit.observedAtMs || 0) <= GAME_CLOCK_AUTHORITY.seriesMilestoneCacheMs) return hit;
+    const deferred=Number(hit?.deferredUntilMs||0);
+    const cacheUsable=deferred>0?now<deferred:(!forceFresh||!forceAllowed)&&now-Number(hit?.observedAtMs||0)<=GAME_CLOCK_AUTHORITY.seriesMilestoneCacheMs;
+    if(hit&&cacheUsable)return hit;
     if (this.seriesMilestonePromises.has(series)) return joinClockWork(this.seriesMilestonePromises.get(series),clockPriority,entryIntent);
     const signal=new ClockPriority(entryIntent),detach=inheritClockPriority(clockPriority,signal);
     const promise = (async () => {
       let rows = [];
-      let error = null;
+      let error = null,deferredUntilMs=null;
       try { rows = await this.kalshi.getMilestonesForSeries(series,200,{entryIntent,clockPriority:signal});
         if(!Array.isArray(rows))throw Error('invalid_series_catalogue'); } 
-      catch (e) { rows=Array.isArray(e?.partialMilestones)?e.partialMilestones:[];error = cleanString(e?.message || e, 240); }
-      const record = { rows, error, requestedAtMs:now, observedAtMs: Number(this.now()) };
+      catch (e) { rows=Array.isArray(e?.partialMilestones)?e.partialMilestones:[];error = cleanString(e?.message || e, 240);deferredUntilMs=Number(e?.deferredUntilMs)||null; }
+      const record = { rows, error, requestedAtMs:now, observedAtMs: Number(this.now()),deferredUntilMs };
       return this.setBoundedCache(this.seriesMilestoneCache, series, record);
     })().finally(() => {detach();this.seriesMilestonePromises.delete(series);});
     promise.clockPriority=signal;
@@ -1475,7 +1477,8 @@ export class GameClockAuthority {
         &&hit.value?.directReason==null
         &&hit.value?.reason!=='ambiguous_atomic_milestone'
         &&age>=GAME_CLOCK_AUTHORITY.milestoneForceRefreshMinIntervalMs);
-      if (age <= ttl && !eligibleScoutEscalation && !entryEscalation && !identityRenewal
+      const transportRetryReady=Number(hit.value?.deferredUntilMs||0)>0&&now>=Number(hit.value.deferredUntilMs);
+      if (age <= ttl && !transportRetryReady && !eligibleScoutEscalation && !entryEscalation && !identityRenewal
         &&(!forceFresh || (hit.value?.milestone&&!refreshSchedule) || age < GAME_CLOCK_AUTHORITY.milestoneForceRefreshMinIntervalMs))
         return hit.value;
       this.milestoneCache.delete(cacheKey);
@@ -1517,7 +1520,7 @@ export class GameClockAuthority {
         // Entry, bounded scouts and conflict renewal still get the direct path.
         if (!forceFresh && !directOnSeriesMiss && !afterObservationMs) {
           const value = { ...seriesSelection, discoverySource:'series_events_with_milestones', directReason:null, directError:null, seriesError,
-            ...(seriesError?{milestone:null,reason:'milestone_lookup_failed',error:seriesError}: {}) };
+            ...(seriesError?{milestone:null,reason:'milestone_lookup_failed',error:seriesError,deferredUntilMs:seriesRecord?.deferredUntilMs||null}: {}) };
           const stored=this.setBoundedCache(this.milestoneCache, cacheKey, { atMs:Number(this.now()), value });
           return stored?.value??value;
         }
@@ -1805,7 +1808,7 @@ export class GameClockAuthority {
       milestoneSelection = { milestone: null, reason: 'milestone_lookup_failed', candidates: 0 };
     }
     const selectionReason = String(milestoneSelection?.reason || '');
-    const errorReceipt=error=>!error?null:{kind:/pagination/i.test(error)?'pagination':/invalid|malformed|incomplete/i.test(error)?'malformed_or_incomplete':'request_failure',
+    const errorReceipt=error=>!error?null:{kind:/sporting_provider_backoff/i.test(error)?'local_provider_backoff':/pagination/i.test(error)?'pagination':/invalid|malformed|incomplete/i.test(error)?'malformed_or_incomplete':'request_failure',
       httpStatus:Number(/(?:^|\s)([1-5][0-9]{2})(?=[:\s]|$)/.exec(String(error))?.[1])||null};
     Object.assign(discoveryTrace,{discoveryReason:selectionReason,source:milestoneSelection?.discoverySource||null,
       proof:milestoneSelection?.identityProof||null,catalogue:milestoneSelection?.catalogue||null,

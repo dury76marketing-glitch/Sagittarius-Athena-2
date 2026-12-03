@@ -45,10 +45,11 @@ function milestoneDiscoveryPage(data,label,{optionalMilestones=false}={}){
 // Preserve already observed contradictions when a later catalogue page
 // fails. Partial rows may deny identity, but never establish a clean miss or
 // a unique positive. The public method still rejects on incomplete traversal.
-function milestoneDiscoveryFailure(message,rows,endpoint,pages,httpStatus=null){
+function milestoneDiscoveryFailure(message,rows,endpoint,pages,httpStatus=null,deferredUntilMs=null){
   const error=new Error(message),partial=deduplicateMilestoneRows(rows);
   Object.defineProperties(partial,{complete:{value:false},truncated:{value:true},
-    discoveryReceipt:{value:{endpoint,pages,httpStatus,complete:false}}});
+    discoveryReceipt:{value:{endpoint,pages,httpStatus,complete:false,deferredUntilMs}}});
+  error.deferredUntilMs=deferredUntilMs;
   error.partialMilestones=partial;
   return error;
 }
@@ -344,6 +345,7 @@ export class KalshiClient {
     this.lastRequestFailure=null;
     this.readTelemetryStartedAtMs=Date.now();
     this.readCategoryTelemetry=new Map();
+    this.sportingReadCooldown=new Map();
     this.mutationLane=new RequestLane(OPS_LIMITS.mutationConcurrency,OPS_LIMITS.mutationPending);
     // Kalshi meters ALL /portfolio/balance variants in their own no-burst
     // bucket (Basic/Advanced: one call per second). ReadConcurrency controls
@@ -499,7 +501,7 @@ export class KalshiClient {
       'broker_balance_authority_invalidated','broker_shared_balance_pacing_reservation_revoked',
       'broker_shared_balance_pacing_slot_expired',
       'broker_shared_pacing_configuration_conflict',
-      'broker_response_size_limit','timeout','request_failed']);
+      'broker_response_size_limit','sporting_provider_backoff','timeout','request_failed']);
     const reason=known.has(raw)?raw:status===429?'broker_rate_limited':status===401||status===403?'broker_authentication_refused'
       :status>0?'broker_http_error':'broker_transport_failed';
     const path=String(apiPath).split('?')[0];
@@ -512,7 +514,9 @@ export class KalshiClient {
       transportCode:TRANSPORT_CODES.has(result?.transportCode)?result.transportCode:null,
       phase:phase||(reason==='broker_request_backpressure'||reason==='broker_request_queue_expired'?'queue'
         :reason==='broker_balance_pacing_deadline_exceeded'?'balance_pacing'
+        :reason==='sporting_provider_backoff'?'sporting_pacing'
         :reason==='broker_request_deadline_exceeded'?'deadline':status>0?'http_response':'transport'),
+      deferredUntilMs:Number.isFinite(result?.deferredUntilMs)?result.deferredUntilMs:null,
       critical:critical===true,notSubmitted:result?.notSubmitted===true,
       // Counts transport invocations attempted before the final refusal;
       // this is NOT a claim that the exchange accepted an order or request.
@@ -583,6 +587,28 @@ export class KalshiClient {
     return 'other';
   }
 
+  // Provider throttling is endpoint-class scoped, never a global trading veto.
+  // In-flight requests can finish; only future dispatches are deferred. No
+  // connection or lane slot sleeps inside this circuit and a local deferral
+  // is never presented as a provider HTTP response.
+  sportingCooldownState(category,now=Date.now()){
+    const state=this.sportingReadCooldown?.get(category);
+    return state&&state.untilMs>now?state:null;
+  }
+  noteSportingRateLimit(category,retryAfterMs=0,now=Date.now()){
+    this.sportingReadCooldown??=new Map();
+    const old=this.sportingReadCooldown.get(category);
+    const consecutive=old&&now-old.last429AtMs<60000?Math.min(5,old.consecutive+1):1;
+    const fallback=Math.min(30000,2000*2**(consecutive-1));
+    const untilMs=Math.max(old?.untilMs||0,now+fallback,now+Math.max(0,Number(retryAfterMs)||0));
+    const state={untilMs,last429AtMs:now,consecutive,http429:Number(old?.http429||0)+1,deferred:Number(old?.deferred||0)};
+    this.sportingReadCooldown.set(category,state);return state;
+  }
+  sportingPacingSnapshot(now=Date.now()){
+    return {version:'A13-SPORTING-PACING-1',scope:'clone_local_endpoint_class',categories:Object.fromEntries(
+      [...(this.sportingReadCooldown||[])].map(([key,v])=>[key,{...v,active:v.untilMs>now}]))};
+  }
+
   recordReadCategory(apiPath,result,latencyMs,queueWaitMs=0,transport={}) {
     const key=this.readCategory(apiPath),prior=this.readCategoryTelemetry.get(key)||
       {completed:0,failures:0,rateLimited:0,totalLatencyMs:0,maxLatencyMs:0,
@@ -608,8 +634,7 @@ export class KalshiClient {
     const mutation=method.toUpperCase()!=='GET'||options.mutation===true;
     const critical=!mutation&&(this.accountReadPath(apiPath)
       ||options.protectiveRead===true&&/^\/markets\/[^/]+(?:\/orderbook)?(?:\?|$)/.test(apiPath));
-    const sportingRead=!mutation&&(/^\/live_data\/milestone\//.test(apiPath)
-        ||/^\/milestones\?/.test(apiPath)||(/^\/events\?/.test(apiPath)&&apiPath.includes('with_milestones=true')));
+    const sportingRead=!mutation&&this.readCategory(apiPath).startsWith('sporting_');
     const clockPriority=sportingRead?options.clockPriority:null;
     const priority=!mutation&&/\/orderbook(?:\?|$)/.test(apiPath)?'book'
       :sportingRead&&(options.entryIntent===true||clockPriority?.entry===true)?'clock':'normal';
@@ -667,6 +692,7 @@ export class KalshiClient {
       counts:Object.fromEntries([...this.readCategoryTelemetry].map(([key,v])=>
         [key,{...v,averageLatencyMs:v.completed?Math.round(v.totalLatencyMs/v.completed):0,
           averageQueueWaitMs:v.completed?Math.round(v.queueWaitTotalMs/v.completed):0}]))},
+    sportingPacing:this.sportingPacingSnapshot(),
     balancePacing:{pendingInFlight:this.balanceReadInFlight!==null,
       coalesced:this.balanceReadCoalesced,deadlineExpirations:this.balancePacingDeadlineCount,
       fleetSafeActive:performance.now()<this.balanceFleetSafeUntilMs,
@@ -694,6 +720,7 @@ export class KalshiClient {
     const hosts = preferFallbackHost && primaryHosts.length > 1 ? [primaryHosts[1], primaryHosts[0]] : primaryHosts;
     let last = null;
     const balanceRead=method.toUpperCase()==='GET'&&/^\/portfolio\/balance(?:\?|$)/.test(apiPath);
+    const sportingCategory=!mutation&&this.readCategory(apiPath).startsWith('sporting_')?this.readCategory(apiPath):null;
     // Balance reads: 1 initial + 2 retries. Five exponential retries were
     // what exhausted the LIVE-activation deadline after shared-bucket 429s.
     const max = mutation?1:balanceRead?3:Math.max(1,Math.min(6,Math.floor(Number(maxAttempts)||6)));
@@ -757,6 +784,11 @@ export class KalshiClient {
             return{ok:false,status:0,notSubmitted:priorAttemptsSubmitted===0,
               data:{error:'broker_balance_authority_invalidated'},...preceding()};
         }
+        if(sportingCategory){
+          const blocked=this.sportingCooldownState(sportingCategory);
+          if(blocked){blocked.deferred++;return {ok:false,status:0,notSubmitted:priorAttemptsSubmitted===0,
+            data:{error:'sporting_provider_backoff'},deferredUntilMs:blocked.untilMs,...preceding()};}
+        }
         const remaining=deadline-performance.now();
         if(remaining<=0&&mutation&&priorAttemptsSubmitted===0)return localMutationRefusal(
           r44ValidAttemptIdentity(attemptIdentity)&&attemptIdentity.clientOrderId===body?.client_order_id?attemptIdentity:null,
@@ -781,6 +813,13 @@ export class KalshiClient {
         if (mutation) return {...r,...preceding()};
         const retryValue=r.headers?.get?.('retry-after');
         const retryAfter=retryValue==null?0:finiteNumber(retryValue)?Math.max(0,Number(retryValue)*1000):Math.max(0,Date.parse(retryValue)-Date.now())||0;
+        if(sportingCategory&&r.status===429){
+          originatingHttpStatus??=429;
+          const cooldown=this.noteSportingRateLimit(sportingCategory,retryAfter);
+          // Retry-After is shared by the same endpoint class. Immediate
+          // per-event/per-series retries multiply the observed 429 storm.
+          return {...r,...preceding(),deferredUntilMs:cooldown.untilMs};
+        }
         if(balanceRead&&r.status===429){
           originatingHttpStatus??=429;
           await this.deferBalanceReadOn429(attempt,retryAfter,
@@ -1139,7 +1178,7 @@ export class KalshiClient {
         null,
         { timeoutMs: 1800, maxAttempts: 2, authenticated: false, preferFallbackHost: true,entryIntent,clockPriority },
       );}catch{throw milestoneDiscoveryFailure('milestones request_failed',out,'exact_event',page);}
-      if (!r.ok) throw milestoneDiscoveryFailure(`milestones ${r.status}: request_failed`,out,'exact_event',page,Number(r.status)||null);
+      if (!r.ok) throw milestoneDiscoveryFailure(`milestones ${r.status}: ${r.data?.error==='sporting_provider_backoff'?'sporting_provider_backoff':'request_failed'}`,out,'exact_event',page,Number(r.status)||null,r.deferredUntilMs||null);
       let result;try{result=milestoneDiscoveryPage(r.data,'milestones');}catch(error){throw milestoneDiscoveryFailure(error.message,out,'exact_event',page,200);}
       out.push(...result.rows);
       cursor=result.cursor;
@@ -1171,7 +1210,7 @@ export class KalshiClient {
         null,
         { timeoutMs: 1800, maxAttempts: 2, authenticated: false, preferFallbackHost: true,entryIntent,clockPriority },
       );}catch{throw milestoneDiscoveryFailure('events_with_milestones request_failed',milestones,'series',page);}
-      if (!r.ok) throw milestoneDiscoveryFailure(`events_with_milestones ${r.status}: request_failed`,milestones,'series',page,Number(r.status)||null);
+      if (!r.ok) throw milestoneDiscoveryFailure(`events_with_milestones ${r.status}: ${r.data?.error==='sporting_provider_backoff'?'sporting_provider_backoff':'request_failed'}`,milestones,'series',page,Number(r.status)||null,r.deferredUntilMs||null);
       let result;try{result=milestoneDiscoveryPage(r.data,'events_with_milestones',{optionalMilestones:true});}catch(error){throw milestoneDiscoveryFailure(error.message,milestones,'series',page,200);}
       milestones.push(...result.rows);
       cursor=result.cursor;
@@ -1215,7 +1254,7 @@ export class KalshiClient {
     const id=String(milestoneId||'');if(!id)return null;
     const r=await this.request('GET',`/milestones/${encodeURIComponent(id)}`,null,
       {timeoutMs:1800,maxAttempts:2,authenticated:false,preferFallbackHost:true,entryIntent,clockPriority});
-    if(!r.ok)throw new Error(`milestone_id ${r.status}: request_failed`);
+    if(!r.ok)throw new Error(`milestone_id ${r.status}: ${r.data?.error==='sporting_provider_backoff'?'sporting_provider_backoff':'request_failed'}`);
     if(!r.data||typeof r.data!=='object'||Array.isArray(r.data)
       ||!validMilestoneRow(r.data.milestone))throw new Error('milestone_id invalid_response');
     return r.data.milestone;

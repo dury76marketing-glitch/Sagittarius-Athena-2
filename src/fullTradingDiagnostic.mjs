@@ -48,6 +48,25 @@ function age(now, at) {
   return n > 0 ? now - n : null;
 }
 
+export function currentEpochParentEvidence(settings,native){
+  const scope=native?.scope;
+  const unknown=reason=>({status:'UNVERIFIED',reason,athenaEntries:null,athenaClosedNetLosses:null,parentAuthorizations:null,goldenSaintEntries:null});
+  if(native?.status!=='AVAILABLE'||!scope)return unknown('native_funnel_unavailable');
+  if(scope.systemName!==settings.systemName||scope.ownerId!==settings.ownerId||scope.mode!==settings.mode||Number(scope.resetEpoch)!==Number(settings.resetTimestampMs||0))
+    return unknown('native_funnel_scope_changed');
+  const rows=native.entries,auth=native.authorizations;
+  if(!Array.isArray(rows)||!Array.isArray(auth)||!rows.every(r=>Number.isSafeInteger(r.entry_count)&&r.entry_count>=0&&Number.isSafeInteger(r.fully_closed_negative_count)&&r.fully_closed_negative_count>=0)
+    ||!auth.every(r=>Number.isSafeInteger(r.authorization_count)&&r.authorization_count>=0))return unknown('native_funnel_counts_unverified');
+  const sum=(a,k)=>a.reduce((n,r)=>n+Number(r[k]),0);
+  const athena=rows.filter(r=>r.concept_name==='Athena Exclamation');
+  const saints=rows.filter(r=>GOLDEN_SAINTS.some(name=>r.concept_name==='R17:'+name));
+  const athenaEntries=sum(athena,'entry_count'),athenaClosedNetLosses=sum(athena,'fully_closed_negative_count');
+  const parentAuthorizations=sum(auth,'authorization_count'),goldenSaintEntries=sum(saints,'entry_count');
+  const status=parentAuthorizations>0?'PARENT_AUTHORIZATIONS_RECORDED':athenaClosedNetLosses>0?'LOSS_RECORDS_REQUIRE_PARENT_PROOF_AUDIT':athenaEntries>0?'WAITING_FOR_VERIFIED_ATHENA_LOSS':'NO_ATHENA_ENTRIES_RECORDED';
+  return {status,scope,atMs:native.atMs,athenaEntries,athenaClosedNetLosses,parentAuthorizations,goldenSaintEntries,
+    note:'Native counts are current scope only; negative P&L is not a verified parent proof. Process-lifetime R17 runtime counters must not be interpreted as current epoch.'};
+}
+
 export function buildFullTradingDiagnostic(engine, now = Date.now(), nativeFunnel=null) {
   const settings = engine?.settings || {};
   const windowStart = now - FULL_TRADING_DIAGNOSTIC_WINDOW_MS;
@@ -84,6 +103,8 @@ export function buildFullTradingDiagnostic(engine, now = Date.now(), nativeFunne
     insufficientEvidence: ['broker_fill_not_in_memory','historical_setting_at_decision_time',...(nativeFunnel?.status==='AVAILABLE'?[]:['r17_native_evidence_unavailable'])],
     recentCandidateBlocks: pipeline.filter(e => e.status === 'BLOCKED').slice(-40),
     byReason,
+    currentEpochParentEvidence:currentEpochParentEvidence(settings,nativeFunnel),
+    r17RuntimeCounterScope:'process_lifetime_not_current_epoch',
     r17Runtime:engine?.r17?.snapshot?.()||null,
     r17DecisionTraceAvailable:typeof engine?.r17?.decisionTraceSnapshot==='function',
     note: 'This legacy pipeline does not contain R17 Golden Saint entry decisions. R17 dedicated decision traces are exported separately. These are bounded evaluations, not matched SIM/LIVE tapes or independent opportunities.',

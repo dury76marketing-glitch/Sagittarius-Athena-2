@@ -74,7 +74,7 @@ import { PhoenixCosmoEngine } from './phoenix.mjs';
 import { PORTFOLIO_CONCEPTS, ACTIVE_PORTFOLIO_CONCEPTS, RETIRED_PORTFOLIO_CONCEPTS, FEEDER_CONCEPTS, ACTIVE_FEEDER_CONCEPTS, RETIRED_FEEDER_CONCEPTS, SHADOW_ATTACK_CONCEPTS, SHADOW_SAINT_ARCHITECTURE, isShadowSaintConcept, isShadowSaintEntry, SHADOW_SAINT_QUOTE_MAX_AGE_MS, executionMarketFamilyExclusion, MARKET_FAMILY_EXECUTION_EXCLUSION, EXECUTION_ATTACK_DISPLAY, GALACTIC_EXPLOSION, CI1_WALL_CLONE, COSMO_ROUTING, LIGHTNING_PLASMA, PHOENIX_COSMO, ATHENA_EXCLAMATION, SCARLET_NEEDLE, CRYSTAL_WALL, GEMINI_UNIVERSE, ANOTHER_DIMENSION, SAGITTARIUS_JUSTICE_ARROW, AURORA_EXECUTION, kalshiGeneralTakerFeeEstimateCents, computeLiveStatus, MOMENTUM, RECOVERY, ULTIMATE_STOP_GUARD, STOP_LOSS_WATCHDOG, STOP_GUARD_RECOVERY_LEARNING, ULTIMATE_PROFIT_GUARD, APEX_PROFIT_GUARD, PROTECTED_RUNNER_INTELLIGENCE, PROFIT_LEARNING_INTELLIGENCE, ATHENA_EXIT_INTELLIGENCE, GOLDEN_EYE, ATOMIC_THUNDER, ATOMIC_THUNDER_BOLT, ATOMIC_THUNDER_PATTERN_GUARDIAN, COSMO_SHADOW_TRADING, ATHENA_COMMANDER, ARAYASHIKI, INFINITY_BREAK, POST_EXIT_RESEARCH } from './doctrine.mjs';
 import { GameClockAuthority, GAME_CLOCK_AUTHORITY, isConfirmedGameClockState, isEntryAuthorizedGameClockState, normalizeGameClockState,
   metadataBindingReceipts,metadataBindingForTicker,applyMetadataBindingResolutions,metadataClockConflictForEvent,researchSeriesForMarket } from './gameClock.mjs';
-import {EventClockRuntime,latestSameEventClockState,expireGameClockAuthorization} from './gameClockRuntime.mjs';
+import {EventClockRuntime,latestSameEventClockState,expireGameClockAuthorization,restoreGameClockState} from './gameClockRuntime.mjs';
 import {TradingFunnel} from './tradingFunnel.mjs';
 import { AtomicThunderBoltEngine } from './opportunity.mjs';
 
@@ -4410,7 +4410,7 @@ export class SagittariusEngine {
     return true;
   }
 
-  async evaluateNewGenerationOpportunities(marketMap,{onlyTicker=null}={}) {
+  async evaluateNewGenerationOpportunities(marketMap,{onlyTicker=null,onContextUnavailable=null}={}) {
     if (!this.shadowEntryGate().allowed || !this.atomicThunderBolt || !this.athenaCommander || !this.strategy) return [];
     // Telemetry/dedup state is constructor-owned in production, but keep the
     // authority path self-healing for focused harnesses and restart/recovery
@@ -4434,18 +4434,35 @@ export class SagittariusEngine {
     }
     if(!candidates.length)return[];
     const recoveryCutoff=Date.now()-Math.max(1,Number(s.recoveryTrackingHours||24))*3600000;
-    const [openRows,recoveryRows]=await Promise.all([
+    let openRows,recoveryRows;
+    try{[openRows,recoveryRows]=await Promise.all([
       (typeof this.db?.openEntryContext==='function'
         ?this.db.openEntryContext(s.systemName,{
           tickers:candidates.map(q=>String(q.ticker||'')),concepts:[...ACTIVE_FEEDER_CONCEPTS],
         })
-        :typeof this.db?.openEntries==='function'?this.db.openEntries(s.systemName):this.db.entries(s.systemName,{limit:5000})).catch(()=>[]),
-      (typeof this.db?.recoverySourceEntries==='function'?this.db.recoverySourceEntries(s.systemName,{sinceMs:recoveryCutoff}):this.db.entries(s.systemName,{limit:5000})).catch(()=>[]),
+        :typeof this.db?.openEntries==='function'?this.db.openEntries(s.systemName):this.db.entries(s.systemName,{limit:5000})),
+      Promise.resolve().then(()=>typeof this.db?.recoverySourceEntries==='function'?this.db.recoverySourceEntries(s.systemName,{sinceMs:recoveryCutoff}):this.db.entries(s.systemName,{limit:5000})).catch(()=>null),
     ]);
+    if(!Array.isArray(openRows))throw new Error('entry_context_invalid');
+    }catch(error){
+      this.entryContextUnavailableCount=Number(this.entryContextUnavailableCount||0)+1;
+      if(current()){
+        this.noteEntryAdmission('entry_context_unavailable','blockedBeforeQueue');
+        onContextUnavailable?.('entry_context_unavailable');
+        this.noteSimulationProgress('athena_blocked',this.operatorStateViewKey(),{reason:'entry_context_unavailable'});
+        this.queueRuntimeDiagnostic?.(()=>this.db.audit?.('warning','entry_context_unavailable',{code:String(error?.code||error?.name||'error').slice(0,64)}));
+      }
+      return [];
+    }
     if(!current())return [];
-    const rows=openRows||[];
+    const rows=openRows;
     const cosmosRows=activeCosmoSources(rows,s,{now});
-    const recoveryLosses=typeof this.db?.recoverySourceEntries==='function'?(recoveryRows||[]):this.strategy.recoverySourcesFromEntries(recoveryRows||[],s);
+    const recoveryContextVerified=Array.isArray(recoveryRows);
+    if(!recoveryContextVerified){
+      this.recoveryContextUnavailableCount=Number(this.recoveryContextUnavailableCount||0)+1;
+      this.queueRuntimeDiagnostic?.(()=>this.db.audit?.('warning','optional_recovery_context_unavailable',{}));
+    }
+    const recoveryLosses=!recoveryContextVerified?[]:typeof this.db?.recoverySourceEntries==='function'?recoveryRows:this.strategy.recoverySourcesFromEntries(recoveryRows,s);
     const observations=await this.strategy.recoveryObservationsBySource(recoveryLosses.map((e)=>e.id)).catch(()=>new Map());
     const maxRays=Math.max(1,Math.floor(Number(s.lightningPlasmaMaxStrikes||1)));
     // One ray can never reserve more than its equal share of the operator's
@@ -6114,7 +6131,9 @@ export class SagittariusEngine {
       this.scanUrgent===true?'SCAN_REQUESTED':started&&started.sequence>(evaluated?.sequence||0)?'SCANNING':
       fresh?'REFERENCE_EVALUATED':evaluated?'REFERENCE_STALE':'AWAITING_SCAN';
     return {state,stages:{...p},gateReason:gate.reason,scanRequested:this.scanRequested===true,
-      snapshotInFlight:!!this.scanSnapshotPromise,snapshotLastError:this.scanSnapshotLastError||null};
+      snapshotInFlight:!!this.scanSnapshotPromise,snapshotLastError:this.scanSnapshotLastError||null,
+      processLifetimeSupersededScanWork:Number(this.supersededScanWorkCount||0),processLifetimeEntryContextUnavailable:Number(this.entryContextUnavailableCount||0),
+      processLifetimeRecoveryContextUnavailable:Number(this.recoveryContextUnavailableCount||0)};
   }
   // SIM previously never reached the LIVE reconciliation recovery probe.
   // Retry independently of engineActive, reports, resets and broker access.
@@ -6326,6 +6345,11 @@ export class SagittariusEngine {
     this.starlightRecoveryWatches?.clear?.();
     this.starlightRecoveryInFlight?.clear?.();
     this.eventClockRuntime?.useScope?.(settings);
+    const oldQuotes=new Set([...(this.lastScanMarkets||[]),...(this.market?.quotes?.values?.()||[])]);
+    for(const q of oldQuotes){if(!q)continue;const event=String(q.eventTicker||q.ticker||'');
+      q.gameClockState=restoreGameClockState(q.gameClockState,event)||{};
+      q.gameStartTimeMs=isConfirmedGameClockState(q.gameClockState,event)?Number(q.gameClockState.startTimeMs):null;
+    }
     this.r17?.resetScope?.(settings);
     this.settingsPersistence={version:'R38-ATOMIC-SIM-RESET',lastVerifiedAtMs:Date.now(),
       lastRevision:receipt.revision,lastCommittedAtMs:receipt.changedAtMs,
@@ -6948,12 +6972,37 @@ export class SagittariusEngine {
     return p;
   }
 
-  async persistTrackers(markets, additionalRequiredTickers = []) {
+  // The operator epoch and safety revision are captured before I/O, not
+  // re-derived at the next stage. A superseded scan may not lend old work to
+  // a new trading epoch. Protection/reconciliation have independent workers.
+  scanScopeCurrent(expected){
+    if(expected===this.operatorStateViewKey())return true;
+    this.supersededScanWorkCount=Number(this.supersededScanWorkCount||0)+1;
+    if(this.settings?.engineActive===true&&!this.simulationResetPromise&&!this.simulationResetPending&&!this.simulationMutationGate?.blocked)
+      this.requestScan({urgent:true});
+    return false;
+  }
+
+  mergeTrackerClock(q,stored){
+    const event=String(q?.eventTicker||q?.ticker||'');
+    // Legacy persisted trackers may contain a raw entryAuthorized=true.
+    // Only the current runtime and existing fresh quote are live evidence.
+    const state=expireGameClockAuthorization(latestSameEventClockState(event,
+      this.currentGameClockState(event),q?.gameClockState,restoreGameClockState(stored,event)),event,Date.now());
+    q.gameClockState=state||{};
+    q.gameStartTimeMs=isConfirmedGameClockState(state,event)?Number(state.startTimeMs):null;
+    return state;
+  }
+
+  async persistTrackers(markets, additionalRequiredTickers = [], expectedScope=this.operatorStateViewKey()) {
+    const current=()=>this.scanScopeCurrent(expectedScope),systemName=this.settings.systemName;
+    if(!current())return new Map();
     // Production GCA2 persists event-clock truth in its dedicated table, so the
     // full tracker-history JSON is unnecessary here. Legacy test adapters that
     // lack gameClockStates keep the old fallback semantics on a bounded set.
     const oldRows = typeof this.db?.gameClockStates==='function'?[]:await this.db.trackers(this.settings.systemName,100);
     const entered = new Set(await this.openMemoryPriorityTickers());
+    if(!current())return new Map();
     const recoveryRequired = new Set((additionalRequiredTickers || []).map(String).filter(Boolean));
     const requiredTickers = new Set([...entered, ...recoveryRequired]);
     const bands = [];
@@ -7021,12 +7070,12 @@ export class SagittariusEngine {
     const slots = Math.max(0, 50 - required.length - clockScouts.length);
     const debt=this.trackerObservationDebt||(this.trackerObservationDebt=new Map());
     let serial=Number(this.trackerObservationSerial||0);
-    const current=new Set(optionalPool.map(q=>q.ticker));
+    const observedTickers=new Set(optionalPool.map(q=>q.ticker));
     for(const q of optionalPool){
       if(!debt.has(q.ticker))debt.set(q.ticker,{turn:++serial,lastSeenAtMs:now,closeTimeMs:Number(q.closeTimeMs)||0});
       else {const d=debt.get(q.ticker);d.lastSeenAtMs=now;d.closeTimeMs=Number(q.closeTimeMs)||d.closeTimeMs;}
     }
-    for(const [ticker,d] of debt)if(!current.has(ticker)
+    for(const [ticker,d] of debt)if(!observedTickers.has(ticker)
       &&(d.closeTimeMs>0&&d.closeTimeMs<=now||now-d.lastSeenAtMs>6*60*60_000))debt.delete(ticker);
     const ordered=optionalPool.slice().sort((a,b)=>debt.get(a.ticker).turn-debt.get(b.ticker).turn);
     const active=ordered.filter(inAthena),hasOther=active.length<ordered.length;
@@ -7072,16 +7121,19 @@ export class SagittariusEngine {
       for (const row of oldRows) {
         const event = row.event_ticker || row.ticker;
         if (!priorClockStates.has(event) && row.game_clock_state?.version === GAME_CLOCK_AUTHORITY.version) {
-          priorClockStates.set(event, row.game_clock_state);
+          priorClockStates.set(event, restoreGameClockState(row.game_clock_state,event));
         }
       }
     }
+    if(!current())return new Map();
     const metadataIdentityKnowledge=await this.prepareMetadataIdentityKnowledge(selected,priorClockStates);
+    if(!current())return new Map();
     const reboundEvents=[...new Set(selected.map(q=>q.eventTicker||q.ticker).filter(Boolean))];
     const newEvents=reboundEvents.filter(event=>!eventTickers.includes(event));
     if(newEvents.length&&typeof this.db.gameClockStates==='function'){
       for(const [event,state] of await this.db.gameClockStates(this.settings.systemName,newEvents))priorClockStates.set(event,state);
     }
+    if(!current())return new Map();
     eventTickers=reboundEvents;
     // Resolve the authority plane for the full selected observation set so the
     // first official live observation is captured near real game start, not
@@ -7096,10 +7148,12 @@ export class SagittariusEngine {
       return entered.has(q.ticker)||clockRecoveryPhase(prior);
     }).map(q=>q.eventTicker||q.ticker));
     const clockRows=await mapLimit(eventTickers,GAME_CLOCK_AUTHORITY.maxConcurrency,async eventTicker=>{
+      if(!current())return [eventTicker,null];
       const state=await this.resolveClockForEvent(eventTicker,selected.filter(q=>(q.eventTicker||q.ticker)===eventTicker),{
         priorState:priorClockStates.get(eventTicker),allowGameStats:gameStatsEventTickers.has(eventTicker),forceFresh:false,metadataIdentityKnowledge});
       return [eventTicker,state||priorClockStates.get(eventTicker)||null];
     });
+    if(!current())return new Map();
     const clockStates=new Map(clockRows);
     // A corrected ticker may now belong to B while its old A event still has
     // the shared metadata denial. Retire only that cause using B's durable
@@ -7112,10 +7166,12 @@ export class SagittariusEngine {
         &&!next?.clockConflict?.kinds?.includes('event_metadata_identity_conflict');
     });
     await mapLimit(retired,GAME_CLOCK_AUTHORITY.maxConcurrency,async event=>{
+      if(!current())return;
       const state=await this.resolveClockForEvent(event,selected.filter(q=>(q.eventTicker||q.ticker)===event),{
         priorState:clockStates.get(event),allowGameStats:true,forceFresh:false,metadataIdentityKnowledge});
       if(state)clockStates.set(event,state);
     });
+    if(!current())return new Map();
     this.market?.observeClockScoutSchedules?.(this.gameClock?.seriesMilestoneCache,Date.now());
     // Noncritical, strictly bounded (max two series per FIVE-MINUTE full
     // scan) public provider-milestone enrichment for quiet discovery candidates.
@@ -7125,19 +7181,23 @@ export class SagittariusEngine {
     const trackerRows=[];
     for (const q of selected) {
       const event = q.eventTicker || q.ticker;
-      const state = clockStates.get(event) || null;
-      q.gameClockState = state || {};
-      q.gameStartTimeMs = isConfirmedGameClockState(state, event) ? Number(state.startTimeMs) : null;
+      const state=expireGameClockAuthorization(latestSameEventClockState(event,this.currentGameClockState(event),q.gameClockState,clockStates.get(event)),event,Date.now());
+      q.gameClockState=state||{};
+      q.gameStartTimeMs=isConfirmedGameClockState(state,event)?Number(state.startTimeMs):null;
       trackerRows.push({q,history:this.market.getHistory(q.ticker),conceptsFired:[],
         phase:entered.has(q.ticker)?'entered':recoveryRequired.has(q.ticker)?'recovery':'tracking'});
     }
-    if(typeof this.db.upsertTrackers==='function')await this.db.upsertTrackers(this.settings.systemName,trackerRows);
-    else for(const row of trackerRows)await this.db.upsertTracker(this.settings.systemName,row.q,row.history,row.conceptsFired,row.phase);
-    await this.db.deleteStaleTrackers(this.settings.systemName, [...keep]);
-    if (typeof this.db.pruneGameClockStates === 'function') {
-      await this.db.pruneGameClockStates(this.settings.systemName, now - 14 * 24 * 60 * 60 * 1000).catch(() => {});
+    if(!current())return new Map();
+    if(typeof this.db.upsertTrackers==='function')await this.db.upsertTrackers(systemName,trackerRows);
+    else for(const row of trackerRows){if(!current())return new Map();await this.db.upsertTracker(systemName,row.q,row.history,row.conceptsFired,row.phase);}
+    if(!current())return new Map();
+    await this.db.deleteStaleTrackers(systemName, [...keep]);
+    if (current()&&typeof this.db.pruneGameClockStates === 'function') {
+      await this.db.pruneGameClockStates(systemName, now - 14 * 24 * 60 * 60 * 1000).catch(() => {});
     }
-    return new Map((await this.db.trackers(this.settings.systemName, 2000)).map((x) => [x.ticker, x]));
+    if(!current())return new Map();
+    const trackers=await this.db.trackers(systemName,2000);
+    return current()?new Map(trackers.map(x=>[x.ticker,x])):new Map();
   }
 
   // R32: R31 cached schedule hints for only already-observed active
@@ -7232,10 +7292,12 @@ export class SagittariusEngine {
   }
 
   async prepareMetadataIdentityKnowledge(quotes,priorStates=new Map()){
+    const expectedScope=this.operatorStateViewKey();
     const tickers=[...new Set([...(quotes||[]).map(q=>q?.ticker),
       ...[...priorStates.values()].flatMap(s=>s?.clockConflict?.metadataTickers||[])].filter(Boolean).map(String))];
     const knowledge=typeof this.db?.metadataIdentityKnowledge==='function'
       ?await this.db.metadataIdentityKnowledge(this.settings.systemName,tickers):[];
+    if(!this.scanScopeCurrent(expectedScope))return [];
     const receipts=knowledge.flatMap(metadataBindingReceipts);
     const rebind=(target,receipt)=>{
       if(!target||String(target.ticker||'')!==receipt.ticker
@@ -7290,22 +7352,25 @@ export class SagittariusEngine {
   }
 
   async resolveClockForEvent(eventTicker,quotes,{priorState=null,forceFresh=false,allowGameStats=true,metadataIdentityKnowledge=null}={}){
-    const runtime=this.clockRuntime(),systemName=this.settings.systemName,generation=runtime.generation;
+    const runtime=this.clockRuntime(),systemName=this.settings.systemName,generation=runtime.generation,expectedScope=this.operatorStateViewKey();
+    const currentScope=()=>{runtime.useScope(this.settings);return generation===runtime.generation&&expectedScope===this.operatorStateViewKey();};
     if(metadataIdentityKnowledge==null){
       let known=latestSameEventClockState(eventTicker,priorState,runtime.current(eventTicker),...(quotes||[]).map(q=>q.gameClockState));
       if(!known&&typeof this.db?.gameClockStates==='function'){
         const rows=await this.db.gameClockStates(systemName,[eventTicker]);
         priorState=known=rows.get(eventTicker)||null;
       }
+      if(!currentScope())return null;
       metadataIdentityKnowledge=await this.prepareMetadataIdentityKnowledge(quotes,new Map([[String(eventTicker),known]]));
     }
     const hadQuotes=Boolean(quotes?.length);
     quotes=(quotes||[]).filter(q=>String(q?.eventTicker||q?.ticker||'')===String(eventTicker));
     if(hadQuotes&&!quotes.length)return null;
     const bindingReceipts=metadataIdentityKnowledge.flatMap(metadataBindingReceipts);
-    const currentScope=()=>{runtime.useScope(this.settings);return generation===runtime.generation;};
+    if(!currentScope())return null;
     const exact=raw=>{const state=normalizeGameClockState(raw,eventTicker);return state?.eventTicker===String(eventTicker)?state:null;};
     let state=await runtime.resolve(eventTicker,{forceFresh,allowGameStats},async (memory,clockPriority)=>{
+      if(!currentScope())return null;
       let prior=latestSameEventClockState(eventTicker,memory,priorState,
         ...(quotes||[]).flatMap(q=>[q?.gameClockState,q?.metadataIdentityPriorState]));
       if(!prior&&typeof this.db?.gameClockStates==='function'){
@@ -7383,8 +7448,9 @@ export class SagittariusEngine {
         ?this.gameClock.nextLiveRecoveryAtMs?.(published.milestoneId)||0:0};
   }
 
-  async evaluateEntryChain(markets, trackerMap, marketMap) {
-    const created=[],progressKey=this.operatorStateViewKey(),gate=this.referenceSignalGate();
+  async evaluateEntryChain(markets, trackerMap, marketMap, progressKey=this.operatorStateViewKey()) {
+    const created=[];if(!this.scanScopeCurrent(progressKey))return created;
+    const gate=this.referenceSignalGate();
     if(!gate.allowed){this.noteSimulationProgress('reference_blocked',progressKey,{reason:gate.reason});return created;}
     this.noteSimulationProgress('reference_started',progressKey,{marketCount:markets?.length||0});
     const simulationToken=this.settings?.mode==='SIMULATION'?this.simulationMutationGate.capture():null;
@@ -7398,14 +7464,19 @@ export class SagittariusEngine {
       // so Athena can consume the newest Pegasus/Dragon context in the same scan.
       // Phoenix is quote-event driven and therefore never adds a second scanner.
       created.push(...await this.strategy.evaluateDragon(marketMap));
+      if(!this.scanScopeCurrent(progressKey)||!this.referenceSignalGate().allowed)return created;
       created.push(...await this.strategy.evaluateFeeders(markets,trackerMap));
+      if(!this.scanScopeCurrent(progressKey))return created;
       this.noteSimulationProgress('reference_evaluated',progressKey,{marketCount:markets?.length||0,created:created.length});
       await this.refreshFeederPriorityTickers();
+      if(!this.scanScopeCurrent(progressKey)||!this.referenceSignalGate().allowed)return created;
       const shadowGate=this.shadowEntryGate();
       if(shadowGate.allowed){
         const admitted=this.admittedInitialExposureMap(marketMap,{allowProbe:false});
-        const downstream=await this.evaluateNewGenerationOpportunities(admitted);created.push(...downstream);
-        this.noteSimulationProgress('athena_evaluated',progressKey,{marketCount:admitted.size,created:downstream.length});
+        let contextFailure=null;
+        const downstream=await this.evaluateNewGenerationOpportunities(admitted,{onContextUnavailable:reason=>{contextFailure=reason;}});created.push(...downstream);
+        if(contextFailure)this.noteSimulationProgress('athena_blocked',progressKey,{reason:contextFailure});
+        else this.noteSimulationProgress('athena_evaluated',progressKey,{marketCount:admitted.size,created:downstream.length});
       }else this.noteSimulationProgress('athena_blocked',progressKey,{reason:shadowGate.reason});
       return created;
     }catch(error){
@@ -7510,11 +7581,13 @@ export class SagittariusEngine {
 
   async fullScan() {
     const start = Date.now(),progressKey=this.operatorStateViewKey();
+    const current=()=>this.scanScopeCurrent(progressKey),abandoned={markets:0,newEntries:0,superseded:true};
     this.noteSimulationProgress('scan_started',progressKey);
     this.speed = { ...this.speed, mode: 'fullScan', lastLoopMs: start, checksCompleted: 0, closedThisLoop: 0, fetchFailures: 0 };
     try {
       const openTickers = await this.openMemoryPriorityTickers();
       await this.refreshRecoveryPriorityTickers();
+      if(!current())return abandoned;
       this.refreshCrashPriorityTickers();
       const r17WatchTickers=this.r17WatchPriorityTickers(48);
       const watchTickers=[...r17WatchTickers,...this.recoveryPriorityTickers,...this.sagittariusArrowPriorityTickers,
@@ -7529,6 +7602,7 @@ export class SagittariusEngine {
       // window. Does not change entry admission, game age, or broker authority.
       this.market.clockScoutOwnerMaxGameMinutes=Number(this.settings?.maxGameMinutes||0);
       const markets = await this.market.discover(priority);
+      if(!current())return abandoned;
       for (const q of markets) if (!q.quoteAtMs) q.quoteAtMs = Number(q.updatedAtMs || 0) || Date.now();
       this.lastScanMarkets = markets;
       this.lastDiscoveryMs = Date.now();
@@ -7540,7 +7614,8 @@ export class SagittariusEngine {
         const q = this.market.getQuote(t);
         if (q) this.market.sample(q.ticker, Date.now());
       }
-      const trackerMap = await this.persistTrackers(markets, [...new Set([...r17WatchTickers,...this.recoveryPriorityTickers, ...this.sagittariusArrowPriorityTickers, ...this.scarletNeedleCapitalPriorityTickers, ...this.pegasusRyuSeiKenCapitalPriorityTickers, ...this.greatHornPriorityTickers, ...this.crystalWallRecoveryPriorityTickers, ...this.crashPriorityTickers])]);
+      const trackerMap = await this.persistTrackers(markets, [...new Set([...r17WatchTickers,...this.recoveryPriorityTickers, ...this.sagittariusArrowPriorityTickers, ...this.scarletNeedleCapitalPriorityTickers, ...this.pegasusRyuSeiKenCapitalPriorityTickers, ...this.greatHornPriorityTickers, ...this.crystalWallRecoveryPriorityTickers, ...this.crashPriorityTickers])],progressKey);
+      if(!current())return abandoned;
       const map = new Map(markets.map((x) => [x.ticker, x]));
       for (const t of priority) {
         if (!map.has(t)) {
@@ -7557,16 +7632,19 @@ export class SagittariusEngine {
       const after = await this.openMemoryHunterCount();
       this.speed.closedThisLoop = Math.max(0, before - after);
       await this.refreshRecoveryPriorityTickers();
+      if(!current())return abandoned;
       // R13: optional historical learning runs AFTER entry/reconciliation on a
       // bounded coalescing lane. It cannot abort or delay this entry scan.
       for (const q of map.values()) {
+        if(!current())return abandoned;
         const seen=this.quoteWorkStamp?.get?.(q.ticker);
         if(seen && Date.now()-seen.atMs<60_000)continue;
         await this.learning.observeCrashQuote(q, this.settings, Number(q.quoteAtMs || q.updatedAtMs || q.observedAtMs || 0) || Date.now());
       }
       this.refreshCrashPriorityTickers();
 
-      const newEntries = await this.evaluateEntryChain(markets, trackerMap, map);
+      if(!current())return abandoned;
+      const newEntries = await this.evaluateEntryChain(markets, trackerMap, map,progressKey);
 
       // Historical research is deliberately not on the broker/entry path.
       // Reconciliation already requests and verifies positions, orders and
@@ -7575,6 +7653,7 @@ export class SagittariusEngine {
       // turn one HTTP 429 into a retry storm. New entries stay blocked until
       // a later bounded reconciliation succeeds.
       await this.reconcileBroker().catch(()=>false);
+      if(!current())return abandoned;
       // A report failure cannot prevent scanner completion or the next scan.
       this.lastFullScanMs = Date.now();
       this.noteSimulationProgress('scan_completed',progressKey,{marketCount:markets.length,newEntries:newEntries.length});
@@ -7594,7 +7673,7 @@ export class SagittariusEngine {
   }
 
   async fastPhase(index) {
-    const start = Date.now();
+    const start = Date.now(),progressKey=this.operatorStateViewKey(),current=()=>this.scanScopeCurrent(progressKey);
     const timestamps = [];
     let first = true;
     let closed = 0;
@@ -7607,10 +7686,12 @@ export class SagittariusEngine {
       // openNow to the try block, causing ReferenceError on every fast tick.
       let openNow=0;
       try {
+        if(!current())break;
         if (first) {
           const trackers = await this.db.trackers(this.settings.systemName, 500);
           const openTickers = await this.openMemoryPriorityTickers();
           await this.refreshRecoveryPriorityTickers();
+          if(!current())break;
           this.refreshCrashPriorityTickers();
           const r17WatchTickers=this.r17WatchPriorityTickers(48);
           const watchTickers=[...r17WatchTickers,...this.recoveryPriorityTickers,...this.sagittariusArrowPriorityTickers,
@@ -7628,17 +7709,18 @@ export class SagittariusEngine {
           for (const tr of activeTrackers) {
             const q = this.market.getQuote(tr.ticker);
             if (q && !q.bookInvalid) {
-              q.gameStartTimeMs = Number(tr.game_start_time_ms) || null;
-              q.gameClockState = tr.game_clock_state && typeof tr.game_clock_state === 'object' ? tr.game_clock_state : {};
-              q.liveStatus = tr.live_status;
+              this.mergeTrackerClock(q,tr.game_clock_state);
+              // Broad discovery status from a stale row cannot replace a newer quote.
+              if(q.liveStatus==null)q.liveStatus=tr.live_status;
               this.market.sample(q.ticker, t);
               marketList.push(q);
             }
           }
           const map = new Map(marketList.map((x) => [x.ticker, x]));
-          for (const q of marketList) await this.learning.observeCrashQuote(q, this.settings, Number(q.quoteAtMs || q.updatedAtMs || q.observedAtMs || 0) || Date.now());
+          for (const q of marketList){if(!current())break;await this.learning.observeCrashQuote(q, this.settings, Number(q.quoteAtMs || q.updatedAtMs || q.observedAtMs || 0) || Date.now());}
+          if(!current())break;
           this.refreshCrashPriorityTickers();
-          await this.evaluateEntryChain(marketList, trackerMap, map);
+          await this.evaluateEntryChain(marketList, trackerMap, map,progressKey);
           first = false;
         }
         openNow=this.protectedTickers?.size||0;

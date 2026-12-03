@@ -4863,10 +4863,10 @@ export class StrategyEngine {
   }
 
   async materializePhoenixSignal(q, qualification, now=Date.now(),{isCurrent=null}={}) {
-    const s=this.getSettings(),ticker=String(q?.ticker||qualification?.ticker||'');
+    const s=this.getSettings(),ticker=String(q?.ticker||qualification?.ticker||''),revision=this.getExecutionRevision?.()||0;
     const currentWork=()=>{
       const current=this.getSettings();
-      return current?.engineActive===true&&sameShadowScope(current,s)&&isModelEnabled(current,'Phoenix')
+      return current?.engineActive===true&&sameShadowScope(current,s)&&isModelEnabled(current,'Phoenix')&&(this.getExecutionRevision?.()||0)===revision
         &&(isCurrent===null||(typeof isCurrent==='function'&&isCurrent()===true));
     };
     if(!ticker||!currentWork())return null;
@@ -4918,10 +4918,11 @@ export class StrategyEngine {
   }
 
   async evaluateFeeders(markets, trackerMap) {
-    const s = this.getSettings();
+    const s = this.getSettings(),revision=this.getExecutionRevision?.()||0;
+    const current=()=>sameShadowScope(s,this.getSettings())&&this.getSettings().engineActive===true&&(this.getExecutionRevision?.()||0)===revision;
     const cutoff = Date.now() - (s.eventCooldownMinutes ?? 5) * 60000;
     const all = (typeof this.db?.feederEvaluationContext==='function'?await this.db.feederEvaluationContext(s.systemName,{sinceMs:cutoff,ownerId:s.ownerId,mode:s.mode,resetTimestampMs:s.resetTimestampMs}):await this.db.entries(s.systemName,{limit:5000})).filter(e=>inCosmoBook(e,s));
-    if(!sameShadowScope(s,this.getSettings())||this.getSettings().engineActive!==true)return [];
+    if(!current())return [];
     const open = all.filter((e) => openLike(e.status));
     // EMI1: active Cosmo feeders are reference-only observers. Hunter capacity
     // must never suppress feeder learning or signal materialization. Real
@@ -4939,7 +4940,7 @@ export class StrategyEngine {
     }
     const created = [];
     for (const q of markets) {
-      if(!sameShadowScope(s,this.getSettings())||this.getSettings().engineActive!==true)break;
+      if(!current())break;
       const history = this.market.getHistory(q.ticker);
       for (const f of FEEDERS) {
         if (!isModelEnabled(s, f.name)) continue;
@@ -4977,16 +4978,17 @@ export class StrategyEngine {
   }
 
   async evaluateDragon(marketMap, { onlyTicker = null } = {}) {
-    const s = this.getSettings();
+    const s = this.getSettings(),revision=this.getExecutionRevision?.()||0;
+    const current=()=>sameShadowScope(s,this.getSettings())&&this.getSettings().engineActive===true&&(this.getExecutionRevision?.()||0)===revision;
     if (!isModelEnabled(s, 'Dragon')) return [];
     const existingEpisodes = new Set(typeof this.db?.sourceTradeIdsByConcept==='function'
       ? await this.db.sourceTradeIdsByConcept(s.systemName,'Dragon',{ownerId:s.ownerId,mode:s.mode,resetTimestampMs:s.resetTimestampMs})
       : (await this.db.entries(s.systemName,{limit:5000})).filter((e)=>inCosmoBook(e,s)&&e.conceptName==='Dragon'&&e.sourceTradeId).map((e)=>String(e.sourceTradeId)));
-    if(!sameShadowScope(s,this.getSettings())||this.getSettings().engineActive!==true)return [];
+    if(!current())return [];
     const tickers = onlyTicker ? [onlyTicker] : [...marketMap.keys()];
     const created = [];
     for (const ticker of tickers) {
-      if(!sameShadowScope(s,this.getSettings())||this.getSettings().engineActive!==true)break;
+      if(!current())break;
       const signal = typeof this.learning?.crashEntrySignal === 'function' ? this.learning.crashEntrySignal(ticker) : null;
       if (!signal?.episodeId || existingEpisodes.has(String(signal.episodeId))) continue;
       const q = marketMap.get(ticker);

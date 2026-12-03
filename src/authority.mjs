@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
+import { RELEASE } from './config.mjs';
 
 export function canonicalJson(value){
   if(value===null||value===undefined)return JSON.stringify(value??null);
@@ -37,7 +38,7 @@ collect('src');collect('public');
 files.push('package.json','package-lock.json','railway.json');
 const hash=createHash('sha256');
 for(const file of files.sort()){hash.update(file);hash.update('\0');hash.update(readFileSync(join(root,file)));hash.update('\0');}
-export const BUILD_INFO=Object.freeze({id:'SAGITTARIUS-R50-RC5.4-A9-GOLDEN-KEY-HISTORICAL-INTELLIGENCE-CANDIDATE',sourceSha256:hash.digest('hex'),railwayCommit:process.env.RAILWAY_GIT_COMMIT_SHA||null,
+export const BUILD_INFO=Object.freeze({id:RELEASE,sourceSha256:hash.digest('hex'),railwayCommit:process.env.RAILWAY_GIT_COMMIT_SHA||null,
   deploymentFingerprint:(process.env.SAGITTARIUS_DEPLOYMENT_ID||process.env.RAILWAY_SERVICE_ID||process.env.RAILWAY_REPLICA_ID||process.env.RAILWAY_DEPLOYMENT_ID)
     ?createHash('sha256').update([process.env.RAILWAY_PROJECT_ID||'',
       process.env.SAGITTARIUS_DEPLOYMENT_ID||'',process.env.RAILWAY_SERVICE_ID||'',
