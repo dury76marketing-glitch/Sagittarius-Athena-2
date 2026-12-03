@@ -253,6 +253,47 @@ export function r17RequalifyLinkedObservation({watch,quote,card,now=Date.now(),l
   return proof.ok?{ok:true,signal:next,changed:!same}:deny(proof.reason);
 }
 
+/** A14: the claimed observation is the price authority, not the age of an
+ * asynchronous clock/book call. A newer authentic quote may be requalified
+ * under the SAME card and original price ceiling. For non-LINK, do not
+ * manufacture consecutive ticks when a changed bid crossed the claim wait.
+ * The native repository independently repeats this derivation from its lock.
+ */
+export function r17RequalifyClaimedObservation({watch,quote,card,now=Date.now(),liveEpoch=''}={}){
+  if(!watch||watch.status!=='EXECUTING'||!r17CardValid(card).ok||card.enabled!==true
+    ||watch.cardFingerprint!==r17CardFingerprint(card)||!quote)
+    return deny('r17_claim_observation_invalid');
+  const obs=quote.quoteObservation||{},epoch=String(liveEpoch||'');
+  const at=Number(quote.quoteAtMs||quote.updatedAtMs||0),rev=Number(obs.revision),received=Number(obs.receivedAtMs);
+  const bid=Number(quote.yesBid),ask=Number(quote.yesAsk),limit=Number(watch.lastAskCents);
+  if(!epoch||String(obs.epoch||'')!==epoch||String(obs.liveEpoch||epoch)!==epoch
+    ||!Number.isSafeInteger(rev)||rev<=0||!Number.isSafeInteger(received)||received<=0
+    ||!Number.isSafeInteger(at)||at<=0||!Number.isFinite(bid)||!Number.isFinite(ask)
+    ||!(bid>0&&bid<=ask&&ask<100)||!(limit>0&&limit<100)
+    ||String(quote.status||quote.liveStatus||'').toLowerCase()!=='active'||quote.result||quote.bookInvalid===true)
+    return deny('r17_claim_observation_invalid');
+  if(ask>limit+1e-9)return deny('r17_requalification_original_price_limit_exceeded');
+  if(card.linkEnabled===true)return r17RequalifyLinkedObservation({watch,quote,card,now,liveEpoch:epoch});
+  const priorAt=Number(watch.lastQuoteAtMs),priorReceived=Number(watch.lastQuoteReceivedAtMs),priorRevision=Number(watch.lastQuoteRevision);
+  const sameEpoch=String(watch.lastQuoteEpoch||'')===epoch;
+  const same=sameEpoch&&rev===priorRevision&&at===priorAt&&received===priorReceived
+    &&bid===Number(watch.lastBidCents)&&ask===limit;
+  // Cross-stream continuation must return to the durable observation loop;
+  // a preflight must not promote a superseded stream into a new trend.
+  if(!same&&(!sameEpoch||!(rev>priorRevision)||at<priorAt||received<priorReceived))
+    return deny('r17_claim_observation_not_newer');
+  const changedBid=bid!==Number(watch.lastBidCents);
+  if(!same&&changedBid&&card.minUpwardTicks>0)
+    return deny('r17_claim_requires_ordered_trend_replay');
+  // For zero required ticks, a new price is a genuine observation, not a
+  // synthetic tick sequence. Retain the proven extrema, reset the baseline.
+  const baseline=!same&&changedBid?{...watch,lastBidCents:bid,upwardTicks:0}:watch;
+  const decision=r17SignalUsingOriginalStarlight({watch:baseline,quote,card,now,advance:!same,liveEpoch:epoch});
+  if(!decision.ok||decision.signal?.qualified!==true)return deny(decision.signal?.reason||decision.reason||'r17_claim_observation_unqualified');
+  const proof=r17QualifiedObservationEvidence({watch:decision.signal,card,quote,now});
+  return proof.ok?{ok:true,signal:decision.signal,changed:!same}:deny(proof.reason);
+}
+
 /**
  * A persisted strategy observation is not merely a price: it must be proved
  * qualified against the SAME R17 card, price revision, source epoch, receipt

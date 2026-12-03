@@ -14,7 +14,7 @@ import {maximumSettlementNetAdmission} from './executionEconomics.mjs';
  */
 import { validateAthenaStop, fanoutAthenaLoss, verifyR17CapitalNetLoss,
   authorizeNextRecovery, r17CardFingerprint, r17ScopedId, validateR17Scope,
-  r17PersistedObservationQuote,r17QualifiedObservationEvidence,r17RequalifyLinkedObservation,
+  r17PersistedObservationQuote,r17QualifiedObservationEvidence,r17RequalifyClaimedObservation,
   revalidateR17WatchCard,strictSameScope,
   R17_VERSION, saintRole, ALL_SAINTS, r17InternalConcept } from './goldenSaintDomain.mjs';
 
@@ -619,29 +619,26 @@ export class GoldenSaintRepository {
         ||saved.card_fingerprint!==watch.cardFingerprint||saved.parent_entry_id!==watch.parentEntryId
         ||saved.watch?.r44ClaimRevision!==watch.r44ClaimRevision)
         throw new Error('r17_watch_claim_changed');
-      // R47.1: independently derive LINK observation state from the LOCKED
-      // previous claim and exact source quote, not the caller's proposed trend.
-      let observation=watch;
-      if(card.linkEnabled===true){
-        const locked=normalizedRecord(saved);
-        const evaluated=r17RequalifyLinkedObservation({watch:locked,quote,card,
-          now:Date.now(),liveEpoch:String(quote?.quoteObservation?.liveEpoch||'')});
-        if(!evaluated.ok||!evaluated.changed||Number(evaluated.signal.lastQuoteAtMs)!==Number(watch.lastQuoteAtMs)
-          ||Number(evaluated.signal.lastQuoteReceivedAtMs)!==Number(watch.lastQuoteReceivedAtMs)
-          ||Number(evaluated.signal.lastQuoteRevision)!==Number(watch.lastQuoteRevision)
-          ||evaluated.signal.lastQuoteEpoch!==watch.lastQuoteEpoch
-          ||Number(evaluated.signal.lastBidCents)!==Number(watch.lastBidCents)
-          ||Number(evaluated.signal.lastAskCents)!==Number(watch.lastAskCents))
-          throw Error('r17_link_claim_observation_unverified');
-        observation=evaluated.signal;
-      }
-      const next={...observation,status:'EXECUTING',revision:Number(expectedRevision)+1,
+      // A14: independently rederive ALL claimed observations from the
+      // locked watch. A caller cannot supply trend geometry or a stale quote.
+      const locked=normalizedRecord(saved);
+      const evaluated=r17RequalifyClaimedObservation({watch:locked,quote,card,
+        now:Date.now(),liveEpoch:String(quote?.quoteObservation?.liveEpoch||'')});
+      if(!evaluated.ok||!evaluated.changed||Number(evaluated.signal.lastQuoteAtMs)!==Number(watch.lastQuoteAtMs)
+        ||Number(evaluated.signal.lastQuoteReceivedAtMs)!==Number(watch.lastQuoteReceivedAtMs)
+        ||Number(evaluated.signal.lastQuoteRevision)!==Number(watch.lastQuoteRevision)
+        ||evaluated.signal.lastQuoteEpoch!==watch.lastQuoteEpoch
+        ||Number(evaluated.signal.lastBidCents)!==Number(watch.lastBidCents)
+        ||Number(evaluated.signal.lastAskCents)!==Number(watch.lastAskCents))
+        throw Error('r17_claim_observation_unverified');
+      const next={...evaluated.signal,status:'EXECUTING',revision:Number(expectedRevision)+1,
         r44ClaimRevision:saved.watch.r44ClaimRevision,r44SeatPlan:saved.watch.r44SeatPlan,
         r44LastNoSend:saved.watch.r44LastNoSend,r44MaximumSeats:Number(saved.r44_maximum_seats),
         r44NativeVersion:saved.watch.r44NativeVersion,r44AdmissionEvidence:saved.watch.r44AdmissionEvidence};
-      await c.query(`update sag_r17_golden_watches set revision=$2,watch=$3::jsonb,
+      const updated=await c.query(`update sag_r17_golden_watches set revision=$2,watch=$3::jsonb,
         updated_at_ms=$4 where authorization_id=$1`,
         [watch.authorizationId,next.revision,JSON.stringify(next),Date.now()]);
+      if(updated.rowCount!==1)throw Error('r17_claim_observation_write_unverified');
       return next;
     });
   }

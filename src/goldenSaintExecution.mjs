@@ -7,7 +7,7 @@ import {simLiquidityObservation} from './simulatedLiquidity.mjs';
  * No network request from a websocket callback or inside a PostgreSQL TX.
  */
 import {REGULAR_SAINTS,ALL_SAINTS,R17_VERSION,r17ScopedId,
-  r17SignalUsingOriginalStarlight,r17RequalifyLinkedObservation,r17CardFingerprint,r17PersistedObservationQuote,r17QualifiedObservationEvidence,saintRole} from './goldenSaintDomain.mjs';
+  r17SignalUsingOriginalStarlight,r17RequalifyLinkedObservation,r17RequalifyClaimedObservation,r17CardFingerprint,r17PersistedObservationQuote,r17QualifiedObservationEvidence,saintRole} from './goldenSaintDomain.mjs';
 import {createGoldenSaintCapitalEntry,goldenSaintQuoteRefusal,GOLDEN_SAINT_QUOTE_SUBREASONS} from './goldenSaintCapital.mjs';
 import {liveEntryDispatchBookConfirmation} from './liveEntryDispatchBook.mjs';
 import {liveRecoveryCollateralRequirement} from './executionEconomics.mjs';
@@ -171,7 +171,7 @@ export class GoldenSaintRuntime {
       const refusalPhase=QUOTE_REFUSAL_PHASES.has(details?.refusalPhase)?details.refusalPhase:null;
       const requalificationFailure=REQUALIFICATION_FAILURES.has(details?.requalificationFailure)?details.requalificationFailure:null;
       const observation=quote?.quoteObservation||{},key=JSON.stringify([
-        watch?.authorizationId||'',String(stage||''),String(reason||''),
+        watch?.authorizationId||'',watch?.cardFingerprint||'',this.settings().minGameMinutes,this.settings().maxGameMinutes,String(stage||''),String(reason||''),
         String(observation.epoch||''),Number(observation.revision||0),
         Number(quote?.quoteAtMs||quote?.updatedAtMs||0),subreason,refusalPhase,requalificationFailure]);
       if(this.decisionKeys.has(key))return;
@@ -186,7 +186,7 @@ export class GoldenSaintRuntime {
           const prior=row.saints[saint];
           const progress=['strategy_qualified','queued_live_or_sim_execution','seat_reserved'].includes(String(reason));
           const last=progress?prior?.lastProgress:prior?.lastRefusal;
-          if(!last||last.reason!==String(reason)||last.stage!==String(stage)||atMs-last.atMs>=30000){
+          if(!last||last.reason!==String(reason)||last.stage!==String(stage)||last.cardFingerprint!==watch.cardFingerprint||last.minGameMinutes!==this.settings().minGameMinutes||last.maxGameMinutes!==this.settings().maxGameMinutes||atMs-last.atMs>=30000){
           const card=this.settings().goldenSaints?.[saint],clock=quote?this.regularClockQuote(quote).gameClockState:null;
           const observationEvidence={atMs,stage:String(stage).slice(0,45),reason:String(reason).slice(0,100),
             bid:quote?.yesBid??null,ask:quote?.yesAsk??null,marketStatus:quote?.status??null,marketResult:quote?.result??null,
@@ -195,7 +195,13 @@ export class GoldenSaintRuntime {
             clockReason:clock?.reason?String(clock.reason).slice(0,160):null,clockSourceAtMs:Number(clock?.sourceObservationAtMs)||null,
             clockActualStartMs:Number(clock?.actualStartMs)||null,clockScheduledStartMs:Number(clock?.scheduledStartMs)||null,
             clockBoundLowerMs:Number(clock?.boundedStartLowerMs)||null,clockBoundUpperMs:Number(clock?.boundedStartUpperMs)||null,
-            link:card?.linkEnabled===true,parentRiseCents:card?.parentEntryRiseCents??null,
+            cardFingerprint:watch.cardFingerprint||null,link:card?.linkEnabled===true,parentRiseCents:card?.parentEntryRiseCents??null,
+            minEntryCents:card?.minEntryCents??null,maxEntryCents:card?.maxEntryCents??null,
+            minimumReboundCents:card?.minReboundCents??null,minimumCrashCents:card?.minCrashCents??null,
+            minimumUpwardTicks:card?.minUpwardTicks??null,maximumSpreadCents:card?.maxSpreadCents??null,
+            minimumProfitCents:card?.minProfitNetPerOriginalContractCents??null,
+            requiredParentBidCents:card?.parentEntryRiseCents>0&&Number(watch.parentOriginalEntryPriceCents)>0
+              &&(watch.role==='REGULAR'||card.linkEnabled!==true)?Number(watch.parentOriginalEntryPriceCents)+card.parentEntryRiseCents:null,
             minGameMinutes:this.settings().minGameMinutes,maxGameMinutes:this.settings().maxGameMinutes};
           row.saints[saint]={...prior,first:prior?.first||observationEvidence,
             ...(progress?{lastProgress:observationEvidence}:{firstRefusal:prior?.firstRefusal||observationEvidence,lastRefusal:observationEvidence})};
@@ -1407,7 +1413,7 @@ export class GoldenSaintRuntime {
       // five-second lifetime. Preserve the ORIGINAL price ceiling across the
       // wait and use only a genuine, current market observation afterward.
       if(originalLimit===null){
-        originalLimit=Number(latest.yesAsk);originalQuoteAtMs=quotedNow(latest);
+        originalLimit=Math.min(Number(claim.lastAskCents),Number(latest.yesAsk));originalQuoteAtMs=Number(claim.lastQuoteAtMs);
         if(!Number.isFinite(originalLimit)||originalLimit<=0||originalLimit>=100)
           return fail('r17_card_or_market_signal_no_longer_qualified',latest,null,'invalid_bid_ask');
       }
@@ -1422,13 +1428,10 @@ export class GoldenSaintRuntime {
       const quote=stampLiveEpoch({...latest},String(this.engine.market.quoteEpoch||''));
       if(Number(quote.yesAsk)>originalLimit+1e-9)
         return fail('r17_requalification_original_price_limit_exceeded',quote,null,null,'original_price_limit_exceeded');
-      const evaluation=card.linkEnabled===true
-        ?r17RequalifyLinkedObservation({watch:claim,quote,card,now:Date.now(),liveEpoch:this.engine.market.quoteEpoch||''})
-        :r17SignalUsingOriginalStarlight({watch:claim,quote,
-          card,now:Date.now(),advance:false,liveEpoch:this.engine.market.quoteEpoch||''});
+      const evaluation=r17RequalifyClaimedObservation({watch:claim,quote,card,now:Date.now(),liveEpoch:this.engine.market.quoteEpoch||''});
       if(!evaluation.ok||!evaluation.signal?.qualified)
         return fail('r17_card_or_market_signal_no_longer_qualified',quote,null,
-          goldenSaintQuoteRefusal(quote,card,Date.now())?.subreason||null);
+          goldenSaintQuoteRefusal(quote,card,Date.now())?.subreason||null,evaluation.reason||null);
       // The immutable qualified signal cannot pass the final constructor
       // with impossible prices/spread. A later book response cannot repair
       // that signal. Time checks stay at the original final boundary: time
@@ -1482,15 +1485,18 @@ export class GoldenSaintRuntime {
       if(advanced){
         if(!(Number(obs.revision)>0)||!(Number(obs.receivedAtMs)>0)||!obs.epoch)
           return fail('r17_observation_timestamp_drift',quote,plan);
-        const changed={...(card.linkEnabled===true?evaluation.signal:claim),lastQuoteAtMs:quotedNow(quote),
-          lastQuoteReceivedAtMs:Number(obs.receivedAtMs),lastQuoteRevision:Number(obs.revision),
-          lastQuoteEpoch:String(obs.epoch),lastBidCents:Number(quote.yesBid),lastAskCents:Number(quote.yesAsk)};
-        if(typeof this.store.refreshClaimedObservation==='function'){
-          at=Date.now();
-          try{claim=await this.store.refreshClaimedObservation(changed,claim.revision,{quote});}
-          catch{return fail('r17_observation_timestamp_drift',quote,plan);}
-          claimMs+=Date.now()-at;
-        }else claim=changed;
+        const changed={...evaluation.signal};
+        if(typeof this.store.refreshClaimedObservation!=='function')
+          return fail('r17_observation_timestamp_drift',quote,plan);
+        at=Date.now();
+        try{
+          const refreshed=await this.store.refreshClaimedObservation(changed,claim.revision,{quote});
+          if(!refreshed||refreshed.authorizationId!==claim.authorizationId
+            ||Number(refreshed.revision)!==Number(claim.revision)+1)
+            return fail('r17_observation_timestamp_drift',quote,plan);
+          claim=refreshed;
+        }catch{return fail('r17_observation_timestamp_drift',quote,plan);}
+        claimMs+=Date.now()-at;
         if(!readReady())return fail('r17_current_scope_or_actual_live_authority_changed',quote,plan);
       }
       const eid=r17ScopedId('ENTRY',scope,claim.parentEntryId,claim.saint,seat,attemptNo);
@@ -1514,10 +1520,7 @@ export class GoldenSaintRuntime {
           !newObservation?'new_observation_required':
           !(Number(next.yesAsk)<=originalLimit+1e-9)?'original_price_limit_exceeded':
           goldenSaintQuoteRefusal(next,card,Date.now())?'fresh_quote_invalid':
-          (card.linkEnabled===true
-            ?r17RequalifyLinkedObservation({watch:claim,quote:next,card,now:Date.now(),liveEpoch:this.engine.market.quoteEpoch||''})
-            :r17SignalUsingOriginalStarlight({watch:claim,quote:next,card,now:Date.now(),
-              advance:false,liveEpoch:this.engine.market.quoteEpoch||''})).signal?.qualified!==true?'same_card_signal_unqualified':
+          r17RequalifyClaimedObservation({watch:claim,quote:next,card,now:Date.now(),liveEpoch:this.engine.market.quoteEpoch||''}).signal?.qualified!==true?'same_card_signal_unqualified':
           !readReady()?'authority_changed':Date.now()>retryDeadlineMs?'deadline_exceeded':null;
         if(!failure){
           this.stats.quotePreparationRetries++;
