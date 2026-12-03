@@ -17,7 +17,7 @@ import { authorityHash } from './authority.mjs';
 import { validateShadowObservation, consumeBidDepth, buildShadowCloseProof, shadowEntryHash, r42AthenaVirtualFeePerContract } from './shadowProtocol.mjs';
 import { FEEDER_CONCEPTS, PORTFOLIO_CONCEPTS, ULTIMATE_STOP_GUARD, STOP_LOSS_WATCHDOG, stopLossWatchdogThresholdsForStakeCents, STOP_GUARD_RECOVERY_LEARNING, ULTIMATE_PROFIT_GUARD, APEX_PROFIT_GUARD, PROTECTED_RUNNER_INTELLIGENCE, PROFIT_LEARNING_INTELLIGENCE, ATHENA_EXIT_INTELLIGENCE, GOLDEN_EYE, ATOMIC_THUNDER, INFINITY_BREAK, AURORA_EXECUTION, POST_EXIT_RESEARCH, LEGACY_STOP_LOSS_CENTS, SCARLET_NEEDLE, calculateAuroraSnapshotFromFeeModel, kalshiGeneralTakerFeeEstimateCents } from './doctrine.mjs';
 import { isShadowSaintEntry } from './doctrine.mjs';
-import { advanceAthenaExitState, athenaExitTelemetry, frozenAthenaX1MinimumProfitNetPerOriginal, athenaX1PolicyRevisionAccepted } from './athenaExit.mjs';
+import { advanceAthenaExitState, athenaExitTelemetry, frozenAthenaX1MinimumProfitNetPerOriginal, athenaX1PolicyRevisionAccepted, athenaX1RequiredAggregateNetCents, athenaX1MeetsAggregateNet } from './athenaExit.mjs';
 import { assessAthenaBrain } from './athena.mjs';
 import { classifyDeterministic, captureStopGuardLearningTrigger, SGRL_CAUSAL_REVISION, stopGuardQuantityPair } from './learning.mjs';
 
@@ -178,7 +178,21 @@ export function auroraWindowSettings(entry, settings){
 export function applyOperatorAuroraWindow(state, settings, entry=null) {
   if (!state || !(n(state.armedAtMs) > 0)) return state;
   const windowMs = operatorAuroraStopWindowMs(auroraWindowSettings(entry, settings));
-  return {...state, baseWindowMs:windowMs, deadlineMs:n(state.armedAtMs) + windowMs};
+  const baseDeadline=n(state.armedAtMs)+windowMs;
+  // Re-evaluation must not erase a recovery extension already granted.
+  // Old rows may carry only the extended deadline. Never grant a second
+  // extension or invent a lost grant; retain the bounded recorded remainder.
+  let extensionDeadlineMs=null;
+  if(state.extensionUsed===true){
+    const priorBase=n(state.armedAtMs)+n(state.baseWindowMs,windowMs);
+    const recorded=n(state.extensionDeadlineMs??state.deadlineMs);
+    const grantedAt=n(state.extensionGrantedAtMs);
+    if(recorded>priorBase&&recorded>0){
+      const limit=grantedAt>0?grantedAt+ULTIMATE_STOP_GUARD.reclaimExtensionMs:priorBase+ULTIMATE_STOP_GUARD.reclaimExtensionMs;
+      extensionDeadlineMs=Math.min(recorded,limit,windowMs===n(state.baseWindowMs,windowMs)?Infinity:baseDeadline+ULTIMATE_STOP_GUARD.reclaimExtensionMs);
+    }
+  }
+  return {...state,baseWindowMs:windowMs,extensionDeadlineMs,deadlineMs:Math.max(baseDeadline,extensionDeadlineMs||0)};
 }
 
 export function adaptOpenTradeRecoveryWindow(state) {
@@ -1493,14 +1507,33 @@ export class ProfitGuard {
   }
 
   async commitStopGuardExit(entry, q, state, exitReason) {
-    if(isFrozenAuroraEntry(entry)&&!n(state?.auroraTouchVerifiedAtMs)){
-      const verification=await this.verifyFrozenAuroraTouch(entry,q,n(state?.dangerLineCents,entry?.entryConfig?.aurora?.dangerPriceCents));
-      if(!verification.confirmed){
-        await this.audit('aurora_loss_exit_blocked_without_verified_touch',{id:entry.id,ticker:entry.ticker,concept:entry.conceptName,exitReason,dangerLineCents:verification.dangerLineCents,bidCents:verification.bidCents,executableBidCents:verification.executableBidCents,reason:verification.reason},'warning');
+    if(isFrozenAuroraEntry(entry)){
+      const danger=Math.max(0,n(entry.entryPriceCents)-stopLossForEntry(entry));
+      const verification=await this.verifyFrozenAuroraTouch(entry,q,danger);
+      // A prior touch grants a recovery episode, not authority to commit on
+      // stale quotes. Preserve the two-confirmation recovery doctrine, while
+      // preventing a newly recovered executable book from being stopped on
+      // the stale evaluation that triggered the deadline branch.
+      const priorTouch=state?.auroraTouchVerification==='FRESH_EXECUTABLE_BOOK'
+        &&n(state.auroraTouchVerifiedAtMs)>0&&n(state.auroraTouchBookMs)>0
+        &&Math.abs(n(state.dangerLineCents,-1)-danger)<1e-9
+        &&n(state.auroraTouchBidCents)>0&&n(state.auroraTouchBidCents)<=danger+1e-9
+        &&n(state.auroraTouchExecutableBidCents)>0&&n(state.auroraTouchExecutableBidCents)<=danger+1e-9;
+      const freshExecutable=verification.reason==='verified_executable_touch'||verification.reason==='fresh_bid_above_danger'||verification.reason==='executable_bid_above_danger';
+      const reclaimLine=danger+ULTIMATE_STOP_GUARD.reclaimBufferCents;
+      const reclaimDepth=freshExecutable&&verification.bidCents>=reclaimLine&&verification.executableBidCents>=reclaimLine
+        ?this.market.executableBid?.(entry.ticker,remainingCount(entry),reclaimLine):null;
+      const recovered=Boolean(reclaimDepth?.full&&n(reclaimDepth.filled)+1e-9>=remainingCount(entry)&&n(reclaimDepth.avgCents)>=reclaimLine);
+      if(!freshExecutable||(!priorTouch&&!verification.confirmed)||recovered){
+        await this.audit('aurora_commit_revalidation_hold',{id:entry.id,ticker:entry.ticker,concept:entry.conceptName,exitReason,dangerLineCents:danger,bidCents:verification.bidCents,executableBidCents:verification.executableBidCents,reason:recovered?'fresh_reclaim_observed':verification.reason},'warning');
+        // Do not advance the old observation cursor here: the next normal
+        // guard evaluation owns the independent reclaim confirmation count.
+        if(priorTouch)return this.persistStopGuardHold(entry,freshExecutable?(verification.quote||q):q,state,recovered?'USG1_RECLAIMING':'AURORA_TOUCH_UNVERIFIED');
         return {handled:true,result:{protected:true,action:'aurora_touch_unverified_hold',guardState:'AURORA_TOUCH_UNVERIFIED'}};
       }
       q=verification.quote||q;
-      state={...state,auroraTouchVerifiedAtMs:verification.verifiedAtMs,auroraTouchBookMs:verification.bookMs,auroraTouchBidCents:verification.bidCents,auroraTouchExecutableBidCents:verification.executableBidCents,auroraTouchVerification:'FRESH_EXECUTABLE_BOOK'};
+      state={...state,dangerLineCents:danger,stopLossCents:stopLossForEntry(entry),
+        ...(verification.confirmed?{auroraTouchVerifiedAtMs:verification.verifiedAtMs,auroraTouchBookMs:verification.bookMs,auroraTouchBidCents:verification.bidCents,auroraTouchExecutableBidCents:verification.executableBidCents,auroraTouchVerification:'FRESH_EXECUTABLE_BOOK'}:{})};
     }
     const bid = n(q?.yesBid, n(entry.currentPriceCents));
     const danger = n(state.dangerLineCents);
@@ -1584,8 +1617,16 @@ export class ProfitGuard {
     let state = stopGuardState(entry);
     const stopLoss = stopLossForEntry(entry);
     const configuredDanger = Math.max(0, n(entry.entryPriceCents) - stopLoss);
-    const danger = state ? n(state.dangerLineCents, configuredDanger) : configuredDanger;
     const frozenAurora=isFrozenAuroraEntry(entry);
+    if(state&&frozenAurora&&Math.abs(n(state.dangerLineCents,-1)-configuredDanger)>1e-9){
+      // Do not overwrite an outstanding broker intent. Inconsistent, uncommitted
+      // recovery state may not authorize a stop against a different frozen card.
+      if(entry.exitClientOrderId||entry.status==='exit_pending')return {handled:true,result:{protected:true,action:'aurora_intent_reconciliation_required'}};
+      await this.audit('aurora_guard_danger_mismatch',{id:entry.id,ticker:entry.ticker,storedDanger:state.dangerLineCents,frozenDanger:configuredDanger},'warning');
+      await this.db.updateEntry(entry.id,{stopGuardState:{},stopPriceCents:configuredDanger,updatedAtMs:Date.now()});
+      entry.stopGuardState={};state=null;
+    }
+    const danger = state ? n(state.dangerLineCents, configuredDanger) : configuredDanger;
     let touchVerification=null;
     let touched = rawDecision?.action === 'hard_stop' || bid <= danger;
     if(!state&&frozenAurora){
@@ -1834,7 +1875,9 @@ export class ProfitGuard {
       const reclaiming = structureStrong && bid > n(state.minBidCents);
       if (!state.extensionUsed && reclaiming) {
         state.extensionUsed = true;
-        state.deadlineMs = now + ULTIMATE_STOP_GUARD.reclaimExtensionMs;
+        state.extensionGrantedAtMs=now;
+        state.extensionDeadlineMs=now+ULTIMATE_STOP_GUARD.reclaimExtensionMs;
+        state.deadlineMs=state.extensionDeadlineMs;
         await this.audit('usg1_deadline_extended', {
           id:entry.id, ticker:entry.ticker, zone:state.zone, bidCents:bid,
           reboundCents:state.reboundFromTroughCents, deadlineMs:state.deadlineMs,
@@ -2274,6 +2317,22 @@ export class ProfitGuard {
     return this.priceForAggregateNetTargetCents(entry, remainingCount(entry), settings, 0);
   }
 
+  athenaExitRequiredNetCents(entry) {return athenaX1RequiredAggregateNetCents(entry);}
+
+  athenaExitTargetSatisfied(entry, net) {return athenaX1MeetsAggregateNet(entry,net);}
+
+  athenaExitMinimumExecutionPriceCents(entry, settings) {
+    const target=this.athenaExitRequiredNetCents(entry);
+    return Number.isFinite(target)?this.priceForAggregateNetTargetCents(entry,remainingCount(entry),settings,target):100;
+  }
+
+  athenaExitExecutable(entry, exec, settings) {
+    const remain=remainingCount(entry);
+    return Boolean(remain>0&&exec?.full&&n(exec.filled)+1e-9>=remain
+      &&exec.avgCents!=null&&Number.isFinite(Number(exec.avgCents))&&n(exec.avgCents)>0
+      &&this.athenaExitTargetSatisfied(entry,this.aggregateExecutableNetCents(entry,remain,exec.avgCents,settings,exec.consumedLevels)));
+  }
+
   async persistAthenaExitState(entry, state) {
     const frozenRevision=athenaExitPolicyRevision(entry);
     const stateRevision=String(state?.policyRevision || frozenRevision || '');
@@ -2426,17 +2485,19 @@ export class ProfitGuard {
     const observedBookMs=Math.max(1,n(book?.updatedAtMs,n(freshQ?.updatedAtMs,nowMs)));
     const bookFresh=Boolean(book&&athenaExitBookTimestampFresh(observedBookMs,nowMs)&&!freshQ?.bookInvalid&&bid>0&&ask>0&&bid<=ask);
     const breakEvenPriceCents=this.athenaExitBreakEvenPriceCents(entry,settings);
+    const minimumExecutionPriceCents=this.athenaExitMinimumExecutionPriceCents(entry,settings);
+    const minimumExecutionNetCents=this.athenaExitRequiredNetCents(entry);
     const committed=isCommittedAthenaExitPhase(state?.phase);
 
     if(!bookFresh){
-      if(state&&!committed)state=await this.persistAthenaExitState(entry,{...state,executableFull:false,dataHoldReason:'stale_or_invalid_book',breakEvenPriceCents});
-      return{q:freshQ,state,armed:Boolean(state),committed,triggered:false,executable:false,executableFull:false,breakEvenPriceCents,...athenaExitTelemetry(state)};
+      if(state&&!committed)state=await this.persistAthenaExitState(entry,{...state,executableFull:false,dataHoldReason:'stale_or_invalid_book',breakEvenPriceCents,minimumExecutionPriceCents,minimumExecutionNetCents});
+      return{q:freshQ,state,armed:Boolean(state),committed,triggered:false,executable:false,executableFull:false,breakEvenPriceCents,minimumExecutionPriceCents,minimumExecutionNetCents,...athenaExitTelemetry(state)};
     }
     const exec=this.market.executableBid(entry.ticker,count,0);
     const executableFull=Boolean(exec?.full&&n(exec.filled)+1e-9>=count&&Number.isFinite(Number(exec.avgCents)));
     if(!executableFull){
-      if(state&&!committed)state=await this.persistAthenaExitState(entry,{...state,executableFull:false,dataHoldReason:'partial_executable_depth',breakEvenPriceCents});
-      return{q:freshQ,state,armed:Boolean(state),committed,triggered:false,executable:false,executableFull:false,breakEvenPriceCents,...athenaExitTelemetry(state)};
+      if(state&&!committed)state=await this.persistAthenaExitState(entry,{...state,executableFull:false,dataHoldReason:'partial_executable_depth',breakEvenPriceCents,minimumExecutionPriceCents,minimumExecutionNetCents});
+      return{q:freshQ,state,armed:Boolean(state),committed,triggered:false,executable:false,executableFull:false,breakEvenPriceCents,minimumExecutionPriceCents,minimumExecutionNetCents,...athenaExitTelemetry(state)};
     }
 
     const executableBidCents=n(exec.avgCents);
@@ -2447,11 +2508,11 @@ export class ProfitGuard {
     }
 
     if(committed){
-      const executable=executableNetCents>=-1e-9;
-      return{q:freshQ,state,armed:true,committed:true,triggered:executable,executable,executableFull:true,executableBidCents,executableNetCents,breakEvenPriceCents,...athenaExitTelemetry(state)};
+      const executable=this.athenaExitTargetSatisfied(entry,executableNetCents);
+      return{q:freshQ,state,armed:true,committed:true,triggered:executable,executable,executableFull:true,executableBidCents,executableNetCents,breakEvenPriceCents,minimumExecutionPriceCents,minimumExecutionNetCents,...athenaExitTelemetry(state)};
     }
     if(observedBookMs<=n(state?.lastObservedBookMs)){
-      return{q:freshQ,state,armed:Boolean(state),committed:false,triggered:false,executable:true,executableFull:true,executableBidCents,executableNetCents,breakEvenPriceCents,...athenaExitTelemetry(state)};
+      return{q:freshQ,state,armed:Boolean(state),committed:false,triggered:false,executable:true,executableFull:true,executableBidCents,executableNetCents,breakEvenPriceCents,minimumExecutionPriceCents,minimumExecutionNetCents,...athenaExitTelemetry(state)};
     }
 
     let profile={promoted:false,specificity:'cold_start',totalObservations:0,oneTickPullbacks:0,oneTickRecoveries:0,continuationRate:0.5,collapseRate:0.25};
@@ -2482,10 +2543,10 @@ export class ProfitGuard {
       });
     }catch(error){
       await this.audit('athena_x1_evaluation_failed',{id:entry.id,ticker:entry.ticker,error:String(error?.message||error)},'error');
-      return{q:freshQ,state,armed:Boolean(state),committed:false,triggered:false,executable:true,executableFull:true,executableBidCents,executableNetCents,breakEvenPriceCents,evaluationError:true,...athenaExitTelemetry(state)};
+      return{q:freshQ,state,armed:Boolean(state),committed:false,triggered:false,executable:true,executableFull:true,executableBidCents,executableNetCents,breakEvenPriceCents,minimumExecutionPriceCents,minimumExecutionNetCents,evaluationError:true,...athenaExitTelemetry(state)};
     }
     const priorPhase=String(state?.phase||'');
-    state=await this.persistAthenaExitState(entry,{...advanced.state,executableFull:true,dataHoldReason:null,breakEvenPriceCents});
+    state=await this.persistAthenaExitState(entry,{...advanced.state,executableFull:true,dataHoldReason:null,breakEvenPriceCents,minimumExecutionPriceCents,minimumExecutionNetCents});
     if(advanced.newPeak){
       await this.audit('athena_x1_peak_advanced',{id:entry.id,ticker:entry.ticker,concept:entry.conceptName,executableBidCents,executableNetCents,continuationScore:state.continuationScore,recoveryScore:state.recoveryScore,failureScore:state.failureScore});
     }else if(priorPhase!==state.phase&&state.phase==='X1_RECOVERY_WATCH'){
@@ -2494,8 +2555,8 @@ export class ProfitGuard {
     if(advanced.decision==='EXIT'){
       await this.audit('athena_x1_exit_committed',{id:entry.id,ticker:entry.ticker,concept:entry.conceptName,reason:state.exitTrigger,executableBidCents,executableNetCents,peakExecutableBidCents:state.peakExecutableBidCents,pullbackCents:state.pullbackCents,continuationScore:state.continuationScore,recoveryScore:state.recoveryScore,failureScore:state.failureScore,crashPhase:state.crash?.phase||'NORMAL',crashDepthCents:n(state.crash?.depthCents),historicalDrawdownThresholdCents:n(state.historicalDrawdown?.thresholdCents),historicalDrawdownProbability:n(state.historicalDrawdown?.probability,.5),historicalDrawdownObservations:n(state.historicalDrawdown?.totalObservations),peakExhaustion:Boolean(state.peakExhaustion)});
     }
-    const executable=executableNetCents>=-1e-9;
-    return{q:freshQ,state,armed:true,committed:advanced.decision==='EXIT',triggered:advanced.decision==='EXIT'&&executable,executable,executableFull:true,executableBidCents,executableNetCents,breakEvenPriceCents,...athenaExitTelemetry(state)};
+    const executable=this.athenaExitTargetSatisfied(entry,executableNetCents);
+    return{q:freshQ,state,armed:true,committed:advanced.decision==='EXIT',triggered:advanced.decision==='EXIT'&&executable,executable,executableFull:true,executableBidCents,executableNetCents,breakEvenPriceCents,minimumExecutionPriceCents,minimumExecutionNetCents,...athenaExitTelemetry(state)};
   }
 
   async evaluateProtectedRunnerLegacyR32(entry, q, settings) {
@@ -3751,6 +3812,12 @@ export class ProfitGuard {
     const entryFeeShare = allocatedEntryFee(entry, filled, s);
     const realized = (px - n(entry.entryPriceCents)) * filled - entryFeeShare - n(exitFeeCents);
     const pnl = n(entry.pnlCents) + realized;
+    if(this.isAthenaExitDecision(entry,decision)){
+      if(entry.mode==='SIMULATION'&&(remaining>1e-9||!this.athenaExitTargetSatisfied(entry,pnl)))
+        return {closed:false,remaining:remainingCount(entry),filled:0,skipped:'athena_x1_minimum_net_not_met'};
+      if(entry.mode==='LIVE'&&isClosed&&!this.athenaExitTargetSatisfied(entry,pnl))
+        await this.audit('athena_x1_broker_fill_below_minimum_net',{id:entry.id,ticker:entry.ticker,realizedNetCents:pnl,requiredNetCents:this.athenaExitRequiredNetCents(entry)},'warning');
+    }
     const exitFilledCount = n(entry.exitFilledCount) + filled;
     const exitNotionalCents = n(entry.exitNotionalCents) + px * filled;
     const averageExit = exitFilledCount > 0
@@ -4637,7 +4704,7 @@ export class ProfitGuard {
       });
       return { closed: false, pending: true, remaining: remainingCount(entry), skipped: 'no_executable_bid' };
     }
-    const exitFloorCents = profitProtectedExit ? (atomicThunderExit ? this.atomicThunderExitFloorCents(entry, s) : goldenEyeExit ? this.goldenEyeBreakEvenPriceCents(entry, s) : x1Exit ? this.athenaExitBreakEvenPriceCents(entry, s) : pri1Exit ? this.protectedRunnerBreakEvenPriceCents(entry, s) : apexExit ? this.apexProfitGuardExitFloorCents(entry, s) : this.upg3ExitFloorCents(entry, s)) : bid;
+    const exitFloorCents = profitProtectedExit ? (atomicThunderExit ? this.atomicThunderExitFloorCents(entry, s) : goldenEyeExit ? this.goldenEyeBreakEvenPriceCents(entry, s) : x1Exit ? this.athenaExitMinimumExecutionPriceCents(entry, s) : pri1Exit ? this.protectedRunnerBreakEvenPriceCents(entry, s) : apexExit ? this.apexProfitGuardExitFloorCents(entry, s) : this.upg3ExitFloorCents(entry, s)) : bid;
     if (profitProtectedExit && !infinityBreakExit && bid < exitFloorCents) {
       if (atomicThunderExit) {
         await this.audit(infinityBreakExit?'infinity_break_exit_window_lost':'atomic_thunder_exit_window_lost', { id:entry.id, ticker:entry.ticker, mode:'SIMULATION', bidCents:bid, profitFloorCents:exitFloorCents, remaining:remainingCount(entry) }, 'warning');
@@ -4713,7 +4780,7 @@ export class ProfitGuard {
           simulatedDepth={observation,expected:exec};
           const net=this.aggregateExecutableNetCents(entry,exec.filled,exec.avgCents,s,exec.consumedLevels);
           if((infinityBreakExit&&(!exec.full||net+1e-9<this.atomicThunderTargetNetCents(entry,s)))
-            ||(x1Exit&&(!exec.full||net< -1e-9)))
+            ||(x1Exit&&!this.athenaExitExecutable(entry,exec,s)))
             return {closed:false,pending:false,remaining:remainingCount(entry),skipped:'r43_sim_exit_economic_window_lost'};
           if(infinityBreakExit)infinityRevalidation={...infinityRevalidation,exec,executableNetCents:net,executableBidCents:exec.avgCents,
             lowestConsumedCents:exec.lowestConsumedCents,expectedExitFeeCents:capitalExitFee(entry,exec.filled,exec.avgCents,exec.consumedLevels),bookMs:at};
@@ -4763,6 +4830,9 @@ export class ProfitGuard {
     const fee = capitalExitFee(entry,executionCount,executionPrice,exec?.consumedLevels)??(infinityBreakExit
       ? infinityBreakExpectedExitFee(entry,executionCount,executionPrice,s)
       : n(s.simFeeCents) * executionCount);
+    // Last SIM boundary uses exactly the fees and quantity to be booked.
+    if(x1Exit&&!this.athenaExitTargetSatisfied(entry,n(entry.pnlCents)+(executionPrice-n(entry.entryPriceCents))*executionCount-allocatedEntryFee(entry,executionCount,s)-fee))
+      return {closed:false,pending:false,remaining:remainingCount(entry),skipped:'athena_x1_minimum_net_not_met'};
     const effectiveDecision=infinityBreakExit?{...decision,
       infinityBreakTargetNetCents:n(infinityRevalidation?.targetNetCents,decision.infinityBreakTargetNetCents),
       infinityBreakExecutableNetCents:n(infinityRevalidation?.executableNetCents,decision.infinityBreakExecutableNetCents),
@@ -5150,7 +5220,7 @@ export class ProfitGuard {
       return { closed: false, pending: true, remaining: remain, skipped: 'no_bid' };
     }
 
-    const exitFloorCents = profitProtectedExit ? (atomicThunderExit ? this.atomicThunderExitFloorCents(entry, s) : goldenEyeExit ? this.goldenEyeBreakEvenPriceCents(entry, s) : x1Exit ? this.athenaExitBreakEvenPriceCents(entry, s) : pri1Exit ? this.protectedRunnerBreakEvenPriceCents(entry, s) : apexExit ? this.apexProfitGuardExitFloorCents(entry, s) : this.upg3ExitFloorCents(entry, s)) : bid;
+    const exitFloorCents = profitProtectedExit ? (atomicThunderExit ? this.atomicThunderExitFloorCents(entry, s) : goldenEyeExit ? this.goldenEyeBreakEvenPriceCents(entry, s) : x1Exit ? this.athenaExitMinimumExecutionPriceCents(entry, s) : pri1Exit ? this.protectedRunnerBreakEvenPriceCents(entry, s) : apexExit ? this.apexProfitGuardExitFloorCents(entry, s) : this.upg3ExitFloorCents(entry, s)) : bid;
     if (profitProtectedExit && !infinityBreakExit && bid < exitFloorCents) {
       if (atomicThunderExit) {
         await this.audit(infinityBreakExit?'infinity_break_exit_window_lost':'atomic_thunder_exit_window_lost', { id:entry.id, ticker:entry.ticker, mode:'LIVE', bidCents:bid, profitFloorCents:exitFloorCents, remaining:remain }, 'warning');
@@ -5242,6 +5312,8 @@ export class ProfitGuard {
       return { closed: false, pending: true, remaining: remain, skipped: 'no_executable_bid' };
     }
 
+    if(x1Exit&&!this.athenaExitExecutable(entry,exec,s))
+      return {closed:false,pending:false,remaining:remain,skipped:'athena_x1_minimum_net_not_met'};
     const client = this.kalshi.buildClientOrderId(this.getSettings().ownerId, entry.id, 'exit');
     // Persist the exact mutation receipt BEFORE sending. If the process dies
     // after the broker accepts the order, restart reconciliation has the one
@@ -5360,12 +5432,14 @@ export class ProfitGuard {
       }else if(profitProtectedExit){
         const currentFloor=atomicThunderExit?this.atomicThunderExitFloorCents(submitted,currentSettings)
           :goldenEyeExit?this.goldenEyeBreakEvenPriceCents(submitted,currentSettings)
-            :x1Exit?this.athenaExitBreakEvenPriceCents(submitted,currentSettings)
+            :x1Exit?this.athenaExitMinimumExecutionPriceCents(submitted,currentSettings)
               :pri1Exit?this.protectedRunnerBreakEvenPriceCents(submitted,currentSettings)
                 :apexExit?this.apexProfitGuardExitFloorCents(submitted,currentSettings)
                   :this.upg3ExitFloorCents(submitted,currentSettings);
         if(orderLimitCents+1e-9<currentFloor)
           return {ok:false,reason:'exit_dispatch_profit_floor_changed'};
+        if(x1Exit&&!this.athenaExitExecutable(submitted,currentExec,currentSettings))
+          return {ok:false,reason:'exit_dispatch_athena_x1_minimum_net_not_met'};
       }
       return {ok:true};
     };
@@ -5583,7 +5657,7 @@ export class ProfitGuard {
     // authority; the X1 commitment remains persisted and resumes on recovery.
     if (entry.status === 'exit_pending' && entry.closeReason === 'athena_x1_exit' && !entry.exitClientOrderId && !finalMarket(q)) {
       await this.market.ensureFreshBook(entry.ticker, 5000).catch(() => null);
-      const x1Floor = this.athenaExitBreakEvenPriceCents(entry, s);
+      const x1Floor = this.athenaExitMinimumExecutionPriceCents(entry, s);
       const x1Q = this.market.getQuote(entry.ticker) || q;
       const x1Bid = n(x1Q?.yesBid);
       const x1Book = this.market.getBook?.(entry.ticker);
@@ -5591,7 +5665,7 @@ export class ProfitGuard {
       const x1Exec = x1BookFresh && x1Bid >= x1Floor
         ? this.market.executableBid(entry.ticker, remainingCount(entry), x1Floor)
         : null;
-      if (!x1Exec?.full) {
+      if (!this.athenaExitExecutable(entry,x1Exec,s)) {
         if(!await this.releaseProfitExitCommitment(entry))return{closed:false,pending:true,ambiguous:true,skipped:'profit_release_receipt_concurrent_change'};
         entry.status = 'open';
         entry.closeReason = null;
@@ -5884,9 +5958,9 @@ export class ProfitGuard {
           await this.audit('athena_x1_exit_suspended_to_stop_guard', {
             id:entry.id,ticker:entry.ticker,concept:entry.conceptName,
             bidCents:n(x1Quote?.yesBid),breakEvenPriceCents:n(x1.breakEvenPriceCents),
-            remaining:remainingCount(entry),reason:'committed_profit_exit_not_executable_non_negative',
+            remaining:remainingCount(entry),reason:'committed_profit_exit_below_frozen_minimum_or_depth',
           }, 'warning');
-          return { protected:true, action:'athena_x1_wait', pending:false, skipped:'waiting_for_non_negative_full_depth' };
+          return { protected:true, action:'athena_x1_wait', pending:false, skipped:'waiting_for_frozen_minimum_full_depth' };
         }
         return entry.mode === 'LIVE' ? this.liveExit(entry, xd) : this.simulationExit(entry, xd, x1Quote);
       }
@@ -5949,7 +6023,7 @@ export class ProfitGuard {
         };
         this.setState(entry, pd);
         if (!pri.executable) {
-          return { protected:true, action:'protected_runner_wait', pending:false, skipped:'waiting_for_non_negative_full_depth' };
+          return { protected:true, action:'protected_runner_wait', pending:false, skipped:'waiting_for_frozen_minimum_full_depth' };
         }
         return entry.mode === 'LIVE' ? this.liveExit(entry, pd) : this.simulationExit(entry, pd, priQuote);
       }

@@ -1174,6 +1174,34 @@ $('modeBtn').onclick=async()=>{
     if(attempted){syncOperatorUpdates(STATE);if(!acknowledged)void load();}
   }
 };
+// This button is intentionally independent of STATE and render(). A timed-out
+// financial snapshot must not prevent an explicit, scope-verified SIM restart.
+$('simulationResumeBtn').onclick=async()=>{
+  const button=$('simulationResumeBtn');if(button.disabled||modeChangePending)return;
+  button.disabled=true;setText('simulationControlStatus','Verifying current SIM epoch...');
+  try{
+    const r=await operatorFetch('/api/simulation-control',{signal:AbortSignal.timeout(10000)});
+    const current=await r.json();if(!r.ok)throw new Error(current.error||'SIM control unavailable');
+    if(!current.ready||current.mode!=='SIMULATION'||current.liveArmed)throw new Error('SIM control not ready; no start sent');
+    if(current.pending){
+      if(current.resetInFlight)throw new Error('Reset still running; no start sent');
+      const recovery=await operatorFetch('/api/simulation-control',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action:'reconcile',expected:current}),signal:AbortSignal.timeout(60000)});
+      const resolved=await recovery.json();if(!recovery.ok||resolved.pending||resolved.mode!=='SIMULATION'||resolved.liveArmed)throw new Error(resolved.error||'Reset outcome not reconciled');
+      setText('simulationControlStatus','Reset outcome reconciled. Verify / Start SIM again to explicitly resume the verified epoch.');
+      return;
+    }
+    if(current.engineActive){setText('simulationControlStatus','Engine already active — '+String(current.referenceGate?.reason||'reference status pending'));return;}
+    if(!confirm('Start the verified SIMULATION epoch for '+current.systemName+'? No LIVE orders will be armed.')){setText('simulationControlStatus','Start cancelled.');return;}
+    const response=await operatorFetch('/api/simulation-control',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action:'start',expected:current}),signal:AbortSignal.timeout(60000)});
+    const ack=await response.json();
+    if(!response.ok||ack.mode!=='SIMULATION'||ack.liveArmed||!ack.engineActive||ack.pending||['bootId','systemName','ownerId','resetTimestampMs','safetyRevision'].some(k=>ack[k]!==current[k]))throw new Error(ack.error||'SIM start not verified');
+    setText('simulationControlStatus','SIM started — '+String(ack.referenceGate?.reason||'reference status pending'));
+    setText('engineStatus','SIM engine start verified; dashboard refresh pending');
+    invalidateStateReads();if(operatorEventStream){operatorEventStream.close();operatorEventStream=null;}
+    void load().catch(()=>{});
+  }catch(error){setText('simulationControlStatus','SIM status unverified: '+String(error.message||error));}
+  finally{button.disabled=false;}
+};
 $('engineBtn').onclick=async()=>{try{await post('/api/engine',{active:!STATE.settings.engineActive});await load();}catch(e){msg(e.message,true);}};
 // Same backend authorization route and phrase as SIMULATION -> LIVE. Only
 // exposes the already-supported LIVE/disarmed -> LIVE/armed operator operation;

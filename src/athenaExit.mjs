@@ -20,6 +20,19 @@ export function frozenAthenaX1MinimumProfitNetPerOriginal(entry){
   return Math.max(0.01,n(ATHENA_EXIT_INTELLIGENCE.minimumPeakNetPerOriginalContractCents,2));
 }
 
+// A10: same frozen aggregate target at the evaluator, SELL and native SIM
+// journal boundary. Previously only the decision used this covenant.
+export function athenaX1RequiredAggregateNetCents(entry){
+  const perOriginal=frozenAthenaX1MinimumProfitNetPerOriginal(entry);
+  if(perOriginal===null)return 0;
+  const original=Number(entry?.count),remain=Number(entry?.remainingCount??entry?.count);
+  return Number.isFinite(original)&&original>0&&Number.isFinite(remain)&&remain>=0&&original+1e-9>=remain
+    ?perOriginal*original:Infinity;
+}
+export function athenaX1MeetsAggregateNet(entry,net){
+  return net!=null&&Number.isFinite(Number(net))&&Number(net)+1e-9>=athenaX1RequiredAggregateNetCents(entry);
+}
+
 export function resolveAthenaX1MinimumProfitNetPerOriginal(context={}){
   const raw=Number(context?.minimumProfitNetPerOriginalContractCents);
   if(Number.isFinite(raw)&&raw>0)return Math.max(0.01,Math.min(99,raw));

@@ -1,3 +1,4 @@
+import {athenaX1MeetsAggregateNet} from './athenaExit.mjs';
 import {modeledExitProofRequired,recordModeledExitProof} from './r50ModeledExitProof.mjs';
 import {verifySettlementOwnerMembership} from './settlementOwnership.mjs';
 import {ci1EpochSql,scopedCi1EntryConsumes} from './r50ExecutionContract.mjs';
@@ -5370,6 +5371,8 @@ export class Database {
         ||!exact(patch.exitFeeCents??current.exitFeeCents,fees)||!exact(patch.pnlCents??current.pnlCents,pnl)
         ||(filled>0&&!exact(patch.exitPriceCents??current.exitPriceCents,notional/filled))
         ||patch.status!==(remaining<=1e-9?'closed':'exit_pending'))throw Error('r43_sim_exit_economics_invalid');
+      if(depth&&patch.closeReason==='athena_x1_exit'&&(remaining>1e-9||!athenaX1MeetsAggregateNet(current,pnl)))
+        throw Error('athena_x1_native_minimum_net_not_met');
       if(modeledExitProofRequired(current)){
         // Provenance is derived from the same locked native economics. A
         // diagnostic failure cannot strand an already valid financial exit.

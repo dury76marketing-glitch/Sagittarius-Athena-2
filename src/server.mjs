@@ -913,6 +913,16 @@ const marksTimer=setInterval(pushMarks,500);
       if(origin){try{unsafe=unsafe||new URL(origin).host!==req.headers.host;}catch{unsafe=true;}}
       if(unsafe)return json(res,403,{error:'cross_origin_operator_write_rejected'});
     }
+    // The verified SIM control must remain reachable even if the full
+    // dashboard health/financial projection cannot be collected.
+    if(u.pathname==='/api/simulation-control'&&!engine)return json(res,503,{error:'engine_booting'});
+    if(u.pathname==='/api/simulation-control'&&req.method==='GET')return json(res,200,engine.simulationControlView());
+    if(u.pathname==='/api/simulation-control'&&req.method==='POST'){
+      const b=await body(req);
+      if(!['start','reconcile'].includes(b?.action))return json(res,400,{error:'invalid_simulation_control_action'});
+      try{return json(res,200,await (b.action==='start'?engine.resumeSimulation(b.expected):engine.reconcileSimulationControl(b.expected)));}
+      catch(error){return json(res,409,{error:String(error?.message||error),control:engine.simulationControlView()});}
+    }
     engine?.recomputeHealth?.();
     // Railway uses /health strictly as container liveness. Trading readiness is
     // intentionally separate so a slow Kalshi websocket or database retry can

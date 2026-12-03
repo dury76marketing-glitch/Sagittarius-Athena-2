@@ -5458,7 +5458,7 @@ export class SagittariusEngine {
     const engineActive = this.settings?.engineActive === true;
     const mode = String(this.settings?.mode || 'SIMULATION').toUpperCase();
     if (!engineActive) return { version:'EMI1', allowed:false, reason:'engine_disabled', engineActive, mode, liveReady:false };
-    if (mode === 'SIMULATION' && this.simulationMutationGate?.blocked) return { version:'EMI1', allowed:false, reason:'simulation_reset_in_progress', engineActive, mode, liveReady:false };
+    if (mode === 'SIMULATION' && (this.simulationMutationGate?.blocked||this.simulationResetPending||this.simulationResetPromise)) return { version:'EMI1', allowed:false, reason:'simulation_reset_in_progress', engineActive, mode, liveReady:false };
     if (mode === 'SIMULATION') return { version:'EMI1', allowed:true, reason:'simulation', engineActive, mode, liveReady:false };
     if (mode !== 'LIVE') return { version:'EMI1', allowed:false, reason:'invalid_mode', engineActive, mode, liveReady:false };
     if (!env.allowLiveTrading) return { version:'EMI1', allowed:false, reason:'live_trading_disabled', engineActive, mode, liveReady:false };
@@ -5470,7 +5470,7 @@ export class SagittariusEngine {
 
   referenceSignalGate() {
     const engineActive = this.settings?.engineActive === true;
-    const resetBlocked=this.settings?.mode==='SIMULATION'&&this.simulationMutationGate?.blocked===true;
+    const resetBlocked=this.settings?.mode==='SIMULATION'&&Boolean(this.simulationMutationGate?.blocked||this.simulationResetPending||this.simulationResetPromise);
     const overloaded=this.operational?.entryReasons({...this.settings,mode:'SIMULATION'},this.operationalQueues()).length>0||this.shuttingDown===true;
     return { version:'EMI1', allowed:engineActive&&!resetBlocked&&!overloaded, reason:!engineActive?'engine_disabled':resetBlocked?'simulation_reset_in_progress':overloaded?'operational_backpressure':'engine_active' };
   }
@@ -6096,13 +6096,49 @@ export class SagittariusEngine {
     return reason;
   }
 
-  async setEngine(active) {
+  simulationControlView() {
+    const s=this.settings||{};
+    const pending=Boolean(this.simulationResetPromise||this.simulationResetPending||this.simulationMutationGate?.blocked);
+    return {release:RELEASE,bootId:this.runtimeBootId,systemName:s.systemName,ownerId:s.ownerId,mode:s.mode,
+      resetTimestampMs:Number(s.resetTimestampMs||0),safetyRevision:Number(this.runtimeSettingsSafetyRevision||0),
+      engineActive:s.engineActive===true,liveArmed:s.liveArmed===true,pending,resetInFlight:Boolean(this.simulationResetPromise||this.simulationMutationGate?.blocked),
+      ready:this.running===true&&this.shuttingDown!==true&&Boolean(this.runtimeBootId&&s.systemName&&s.ownerId),
+      referenceGate:this.referenceSignalGate(),scanRequested:this.scanRequested===true,
+      settingsVerifiedAtMs:Number(this.settingsPersistence?.lastVerifiedAtMs||0)};
+  }
+
+  assertSimulationControl(expected,{allowPending=false}={}) {
+    const current=this.simulationControlView();
+    if(!current.ready||current.mode!=='SIMULATION'||current.liveArmed||(!allowPending&&current.pending))throw new Error('simulation_control_not_ready');
+    if(!expected||['bootId','systemName','ownerId','mode','resetTimestampMs','safetyRevision'].some(k=>expected[k]!==current[k]))throw new Error('simulation_control_scope_changed');
+    return current;
+  }
+
+  // Dedicated SIM start; no financial snapshot and no LIVE authority. A
+  // queued control rechecks scope *after* pending-reset reconciliation.
+  async reconcileSimulationControl(expected) {
+    this.assertSimulationControl(expected,{allowPending:true});
+    if(this.simulationResetPromise||this.simulationMutationGate?.blocked)throw new Error('simulation_reset_still_running');
+    // The existing serialized mutation lane resolves the original durable
+    // reset receipt, or refuses if PostgreSQL cannot prove its outcome.
+    await this.queueRuntimeSettingsMutation(async()=>{});
+    return this.simulationControlView();
+  }
+
+  async resumeSimulation(expected) {
+    this.assertSimulationControl(expected);
+    await this.setEngine(true,{expectedSimulationControl:expected});
+    return this.simulationControlView();
+  }
+
+  async setEngine(active,{expectedSimulationControl=null}={}) {
     if(typeof active!=='boolean')throw new Error('invalid_engine_active_request');
     const on=active;
     const safetyRevision=on?(this.runtimeSettingsSafetyRevision||0)
       :this.raiseRuntimeSafetyFence({engineActive:false,liveArmed:false},'engine_stopped');
     return this.queueRuntimeSettingsMutation(async()=>{
       if(on&&safetyRevision!==(this.runtimeSettingsSafetyRevision||0))throw new Error('engine_start_superseded_by_safety_control');
+      if(on&&expectedSimulationControl)this.assertSimulationControl(expectedSimulationControl);
       const committed=await this.persistRuntimeSettings({...this.settings,engineActive:on,liveArmed:on&&this.settings.liveArmed===true},
         {safetyRevision,changedKeys:['engineActive','liveArmed']});
       if(on&&committed.superseded)throw new Error('engine_start_superseded_by_safety_control');
@@ -7604,17 +7640,10 @@ export class SagittariusEngine {
       if(!marks.has(ticker)){const q=this.market?.getQuote?.(ticker)||this.market?.quotes?.get?.(ticker)||null;marks.set(ticker,q?{...q}:null);}
       return marks.get(ticker);
     };
-    if(typeof this.db?.executionPerformanceSnapshot==='function'){
-      snapshot=await this.db.executionPerformanceSnapshot(settings.systemName,{
-        ownerId:settings.ownerId,mode:settings.mode,resetTimestampMs:settings.resetTimestampMs,reportingStartMs,
-        limit:dashboard?OPERATOR_PLANE_ISOLATION.maximumClosedRows:150,simFeeCents:settings.simFeeCents});
-      openRows=snapshot.openRows;closedRows=snapshot.closedRows;greatHornClosedRows=snapshot.greatHornClosedRows||[];crystalWallClosedRows=snapshot.crystalWallClosedRows||[];megawaveClosedRows=snapshot.megawaveClosedRows||[];legacyClosedRows=snapshot.legacyClosedRows||[];now=Date.now();
-      report=statisticsFromSnapshot(snapshot,settings,{getQuote,now});
-      account=snapshot.account;
-      // A8: this bounded display read is independent of historical research
-      // shedding. One actual query, no extra pool, no waiting for Cosmos in
-      // the financial state response. Failures expose pending/stale evidence.
-      if(dashboard&&!this.simulationResetPromise&&!this.simulationResetPending&&!this.simulationMutationGate?.blocked&&cosmoBookKey(settings)===cosmoBookKey(this.settings)&&typeof this.db.conceptStatsAggregate==='function'){
+    // A10: this bounded display read is independent of historical research
+    // shedding. One actual query, no extra pool, no waiting for Cosmos in
+    // the financial state response. Failures expose pending/stale evidence.
+    if(typeof this.db?.executionPerformanceSnapshot==='function'&&dashboard&&!this.simulationResetPromise&&!this.simulationResetPending&&!this.simulationMutationGate?.blocked&&cosmoBookKey(settings)===cosmoBookKey(this.settings)&&typeof this.db.conceptStatsAggregate==='function'){
         const key=cosmoBookKey(settings);
         this.cosmoAggregateRead??=new CosmoAggregateRead();
         conceptAggregateReport=this.cosmoAggregateRead.poll({key,
@@ -7622,7 +7651,14 @@ export class SagittariusEngine {
           isCurrent:()=>cosmoBookKey(this.settings)===key&&!this.shuttingDown,
           read:()=>this.db.conceptStatsAggregate(settings.systemName,{ownerId:settings.ownerId,resetTimestampMs:settings.resetTimestampMs,mode:settings.mode})});
         conceptAggregate=conceptAggregateReport.aggregate;
-      }
+    }
+    if(typeof this.db?.executionPerformanceSnapshot==='function'){
+      snapshot=await this.db.executionPerformanceSnapshot(settings.systemName,{
+        ownerId:settings.ownerId,mode:settings.mode,resetTimestampMs:settings.resetTimestampMs,reportingStartMs,
+        limit:dashboard?OPERATOR_PLANE_ISOLATION.maximumClosedRows:150,simFeeCents:settings.simFeeCents});
+      openRows=snapshot.openRows;closedRows=snapshot.closedRows;greatHornClosedRows=snapshot.greatHornClosedRows||[];crystalWallClosedRows=snapshot.crystalWallClosedRows||[];megawaveClosedRows=snapshot.megawaveClosedRows||[];legacyClosedRows=snapshot.legacyClosedRows||[];now=Date.now();
+      report=statisticsFromSnapshot(snapshot,settings,{getQuote,now});
+      account=snapshot.account;
       rows=fullHistory?(typeof this.db.tradingLogRows==='function'
         ?await this.db.tradingLogRows(settings.systemName,{limit:5000})
         :await this.db.entries(settings.systemName,{limit:5000})):[...openRows,...closedRows,...greatHornClosedRows,...crystalWallClosedRows,...megawaveClosedRows,...legacyClosedRows];
