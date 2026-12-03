@@ -1,4 +1,8 @@
 let STATE=null;
+// The Cosmos report has its own server-scoped read and lifetime. Financial
+// state and SSE may be unavailable without suppressing the Cosmos metrics.
+let COSMO_STATUS=null,cosmoReadBusy=false,cosmoReadGeneration=0,cosmoReceivedAtMs=0;
+let simControlBusy=false,cosmoReadError=null;
 let COSMO_FILTER='ALL';
 let CONTROL_FINGERPRINT='';
 let ATTACK_CONTROL_FINGERPRINT='';
@@ -490,7 +494,58 @@ function renderAttackMetrics(s){
   for(const key of ATTACK_METRIC_KEYS){const cell=row.querySelector(`[data-attack-metric="${key}"]`);if(cell)cell.textContent=String(m[key]);}
  }
 }
+function cosmoScopeMatch(a,b){
+  return !!a&&!!b&&['systemName','ownerId','mode'].every(k=>a[k]!=null&&String(a[k])===String(b[k]))&&Number(a.resetTimestampMs||0)===Number(b.resetTimestampMs||0);
+}
+function cosmoDisplayState(s){
+  const sample=COSMO_STATUS,fresh=sample&&Date.now()-cosmoReceivedAtMs<=16000&&!cosmoReadError;
+  if(fresh){
+    const same=cosmoScopeMatch(sample.settings,s?.settings);
+    return {...(same?s:{}),...sample,settings:{...(same?s.settings:{}),...sample.settings},gemini:same?s.gemini:null};
+  }
+  // Never let a delayed full snapshot overwrite the independent lane or
+  // paint zero for an unknown new epoch. Preserve Gemini's separate report.
+  return {...(s||{}),conceptStats:[],conceptAggregateComplete:false,conceptAggregateHasValue:false,
+    conceptAggregateReport:{status:'PENDING',reason:cosmoReadError||'INDEPENDENT_REFRESH_PENDING'},
+    entryPathConfiguration:{},riskControls:{simulationResetInProgress:!!s?.riskControls?.simulationResetInProgress}};
+}
+function simProgressText(control){
+  if(!control||control.mode!=='SIMULATION')return 'SIM controls unavailable in LIVE';
+  if(control.pending)return 'Reset pending — verify/reconcile before start';
+  if(!control.engineActive)return 'SIM stopped'+(control.database?.interrupted?' — database recovery pending':'');
+  if(control.database?.interrupted)return 'SIM enabled — database recovery '+(control.database.probeInFlight?'in progress':'pending');
+  const p=control.progress||{},stage=p.stages?.reference_evaluated;
+  const states={BLOCKED:'Entry/reference gate blocked: '+(p.gateReason||control.referenceGate?.reason||'unknown'),SCAN_REQUESTED:'Scan requested; waiting for scanner',SCANNING:'Scanner running; awaiting reference evaluation',SCAN_FAILED:'Scan failed; see diagnostic',REFERENCE_STALE:'Last reference evaluation stale',AWAITING_SCAN:'Engine enabled; awaiting fresh scan',REFERENCE_EVALUATED:'Reference evaluation completed'+(stage?' — '+stage.marketCount+' markets, '+stage.created+' created in scan':'')};
+  return states[p.state]||'Engine enabled; progression unverified';
+}
+function invalidateCosmoStatus(){
+  cosmoReadGeneration++;COSMO_STATUS=null;cosmoReceivedAtMs=0;cosmoReadError=null;
+  renderCosmoReportStatus(STATE);updateCosmoMetrics(STATE);
+}
+async function refreshCosmoStatus(){
+  if(cosmoReadBusy||modeChangePending||simControlBusy)return;
+  const generation=cosmoReadGeneration;cosmoReadBusy=true;
+  try{
+    const response=await operatorFetch('/api/cosmo-status',{cache:'no-store',signal:AbortSignal.timeout(6000)});
+    const sample=await response.json();
+    if(generation!==cosmoReadGeneration||modeChangePending||simControlBusy)return;
+    if(!response.ok||sample.version!=='A11-COSMO-STATUS-V1'||!sample.control?.bootId||!cosmoScopeMatch(sample.settings,sample.control)||!Array.isArray(sample.conceptStats))throw new Error('COSMO_STATUS_UNAVAILABLE');
+    const previous=COSMO_STATUS;
+    COSMO_STATUS=sample;cosmoReceivedAtMs=Date.now();cosmoReadError=null;
+    setText('simulationControlStatus',simProgressText(sample.control));
+    // Keep unsaved settings drafts and focused inputs. Only recreate a row
+    // when it is absent or the independently verified card settings changed.
+    const display=cosmoDisplayState(STATE),editing=!!document.activeElement?.matches('[data-setting-key],[data-r17-field]');
+    if(!editing&&(!previous||JSON.stringify(previous.settings)!==JSON.stringify(sample.settings)||!$('cosmoBody')?.firstElementChild))renderCosmos(display);
+    renderCosmoReportStatus(display);updateCosmoMetrics(display);
+  }catch(error){
+    if(generation!==cosmoReadGeneration)return;
+    cosmoReadError='INDEPENDENT_READ_UNAVAILABLE';COSMO_STATUS=null;
+    renderCosmoReportStatus(STATE);updateCosmoMetrics(STATE);
+  }finally{cosmoReadBusy=false;}
+}
 function renderCosmoReportStatus(s){
+  s=cosmoDisplayState(s);
   const r=s?.conceptAggregateReport,gate=s?.entryPathConfiguration;
   if(s?.riskControls?.simulationResetInProgress){setText('cosmoReportStatus','Reset outcome pending — current-epoch statistics not verified.');return;}
   const active=gate?.referenceSignalEvaluationActive;
@@ -509,11 +564,12 @@ function cosmoMetricCells(s,c){
   const pnl=gemini?(st.pnlCents??0):st.pnlCents;
   return [{value:gemini?(st.total??0):(st.feederSignals??st.total??0)},{value:gemini?(st.open||0):(st.shadowOpen??st.open??0)},{value:pc(st.avgEntryCents)},{value:pc(st.avgCurrentCents)},{value:gemini?'-':(st.fedHunters??0)},{value:money(pnl),className:pnlClass(pnl)}];
 }
-function renderCosmos(s){const b=$('cosmoBody');if(!b)return;b.innerHTML=COSMOS.map((c,i)=>{const enabled=s.settings?.[c.key]===true;return `<tr data-cosmo-row="${i}" class="${enabled?'':'model-disabled'}"><td>${i+1}</td><td class="concept-cell"><div class="concept-name">${esc(c.name)}</div><div class="concept-desc">${esc(c.desc||'Reference intelligence for Atomic Thunder Bolt and Athena.')}</div>${cosmoControlsHtml(s,c)}</td><td><button class="model-toggle ${enabled?'enabled':'disabled'}" data-model-key="${esc(c.key)}" data-model-name="${esc(c.name)}" data-enabled="${enabled}">${enabled?'ON':'OFF'}</button></td>${cosmoMetricCells(s,c).map((cell,j)=>`<td data-cosmo-metric="${j}" class="${esc(cell.className||'')}">${esc(cell.value)}</td>`).join('')}</tr>`;}).join('');}
+function renderCosmos(s){s=cosmoDisplayState(s);const b=$('cosmoBody');if(!b)return;b.innerHTML=COSMOS.map((c,i)=>{const enabled=s.settings?.[c.key]===true;return `<tr data-cosmo-row="${i}" class="${enabled?'':'model-disabled'}"><td>${i+1}</td><td class="concept-cell"><div class="concept-name">${esc(c.name)}</div><div class="concept-desc">${esc(c.desc||'Reference intelligence for Atomic Thunder Bolt and Athena.')}</div>${cosmoControlsHtml(s,c)}</td><td><button class="model-toggle ${enabled?'enabled':'disabled'}" data-model-key="${esc(c.key)}" data-model-name="${esc(c.name)}" data-enabled="${enabled}">${enabled?'ON':'OFF'}</button></td>${(c.legacy==='Gemini'&&!s.gemini?Array.from({length:6},()=>({value:'Pending',className:'muted'})):cosmoMetricCells(s,c)).map((cell,j)=>`<td data-cosmo-metric="${j}" class="${esc(cell.className||'')}">${esc(cell.value)}</td>`).join('')}</tr>`;}).join('');}
 function updateCosmoMetrics(s){
+  s=cosmoDisplayState(s);
   for(const row of document.querySelectorAll('#cosmoBody tr[data-cosmo-row]')){
     const c=COSMOS[Number(row.dataset.cosmoRow)];if(!c)continue;
-    const values=cosmoMetricCells(s,c);
+    const values=c.legacy==='Gemini'&&!s.gemini?Array.from({length:6},()=>({value:'Pending',className:'muted'})):cosmoMetricCells(s,c);
     for(const cell of row.querySelectorAll('[data-cosmo-metric]')){const v=values[Number(cell.dataset.cosmoMetric)];if(v){cell.textContent=String(v.value);cell.className=v.className||'';}}
   }
 }
@@ -954,6 +1010,9 @@ function render(s){
       ||!['LIVE','SIMULATION'].includes(s.settings.mode)
       ||typeof s.settings.liveArmed!=='boolean')
       throw new Error('operator_state_invalid_structure');
+    if(COSMO_STATUS&&!cosmoScopeMatch(COSMO_STATUS.settings,s.settings)){
+      COSMO_STATUS=null;cosmoReceivedAtMs=0;cosmoReadGeneration++;
+    }
     STATE=s;
     financialSnapshotUnavailable=false;operatorStreamDisconnected=false;
     renderSystem(s);renderTradingLiveness(s);renderLiveAuthorization(s);renderCosmoReportStatus(s);renderBolt(s);renderAthena(s);renderInfinity(s);renderAurora(s);renderTrades(s);
@@ -994,6 +1053,7 @@ function render(s){
 }
 function invalidateStateReads(){
   stateReadEpoch++;stateReadSequence++;pendingRenderState=null;
+  invalidateCosmoStatus();
   capitalLiveMarks.clear();capitalLastMarksAtMs=0;
 }
 function scheduleRender(s,epoch=stateReadEpoch){
@@ -1030,12 +1090,12 @@ function renderOperatorStateUnavailable(info={}){
   const stage=['financial_performance','shadow_projection','legacy_exposure','optional_telemetry','final_projection','idle'].includes(info.stage)
     ?info.stage:'unknown';
   const reason=info.error==='operator_state_timeout'
-    ?'Verified engine is running, but the operator-state collection timed out.'
-    :'Verified engine is running, but the operator-state collection is unavailable.';
+    ?'Engine process is reachable, but the operator-state collection timed out.'
+    :'Engine process is reachable, but the operator-state collection is unavailable.';
   const message=reason+' Stage: '+stage+'. Retrying; no financial snapshot or LIVE authorization is assumed.';
   setText('systemStatus','STATE DELAYED');
   if($('systemStatus'))$('systemStatus').className='pill amber';
-  setText('engineStatus','Engine running / state delayed');
+  setText('engineStatus','Engine state unverified / financial state delayed');
   if($('engineStatus'))$('engineStatus').className='pill amber';
   setText('modeNote',message);
   markFinancialSnapshotUnavailable(message);
@@ -1174,35 +1234,60 @@ $('modeBtn').onclick=async()=>{
     if(attempted){syncOperatorUpdates(STATE);if(!acknowledged)void load();}
   }
 };
-// This button is intentionally independent of STATE and render(). A timed-out
-// financial snapshot must not prevent an explicit, scope-verified SIM restart.
-$('simulationResumeBtn').onclick=async()=>{
-  const button=$('simulationResumeBtn');if(button.disabled||modeChangePending)return;
-  button.disabled=true;setText('simulationControlStatus','Verifying current SIM epoch...');
+// A11: all four SIM commands are independent of financial state. Every
+// mutation uses a freshly read, server-owned scope/revision. No LIVE arm path.
+async function simulationCommand(action){
+  if(simControlBusy||modeChangePending)return;
+  simControlBusy=true;modeChangePending=true;
+  const buttons=['simulationResumeBtn','simulationStopBtn','simulationResetBtn','simulationScanBtn'];
+  for(const id of buttons)if($(id))$(id).disabled=true;
+  let attempted=false;
   try{
-    const r=await operatorFetch('/api/simulation-control',{signal:AbortSignal.timeout(10000)});
-    const current=await r.json();if(!r.ok)throw new Error(current.error||'SIM control unavailable');
-    if(!current.ready||current.mode!=='SIMULATION'||current.liveArmed)throw new Error('SIM control not ready; no start sent');
-    if(current.pending){
-      if(current.resetInFlight)throw new Error('Reset still running; no start sent');
-      const recovery=await operatorFetch('/api/simulation-control',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action:'reconcile',expected:current}),signal:AbortSignal.timeout(60000)});
-      const resolved=await recovery.json();if(!recovery.ok||resolved.pending||resolved.mode!=='SIMULATION'||resolved.liveArmed)throw new Error(resolved.error||'Reset outcome not reconciled');
-      setText('simulationControlStatus','Reset outcome reconciled. Verify / Start SIM again to explicitly resume the verified epoch.');
-      return;
+    const r=await operatorFetch('/api/simulation-control',{cache:'no-store',signal:AbortSignal.timeout(10000)}),current=await r.json();
+    if(!r.ok||!current.ready||current.mode!=='SIMULATION'||current.liveArmed)throw new Error('SIM control not ready; no command sent');
+    if(action==='toggle')action=current.engineActive?'stop':'start';
+    if(current.pending&&action!=='stop'){
+      if(current.resetInFlight)throw new Error('Reset still running; no command sent');
+      action='reconcile';
     }
-    if(current.engineActive){setText('simulationControlStatus','Engine already active — '+String(current.referenceGate?.reason||'reference status pending'));return;}
-    if(!confirm('Start the verified SIMULATION epoch for '+current.systemName+'? No LIVE orders will be armed.')){setText('simulationControlStatus','Start cancelled.');return;}
-    const response=await operatorFetch('/api/simulation-control',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action:'start',expected:current}),signal:AbortSignal.timeout(60000)});
-    const ack=await response.json();
-    if(!response.ok||ack.mode!=='SIMULATION'||ack.liveArmed||!ack.engineActive||ack.pending||['bootId','systemName','ownerId','resetTimestampMs','safetyRevision'].some(k=>ack[k]!==current[k]))throw new Error(ack.error||'SIM start not verified');
-    setText('simulationControlStatus','SIM started — '+String(ack.referenceGate?.reason||'reference status pending'));
-    setText('engineStatus','SIM engine start verified; dashboard refresh pending');
-    invalidateStateReads();if(operatorEventStream){operatorEventStream.close();operatorEventStream=null;}
-    void load().catch(()=>{});
-  }catch(error){setText('simulationControlStatus','SIM status unverified: '+String(error.message||error));}
-  finally{button.disabled=false;}
+    if(action==='reset'&&!confirm('Archive this SIMULATION epoch, preserve learning and stop new entries?'))return;
+    if(action==='start'&&!current.engineActive&&!confirm('Start the verified SIMULATION epoch for '+current.systemName+'? No LIVE orders will be armed.'))return;
+    if(action!=='scan'){
+      modeChangePending=true;invalidateStateReads();
+      if(operatorEventStream){operatorEventStream.close();operatorEventStream=null;}
+    }
+    attempted=true;
+    const response=await operatorFetch('/api/simulation-control',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action,expected:current}),signal:AbortSignal.timeout(60000)});
+    const result=await response.json(),ack=result.control||result;
+    if(!response.ok||ack.mode!=='SIMULATION'||ack.liveArmed||['bootId','systemName','ownerId'].some(k=>ack[k]!==current[k]))throw new Error(result.error||'SIM control not verified');
+    if(action==='reset'){
+      const receipt=result.receipt;
+      if(!receipt||receipt.mode!=='SIMULATION'||receipt.ownerId!==current.ownerId||receipt.systemName!==current.systemName||Number(receipt.fromEpoch)!==current.resetTimestampMs||Number(receipt.toEpoch)!==ack.resetTimestampMs||ack.resetTimestampMs<=current.resetTimestampMs||ack.pending||ack.engineActive)throw new Error('Reset receipt unverified; reconcile before retrying');
+      if(STATE&&cosmoScopeMatch(STATE.settings,current))STATE={...STATE,settings:{...STATE.settings,resetTimestampMs:ack.resetTimestampMs,engineActive:false,liveArmed:false},conceptAggregateComplete:false,conceptAggregateHasValue:false,conceptAggregateReport:null};
+      markFinancialSnapshotUnavailable('Reset committed; fresh financial snapshot required.');
+    }else if(action==='start'&&(!ack.engineActive||ack.pending||ack.resetTimestampMs!==current.resetTimestampMs||ack.safetyRevision!==current.safetyRevision))throw new Error('SIM start not verified');
+    else if(action==='stop'&&ack.engineActive)throw new Error('SIM stop not verified');
+    else if(action==='reconcile'&&ack.pending)throw new Error('Reset outcome not reconciled');
+    setText('simulationControlStatus',action==='reset'?'Reset committed — explicitly start SIM':action==='reconcile'?'Reset outcome reconciled — explicitly start SIM':simProgressText(ack));
+    if(action!=='scan')setText('engineStatus',ack.engineActive?'Engine enabled — scan verification pending':'Engine stopped');
+  }catch(error){setText('simulationControlStatus','SIM command unverified: '+String(error.message||error));}
+  finally{
+    modeChangePending=false;simControlBusy=false;
+    for(const id of buttons)if($(id))$(id).disabled=false;
+    void refreshCosmoStatus();
+    if(attempted&&action!=='scan'){CONTROL_FINGERPRINT=null;ATTACK_CONTROL_FINGERPRINT=null;void load().catch(()=>{});}
+  }
+}
+$('simulationResumeBtn').onclick=()=>simulationCommand('start');
+$('simulationStopBtn').onclick=()=>simulationCommand('stop');
+$('simulationResetBtn').onclick=()=>simulationCommand('reset');
+$('simulationScanBtn').onclick=()=>simulationCommand('scan');
+$('engineBtn').onclick=async()=>{
+  if(STATE?.settings?.mode==='SIMULATION'||COSMO_STATUS?.control?.mode==='SIMULATION')return simulationCommand('toggle');
+  // Preserve the existing LIVE control path; it requires verified full state.
+  if(!STATE||liveAuthorizationUnverified)return;
+  try{await post('/api/engine',{active:!STATE.settings.engineActive});await load();}catch(e){msg(e.message,true);}
 };
-$('engineBtn').onclick=async()=>{try{await post('/api/engine',{active:!STATE.settings.engineActive});await load();}catch(e){msg(e.message,true);}};
 // Same backend authorization route and phrase as SIMULATION -> LIVE. Only
 // exposes the already-supported LIVE/disarmed -> LIVE/armed operator operation;
 // it neither starts the engine nor bypasses any broker/reconciliation checks.
@@ -1295,43 +1380,7 @@ $('resetDefaultsBtn').onclick=async()=>{
   finally{button.disabled=false;}
 };
 $('resetDashboardBtn').onclick=async()=>{if(!confirm('Start a fresh dashboard reporting period and stop new entries? All prior trades, LIVE positions, protections and trading epochs stay intact. Click Start Engine to resume; re-arm LIVE with the existing confirmation phrase if needed.'))return;try{await post('/api/reset-dashboard');await load();}catch(e){msg(e.message,true);}};
-$('resetSimulationBtn').onclick=async()=>{
-  const button=$('resetSimulationBtn'),before=STATE?.settings;
-  if(modeChangePending||button.disabled||before?.mode!=='SIMULATION')return;
-  if(!confirm('Archive this simulation, clear the book, and stop new entries? Click Start Engine to trade again.'))return;
-  modeChangePending=true;invalidateStateReads();
-  if(operatorEventStream){operatorEventStream.close();operatorEventStream=null;}
-  for(const id of ['resetSimulationBtn','modeBtn','engineBtn','scanBtn','modelScanBtn'])if($(id))$(id).disabled=true;
-  markFinancialSnapshotUnavailable('Simulation reset in progress.');
-  setText('cosmoReportStatus','Reset in progress — waiting for committed epoch.');
-  // Invalidate only the displayed results, not the editable draft settings.
-  if(STATE)renderCosmos({...STATE,conceptAggregateComplete:false,conceptAggregateHasValue:false});
-  let committed=false;
-  try{
-    const response=await operatorFetch('/api/reset-simulation',{method:'POST',headers:{'content-type':'application/json'},body:'{}',signal:AbortSignal.timeout(60000)});
-    const ack=await response.json();if(!response.ok)throw new Error(ack?.error||'Reset request failed');
-    const r=ack?.receipt;
-    if(r?.mode!=='SIMULATION'||r.systemName!==before.systemName||r.ownerId!==before.ownerId
-      ||Number(r.fromEpoch)!==Number(before.resetTimestampMs||0)||!Number.isSafeInteger(Number(r.toEpoch))
-      ||Number(r.toEpoch)<=Number(r.fromEpoch)||r.engineActive!==false||r.liveArmed!==false)
-      throw new Error('Simulation reset acknowledgement could not be verified. Do not retry until state is reconciled.');
-    committed=true;
-    // Update the UI scope immediately, without inventing account totals.
-    STATE={...STATE,settings:{...before,resetTimestampMs:Number(r.toEpoch),engineActive:false,liveArmed:false},
-      conceptAggregateComplete:false,conceptAggregateHasValue:false,conceptAggregateReport:null};
-    markFinancialSnapshotUnavailable('Reset committed; fresh financial snapshot required.');
-    setText('engineStatus','Engine stopped — reset committed');
-    setText('engineBtn','Start Engine');
-    setText('cosmoReportStatus','Reset committed — waiting for current-epoch statistics.');
-    msg('Simulation archived ('+Number(ack.archived||0)+' rows). Learning preserved. Click Start Engine after the verified state refresh.');
-  }catch(e){msg('Reset outcome not verified: '+String(e.message||e)+'. Refresh state before retrying.',true);}
-  finally{
-    modeChangePending=false;invalidateStateReads();CONTROL_FINGERPRINT=null;ATTACK_CONTROL_FINGERPRINT=null;
-    // Reconnect only to a newly scoped snapshot. A failed refresh stays disabled.
-    const fresh=await load();
-    if(!fresh){setText('cosmoReportStatus',committed?'Reset committed — current statistics pending.':'Reset outcome unverified — reconnecting.');syncOperatorUpdates(STATE);}
-  }
-};
+$('resetSimulationBtn').onclick=()=>simulationCommand('reset');
 $('athenaRebuildBtn').onclick=async()=>{if(!confirm('Refresh Athena A3 economic memory from the complete stored Sagittarius history? This is allowed only under the server safety gate.'))return;try{await post('/api/athena/rebuild');await load();msg('Athena A3 economic memory refreshed.');}catch(e){msg(e.message,true);}};
 $('credentialsForm').onsubmit=async e=>{e.preventDefault();try{const systemName=$('systemNameInput').value.trim();if(systemName){$('systemNameInput').value=systemName;if(drafts.has('systemName'))drafts.set('systemName',systemName);if(systemName!==STATE.settings.systemName)await patchSettingsVerified({systemName});else acknowledgeSavedDrafts({systemName});}const keyId=$('apiKeyInput').value.trim(),privateKeyPem=$('privateKeyInput').value.trim();if(keyId&&privateKeyPem)await post('/api/credentials',{keyId,privateKeyPem});else if(keyId||privateKeyPem)throw new Error('Enter both API Key ID and private key PEM.');$('privateKeyInput').value='';await load();msg('Configuration saved.');}catch(x){msg(x.message,true);}};
 $('testConnectionBtn').onclick=async()=>{try{await post('/api/test-connection');await load();msg('Kalshi REST authentication successful.');}catch(e){msg(e.message,true);}};
@@ -1370,7 +1419,7 @@ function syncOperatorUpdates(s){
       renderLiveAuthorization(STATE);
       updateVisibleCapitalMarks();
       const stale='Update stream disconnected. Displayed values are the last received snapshot, not live totals.';
-      setText('cosmoReportStatus',stale);
+      renderCosmoReportStatus(STATE);
       setText('capitalAttackResultsStatus',stale);
       setText('capitalCombinedFinancialStatus',stale+' Combined figures have not been refreshed.');
       for(const kind of ['open','closed']){
@@ -1384,6 +1433,7 @@ function syncOperatorUpdates(s){
   }
 }
 setInterval(clock,1000);clock();renderStartupStatus({lastErrorMessage:'Connecting to verified Sagittarius engine state...'});void load(true);
+setInterval(()=>void refreshCosmoStatus(),4000);void refreshCosmoStatus();
 
 $('freezingCoffinToggle').onclick=async()=>{const on=$('freezingCoffinToggle').dataset.enabled==='true';if(!on&&!confirm('Enable Freezing Coffin for future shadow Saint entries? These virtual parents use the saved cent drop. Starlight always keeps its own Aurora. Existing positions retain their frozen protection.'))return;try{render(await patchSettingsVerified({freezingCoffinEnabled:!on}));}catch(e){msg(e.message,true);}};
 $('andromedaThunderWaveToggle').onclick=async()=>{const on=$('andromedaThunderWaveToggle').textContent==='ON';try{render(await patchSettingsVerified({andromedaThunderWaveEnabled:!on,andromedaThunderWaveLevel:$('andromedaThunderWaveLevel')?.value||'HIGH'}));}catch(e){msg(e.message,true);}};

@@ -915,12 +915,14 @@ const marksTimer=setInterval(pushMarks,500);
     }
     // The verified SIM control must remain reachable even if the full
     // dashboard health/financial projection cannot be collected.
-    if(u.pathname==='/api/simulation-control'&&!engine)return json(res,503,{error:'engine_booting'});
+    if(['/api/simulation-control','/api/cosmo-status'].includes(u.pathname)&&!engine)return json(res,503,{error:'engine_booting'});
+    if(u.pathname==='/api/cosmo-status'&&req.method==='GET')return json(res,200,engine.cosmoStatusView());
     if(u.pathname==='/api/simulation-control'&&req.method==='GET')return json(res,200,engine.simulationControlView());
     if(u.pathname==='/api/simulation-control'&&req.method==='POST'){
       const b=await body(req);
-      if(!['start','reconcile'].includes(b?.action))return json(res,400,{error:'invalid_simulation_control_action'});
-      try{return json(res,200,await (b.action==='start'?engine.resumeSimulation(b.expected):engine.reconcileSimulationControl(b.expected)));}
+      const actions={start:'resumeSimulation',reconcile:'reconcileSimulationControl',stop:'stopSimulationControl',reset:'resetSimulationControl',scan:'scanSimulationControl'};
+      if(!Object.hasOwn(actions,b?.action))return json(res,400,{error:'invalid_simulation_control_action'});
+      try{return json(res,200,await engine[actions[b.action]](b.expected));}
       catch(error){return json(res,409,{error:String(error?.message||error),control:engine.simulationControlView()});}
     }
     engine?.recomputeHealth?.();
@@ -1048,7 +1050,7 @@ const marksTimer=setInterval(pushMarks,500);
       }
     }
     if(u.pathname==='/api/engine'&&req.method==='POST'){const b=await body(req);if(typeof b?.active!=='boolean')return json(res,400,{error:'invalid_engine_active_request'});return json(res,200,await engine.setEngine(b.active));}
-    if(u.pathname==='/api/run-scan'&&req.method==='POST'){engine.requestScan();return json(res,202,{ok:true,requested:true});}
+    if(u.pathname==='/api/run-scan'&&req.method==='POST'){engine.requestScan({urgent:true});return json(res,202,{ok:true,requested:true});}
     if(u.pathname==='/api/reset-defaults'&&req.method==='POST')return json(res,200,await engine.resetOperatorSettingsToFactory());
     if(u.pathname==='/api/reset-dashboard'&&req.method==='POST')return json(res,200,await engine.resetDashboard());
     if(u.pathname==='/api/reset-simulation'&&req.method==='POST'){

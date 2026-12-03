@@ -38,7 +38,7 @@
     <span>The last displayed mode or LIVE arm state may be stale. Wait for a fresh authenticated operator-state update before relying on trading status. No trading permissions have been changed by this warning.</span>
   </section>
   <section class="control-row"><button id="engineBtn" class="btn danger" disabled>Stop Engine</button><button id="scanBtn" class="btn light" disabled>Run Scan Now</button><button id="resetDefaultsBtn" class="btn light">Reset to defaults</button><span id="engineStatus" class="pill green">Engine running</span></section>
-  <section class="control-row"><button id="simulationResumeBtn" class="btn primary" type="button">Verify / Start SIM</button><span id="simulationControlStatus" class="muted" role="status" aria-live="polite">Independent SIM control; never arms LIVE.</span></section>
+  <section class="control-row"><button id="simulationResumeBtn" class="btn primary" type="button">Verify / Start SIM</button><button id="simulationStopBtn" class="btn danger" type="button">Stop SIM</button><button id="simulationResetBtn" class="btn light" type="button">Reset SIM</button><button id="simulationScanBtn" class="btn light" type="button">Scan SIM Now</button><span id="simulationControlStatus" class="muted" role="status" aria-live="polite">Independent SIM control; never arms LIVE.</span></section>
   <section class="control-row"><button id="resetDashboardBtn" class="btn danger">Reset Dashboard</button></section>
   <section class="status-line"><strong id="madridClock">--:--:--</strong><span id="uptime"></span><span id="systemStatus" class="pill"></span><span id="liveArmPill" class="pill amber">SIMULATION</span><span id="tradingLivenessStatus" class="pill amber">Liveness evidence pending</span></section>
 
@@ -152,7 +152,7 @@
   <section class="card"><div class="section-title"><div><h2>Q-17 MARKET DATA FEED</h2><p class="muted">The quote WebSocket requires Kalshi feed credentials configured as private Railway Variables. SIMULATION uses simulated capital. LIVE broker requests require deployment permission, explicit owner authorization, verified account and parent evidence, and all execution safeguards. Credentials are never entered in this dashboard.</p></div></div></section>
   <section class="card" style="display:none"><div class="section-title"><div><h2>MARKET FEED CONFIGURATION (RAILWAY VARIABLES ONLY)</h2><p class="muted">Credentials must be entered in Railway, never in a public Q-17 dashboard.</p></div><span id="connectionPill" class="pill"></span></div><form id="credentialsForm" class="credential-grid"><label>System Name<input id="systemNameInput" autocomplete="off"></label><label>API Key ID<input id="apiKeyInput" autocomplete="off"></label><label class="wide">Private Key (PEM)<textarea id="privateKeyInput" rows="7"></textarea></label><div class="wide form-actions"><button class="btn primary" type="submit">Save credentials</button><button class="btn light" id="testConnectionBtn" type="button">Test connection</button></div></form><div id="actionMessage" class="message"></div></section>
 </main>
-<script src="/app.js?v=sag-r50-rc54-a10-20261203"></script>
+<script src="/app.js?v=sag-r50-rc54-a11-20261203"></script>
   <script type="module" src="/ledgerDownload.js?v=golden-key-a9-20261203"></script>
 </body>
 </html>

@@ -3887,6 +3887,7 @@ export class SagittariusEngine {
   operationalTick(){
     if(!this.running||this.shuttingDown)return;
     try{
+      this.scheduleDatabaseAvailabilityRecovery();
       this.operational.requireWorker('reconciliation',this.settings?.mode==='LIVE' && env.allowLiveTrading===true);
       // Account evidence must not depend on a five-minute discovery scan.
       const pacing=this.kalshi?.localBalancePacingSnapshot?.()||{};
@@ -6096,6 +6097,77 @@ export class SagittariusEngine {
     return reason;
   }
 
+  // A11: progress proof is observational and scoped to the current operator
+  // generation. A green admission gate is not proof of any evaluated market.
+  noteSimulationProgress(stage,key=this.operatorStateViewKey(),detail={}) {
+    if(this.settings?.mode!=='SIMULATION'||key!==this.operatorStateViewKey())return;
+    if(this.simProgress?.key!==key)this.simProgress={key,stages:{}};
+    this.simProgress.sequence=Number(this.simProgress.sequence||0)+1;
+    this.simProgress.stages[stage]={atMs:Date.now(),sequence:this.simProgress.sequence,...detail};
+  }
+  simulationProgressView(gate=this.referenceSignalGate()) {
+    const p=this.simProgress?.key===this.operatorStateViewKey()?this.simProgress.stages:{};
+    const evaluated=p.reference_evaluated,started=p.scan_started,failed=[p.scan_failed,p.reference_failed].filter(Boolean).sort((a,b)=>b.sequence-a.sequence)[0];
+    const fresh=evaluated&&Date.now()-evaluated.atMs<=480_000;
+    const state=!this.settings?.engineActive?'STOPPED':!gate.allowed?'BLOCKED':
+      failed&&failed.sequence>=Math.max(evaluated?.sequence||0,started?.sequence||0)?'SCAN_FAILED':
+      this.scanUrgent===true?'SCAN_REQUESTED':started&&started.sequence>(evaluated?.sequence||0)?'SCANNING':
+      fresh?'REFERENCE_EVALUATED':evaluated?'REFERENCE_STALE':'AWAITING_SCAN';
+    return {state,stages:{...p},gateReason:gate.reason,scanRequested:this.scanRequested===true,
+      snapshotInFlight:!!this.scanSnapshotPromise,snapshotLastError:this.scanSnapshotLastError||null};
+  }
+  // SIM previously never reached the LIVE reconciliation recovery probe.
+  // Retry independently of engineActive, reports, resets and broker access.
+  scheduleDatabaseAvailabilityRecovery() {
+    if(!this.running||this.shuttingDown||this.settings?.mode!=='SIMULATION'||this.db?.dbInterrupted!==true||typeof this.db.verifyAvailability!=='function'||this.simDatabaseRecoveryPromise)return false;
+    const now=Date.now();
+    if(now-Number(this.simDatabaseRecoveryAttemptAtMs||0)<10_000)return false;
+    this.simDatabaseRecoveryAttemptAtMs=now;
+    const database=this.db;
+    let task;
+    task=Promise.resolve().then(()=>database.verifyAvailability()).then(ok=>{
+      if(ok!==true||database.dbInterrupted||database!==this.db||this.shuttingDown)return;
+      if(this.cosmoAggregateRead)this.cosmoAggregateRead.nextAt=0;
+      if(this.settings?.mode==='SIMULATION'&&this.settings.engineActive===true&&!this.simulationResetPending&&!this.simulationResetPromise&&!this.simulationMutationGate?.blocked)this.requestScan({urgent:true});
+    }).catch(()=>{/* Database retains interruption and probe failure evidence. */}).finally(()=>{if(this.simDatabaseRecoveryPromise===task)this.simDatabaseRecoveryPromise=null;});
+    this.simDatabaseRecoveryPromise=task;
+    return true;
+  }
+  pollCosmoAggregate(settings={...this.settings}) {
+    const key=cosmoBookKey(settings);
+    this.cosmoAggregateRead??=new CosmoAggregateRead();
+    if(this.simulationResetPromise||this.simulationResetPending||this.simulationMutationGate?.blocked||key!==cosmoBookKey(this.settings))
+      return {aggregate:null,complete:false,hasValue:false,status:'PENDING',reason:'RESET_OR_SCOPE_PENDING'};
+    if(!settings.systemName||!settings.ownerId||!['SIMULATION','LIVE'].includes(settings.mode)||typeof this.db?.conceptStatsAggregate!=='function')
+      return {aggregate:null,complete:false,hasValue:false,status:'RETRYING',reason:'REPORT_SOURCE_UNAVAILABLE'};
+    if(this.db.dbInterrupted===true){
+      this.scheduleDatabaseAvailabilityRecovery();
+      this.cosmoAggregateRead.useScope(key);
+      // Do not present an old successful aggregate as current during an interruption.
+      this.cosmoAggregateRead.failure='DB_INTERRUPTED';
+      return this.cosmoAggregateRead.view(key);
+    }
+    const interruptionRevision=Number(this.db.dbInterruptionRevision||0);
+    return this.cosmoAggregateRead.poll({key,
+      canRead:()=>this.db.cosmoReportingHeadroom?.()!==false,
+      isCurrent:()=>cosmoBookKey(this.settings)===key&&!this.shuttingDown&&this.db.dbInterrupted!==true&&Number(this.db.dbInterruptionRevision||0)===interruptionRevision&&!this.simulationResetPending&&!this.simulationResetPromise&&!this.simulationMutationGate?.blocked,
+      read:()=>this.db.conceptStatsAggregate(settings.systemName,{ownerId:settings.ownerId,resetTimestampMs:settings.resetTimestampMs,mode:settings.mode})});
+  }
+  // Dedicated small, read-only report. GET does not await the financial
+  // projection, scanner, SSE, a broker call, or a settings mutation.
+  cosmoStatusView() {
+    const settings={...this.settings},control=this.simulationControlView();
+    const report=this.pollCosmoAggregate(settings);
+    return {version:'A11-COSMO-STATUS-V1',generatedAtMs:Date.now(),control,
+      settings:{systemName:settings.systemName,ownerId:settings.ownerId,mode:settings.mode,resetTimestampMs:settings.resetTimestampMs,
+        ...Object.fromEntries(Object.entries(settings).filter(([k])=>/^(pegasus|dragon|phoenix|gemini)(Enabled|ReferenceStakeCents|MinPriceCents|MaxPriceCents|DropCents|MinSignalPriceCents|MaxSignalPriceCents|MaxEpisode)$/.test(k)))},
+      conceptStats:report.aggregate?this.buildConceptStatsFromAggregate(report.aggregate).filter(x=>ACTIVE_FEEDER_CONCEPTS.has(x.name)):[],
+      conceptAggregateComplete:report.complete===true,conceptAggregateHasValue:report.hasValue===true,
+      conceptAggregateReport:{...report,aggregate:undefined},
+      entryPathConfiguration:{referenceSignalEvaluationActive:control.referenceGate.allowed,referenceSignalGateReason:control.referenceGate.reason},
+      riskControls:{simulationResetInProgress:control.pending}};
+  }
+
   simulationControlView() {
     const s=this.settings||{};
     const pending=Boolean(this.simulationResetPromise||this.simulationResetPending||this.simulationMutationGate?.blocked);
@@ -6104,6 +6176,8 @@ export class SagittariusEngine {
       engineActive:s.engineActive===true,liveArmed:s.liveArmed===true,pending,resetInFlight:Boolean(this.simulationResetPromise||this.simulationMutationGate?.blocked),
       ready:this.running===true&&this.shuttingDown!==true&&Boolean(this.runtimeBootId&&s.systemName&&s.ownerId),
       referenceGate:this.referenceSignalGate(),scanRequested:this.scanRequested===true,
+      progress:this.simulationProgressView(),
+      database:{interrupted:this.db?.dbInterrupted===true,probeInFlight:!!(this.simDatabaseRecoveryPromise||this.db?.dbAvailabilityProbePromise),probeAttemptAtMs:Number(this.db?.dbAvailabilityProbeAtMs||0),lastRecoveredAtMs:Number(this.db?.dbRecoveredAtMs||0),failures:Number(this.db?.dbAvailabilityProbeFailures||0)},
       settingsVerifiedAtMs:Number(this.settingsPersistence?.lastVerifiedAtMs||0)};
   }
 
@@ -6126,8 +6200,33 @@ export class SagittariusEngine {
   }
 
   async resumeSimulation(expected) {
-    this.assertSimulationControl(expected);
+    const current=this.assertSimulationControl(expected);
+    // A repeated Verify/Start is not a second start or a dedup reset. It is
+    // an explicit coalesced scanner wake, not proof of a trade.
+    if(current.engineActive){this.requestScan({urgent:true});return this.simulationControlView();}
     await this.setEngine(true,{expectedSimulationControl:expected});
+    return this.simulationControlView();
+  }
+
+  async stopSimulationControl(expected) {
+    this.assertSimulationControl(expected,{allowPending:true});
+    await this.setEngine(false);
+    return this.simulationControlView();
+  }
+
+  async resetSimulationControl(expected) {
+    this.assertSimulationControl(expected);
+    const archived=await this.resetSimulation({expectedSimulationControl:expected});
+    const receipt=this.simulationResetReceipt,control=this.simulationControlView();
+    if(!receipt||receipt.mode!=='SIMULATION'||receipt.ownerId!==expected.ownerId||receipt.systemName!==expected.systemName
+      ||Number(receipt.fromEpoch)!==expected.resetTimestampMs||Number(receipt.toEpoch)!==control.resetTimestampMs
+      ||control.pending||control.mode!=='SIMULATION'||control.engineActive||control.liveArmed)throw new Error('simulation_reset_receipt_unverified');
+    return {control,receipt,archived};
+  }
+
+  scanSimulationControl(expected) {
+    this.assertSimulationControl(expected);
+    this.requestScan({urgent:true});
     return this.simulationControlView();
   }
 
@@ -6149,7 +6248,7 @@ export class SagittariusEngine {
         this.r17?.resetScope?.(this.settings);
         this.r17?.start?.();
         this.r17?.requestTick?.();
-        this.requestScan();
+        this.requestScan({urgent:true});
       }
       await Promise.resolve(this.db.audit?.('info',on?'engine_started':'engine_stopped',
         {release:RELEASE,engineActive:this.settings.engineActive===true})).catch(()=>{});
@@ -6157,7 +6256,15 @@ export class SagittariusEngine {
     });
   }
 
-  requestScan() { this.scanRequested = true; }
+  requestScan({urgent=false}={}) {
+    this.scanRequested=true;
+    // Only explicit control wakes interrupt the fast phases. Internal
+    // queue-defer signals retain their original pacing; no second scanner.
+    if(urgent){
+      this.scanUrgent=true;
+      this.noteSimulationProgress('scan_requested');
+    }
+  }
 
   async resetDashboard() {
     // A display reset must not advance the execution/shadow/recovery epoch.
@@ -6238,13 +6345,15 @@ export class SagittariusEngine {
     return result;
   }
 
-  async resetSimulation() {
+  async resetSimulation({expectedSimulationControl=null}={}) {
+    if(expectedSimulationControl)this.assertSimulationControl(expectedSimulationControl);
     if (this.settings.mode !== 'SIMULATION') throw new Error('Simulation reset is only allowed in SIMULATION mode');
     if(this.simulationResetPromise)return this.simulationResetPromise;
     const requestedSystem=this.settings.systemName,requestedOwner=this.settings.ownerId;
     const safetyRevision=this.raiseRuntimeSafetyFence({engineActive:false,liveArmed:false},'simulation_reset');
     const run=this.queueRuntimeSettingsMutation(async()=>{
-      if(this.settings.mode!=='SIMULATION'||this.settings.systemName!==requestedSystem||this.settings.ownerId!==requestedOwner)
+      if(this.settings.mode!=='SIMULATION'||this.settings.systemName!==requestedSystem||this.settings.ownerId!==requestedOwner
+        ||(expectedSimulationControl&&Number(this.settings.resetTimestampMs||0)!==expectedSimulationControl.resetTimestampMs))
         throw new Error('simulation_reset_scope_changed');
       // Persist the operator's Stop before the mutation boundary. A failed
       // reset then stays stopped after restart, with its old ledger/epoch intact.
@@ -7274,8 +7383,9 @@ export class SagittariusEngine {
   }
 
   async evaluateEntryChain(markets, trackerMap, marketMap) {
-    const created=[];
-    if(!this.referenceSignalGate().allowed)return created;
+    const created=[],progressKey=this.operatorStateViewKey(),gate=this.referenceSignalGate();
+    if(!gate.allowed){this.noteSimulationProgress('reference_blocked',progressKey,{reason:gate.reason});return created;}
+    this.noteSimulationProgress('reference_started',progressKey,{marketCount:markets?.length||0});
     const simulationToken=this.settings?.mode==='SIMULATION'?this.simulationMutationGate.capture():null;
     let releaseSimulationWork=null;
     if(this.settings?.mode==='SIMULATION'){
@@ -7288,12 +7398,17 @@ export class SagittariusEngine {
       // Phoenix is quote-event driven and therefore never adds a second scanner.
       created.push(...await this.strategy.evaluateDragon(marketMap));
       created.push(...await this.strategy.evaluateFeeders(markets,trackerMap));
+      this.noteSimulationProgress('reference_evaluated',progressKey,{marketCount:markets?.length||0,created:created.length});
       await this.refreshFeederPriorityTickers();
-      if(this.shadowEntryGate().allowed){
+      const shadowGate=this.shadowEntryGate();
+      if(shadowGate.allowed){
         const admitted=this.admittedInitialExposureMap(marketMap,{allowProbe:false});
-        created.push(...await this.evaluateNewGenerationOpportunities(admitted));
-      }
+        const downstream=await this.evaluateNewGenerationOpportunities(admitted);created.push(...downstream);
+        this.noteSimulationProgress('athena_evaluated',progressKey,{marketCount:admitted.size,created:downstream.length});
+      }else this.noteSimulationProgress('athena_blocked',progressKey,{reason:shadowGate.reason});
       return created;
+    }catch(error){
+      this.noteSimulationProgress('reference_failed',progressKey,{code:String(error?.code||error?.name||'error').slice(0,64)});throw error;
     }finally{try{releaseSimulationWork?.();}catch{}}
   }
 
@@ -7383,8 +7498,18 @@ export class SagittariusEngine {
     return chosen;
   }
 
+  scheduleScanSnapshot() {
+    if(!this.running||this.shuttingDown||this.scanSnapshotPromise||this.simulationResetPromise||this.simulationResetPending||this.simulationMutationGate?.blocked||this.db?.cosmoReportingHeadroom?.()===false)return false;
+    const key=this.operatorStateViewKey();let task;
+    task=Promise.resolve().then(()=>this.snapshot({expectedViewKey:key})).then(()=>{this.scanSnapshotLastError=null;})
+      .catch(error=>{this.scanSnapshotLastError=String(error?.code||error?.name||'snapshot_error').slice(0,64);})
+      .finally(()=>{if(this.scanSnapshotPromise===task)this.scanSnapshotPromise=null;});
+    this.scanSnapshotPromise=task;return true;
+  }
+
   async fullScan() {
-    const start = Date.now();
+    const start = Date.now(),progressKey=this.operatorStateViewKey();
+    this.noteSimulationProgress('scan_started',progressKey);
     this.speed = { ...this.speed, mode: 'fullScan', lastLoopMs: start, checksCompleted: 0, closedThisLoop: 0, fetchFailures: 0 };
     try {
       const openTickers = await this.openMemoryPriorityTickers();
@@ -7407,6 +7532,7 @@ export class SagittariusEngine {
       this.lastScanMarkets = markets;
       this.lastDiscoveryMs = Date.now();
       this.health.lastDiscoveryMs = this.lastDiscoveryMs;
+      this.noteSimulationProgress('markets_discovered',progressKey,{marketCount:markets.length});
       for (const q of markets) this.market.sample(q.ticker, Date.now());
       for (const t of priority) {
         if (markets.some((q) => q.ticker === t)) continue;
@@ -7448,9 +7574,11 @@ export class SagittariusEngine {
       // turn one HTTP 429 into a retry storm. New entries stay blocked until
       // a later bounded reconciliation succeeds.
       await this.reconcileBroker().catch(()=>false);
-      await this.snapshot();
-      this.scheduleOptionalScanResearch?.('full_scan');
+      // A report failure cannot prevent scanner completion or the next scan.
       this.lastFullScanMs = Date.now();
+      this.noteSimulationProgress('scan_completed',progressKey,{marketCount:markets.length,newEntries:newEntries.length});
+      this.scheduleScanSnapshot();
+      this.scheduleOptionalScanResearch?.('full_scan');
       this.speed.lastLoopMs = this.lastFullScanMs;
       this.cycleFailureCount = 0;
       this.recomputeHealth();
@@ -7458,6 +7586,7 @@ export class SagittariusEngine {
       return { markets: markets.length, newEntries: newEntries.length };
     } catch (e) {
       this.speed.fetchFailures = Number(this.speed.fetchFailures || 0) + 1;
+      this.noteSimulationProgress('scan_failed',progressKey,{code:String(e?.code||e?.name||'error').slice(0,64)});
       this.recordError('full_scan', e);
       throw e;
     }
@@ -7470,7 +7599,7 @@ export class SagittariusEngine {
     let closed = 0;
     let fail = 0;
     this.speed.mode = 'entryOnly';
-    while (Date.now() - start < 50_000 && this.running) {
+    while (Date.now() - start < 50_000 && this.running && this.scanUrgent!==true) {
       const t = Date.now();
       timestamps.push(t);
       // R7: the delay decision is outside the try/catch below. R6 scoped
@@ -7551,10 +7680,13 @@ export class SagittariusEngine {
   async cycleLoop() {
     while (this.running) {
       const cycleStart = Date.now();
+      // Consume requests at the BEGINNING of the one scanner cycle. A wake
+      // arriving during discovery or fast phase remains queued for next scan.
+      this.scanRequested=false;this.scanUrgent=false;
       let complete = false;
       try {
         await this.fullScan();
-        for (let i = 0; i < 3 && this.running; i += 1) await this.fastPhase(i);
+        for (let i = 0; i < 3 && this.running && this.scanUrgent!==true; i += 1) await this.fastPhase(i);
         complete = true;
       } catch {
         this.cycleFailureCount += 1;
@@ -7570,7 +7702,6 @@ export class SagittariusEngine {
       } else {
         while (this.running && !this.scanRequested && Date.now() - cycleStart < 300_000) await sleep(500);
       }
-      this.scanRequested = false;
     }
   }
 
@@ -7611,8 +7742,10 @@ export class SagittariusEngine {
     return (Number(priceCents) - Number(entry.entryPriceCents)) * remaining - this.entryFeeRemaining(entry) - exitFee;
   }
 
-  async snapshot() {
+  async snapshot({expectedViewKey=null}={}) {
+    if(expectedViewKey!==null&&expectedViewKey!==this.operatorStateViewKey())return false;
     const state = await this.performance();
+    if(expectedViewKey!==null&&expectedViewKey!==this.operatorStateViewKey())return false;
     await this.db.insertSnapshot({
       systemName: state.reportingScope.systemName,
       createdAtMs: Date.now(),
@@ -7643,14 +7776,9 @@ export class SagittariusEngine {
     // A10: this bounded display read is independent of historical research
     // shedding. One actual query, no extra pool, no waiting for Cosmos in
     // the financial state response. Failures expose pending/stale evidence.
-    if(typeof this.db?.executionPerformanceSnapshot==='function'&&dashboard&&!this.simulationResetPromise&&!this.simulationResetPending&&!this.simulationMutationGate?.blocked&&cosmoBookKey(settings)===cosmoBookKey(this.settings)&&typeof this.db.conceptStatsAggregate==='function'){
-        const key=cosmoBookKey(settings);
-        this.cosmoAggregateRead??=new CosmoAggregateRead();
-        conceptAggregateReport=this.cosmoAggregateRead.poll({key,
-          canRead:()=>this.db.cosmoReportingHeadroom?.()!==false,
-          isCurrent:()=>cosmoBookKey(this.settings)===key&&!this.shuttingDown,
-          read:()=>this.db.conceptStatsAggregate(settings.systemName,{ownerId:settings.ownerId,resetTimestampMs:settings.resetTimestampMs,mode:settings.mode})});
-        conceptAggregate=conceptAggregateReport.aggregate;
+    if(typeof this.db?.executionPerformanceSnapshot==='function'&&dashboard){
+      conceptAggregateReport=this.pollCosmoAggregate(settings);
+      conceptAggregate=conceptAggregateReport.aggregate;
     }
     if(typeof this.db?.executionPerformanceSnapshot==='function'){
       snapshot=await this.db.executionPerformanceSnapshot(settings.systemName,{
@@ -8239,6 +8367,7 @@ export class SagittariusEngine {
       riskControls: {
         resetSafetyVersion:'R38-ATOMIC-SIMULATION-RESET',
         simulationResetInProgress:Boolean(this.simulationResetPromise||this.simulationResetPending||this.simulationMutationGate?.blocked),
+        simulationProgress:this.simulationProgressView(),
         simulationResetOutcome:this.simulationResetPending?'reconciliation_pending':this.simulationResetReceipt?'committed':null,
         simulationResetReceipt:this.simulationResetReceipt||null,
         simulationMutationGate:this.simulationMutationGate?.snapshot?.()||null,

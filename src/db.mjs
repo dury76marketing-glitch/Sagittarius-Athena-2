@@ -259,10 +259,10 @@ export class Database {
     // silently increasing Railway/PostgreSQL connection demand.
     this.pool = new Pool({ ...base, max:8, connectionTimeoutMillis:5000, idleTimeoutMillis:10000 });
     this.lockPool = new Pool({ ...base, max:2, connectionTimeoutMillis:2000, idleTimeoutMillis:10000 });
-    this.dbInterrupted=false;this.lastDbError=null;this.dbRecoveredAtMs=0;
+    this.dbInterrupted=false;this.dbInterruptionRevision=0;this.dbAvailabilityProbePromise=null;this.lastDbError=null;this.dbRecoveredAtMs=0;
     this.dbAvailabilityProbeAtMs=0;this.dbAvailabilityProbeFailures=0;
     const onPoolError=(poolName)=>(err)=>{
-      this.dbInterrupted=true;
+      this.dbInterrupted=true;this.dbInterruptionRevision+=1;
       this.lastDbError={pool:poolName,code:String(err?.code||'unknown'),severity:String(err?.severity||'error'),atMs:Date.now(),message:String(err?.message||'').slice(0,180)};
       console.error(JSON.stringify({event:'postgres_pool_error',pool:poolName,code:this.lastDbError.code,severity:this.lastDbError.severity,message:this.lastDbError.message}));
     };
@@ -274,20 +274,29 @@ export class Database {
     // pool slots for ledger, protection and broker reconciliation.
     this.starlightPersistenceGate=new BoundedDbWorkGate(2,256);
   }
-  async verifyAvailability(){
+  // A11: both modes share one read-only probe; a newer interruption cannot
+  // be cleared by a stale successful probe. Never overlap unsettled probes.
+  verifyAvailability(){
+    if(this.dbAvailabilityProbePromise)return this.dbAvailabilityProbePromise;
     this.dbAvailabilityProbeAtMs=Date.now();
-    try {
-      // Both pools are execution dependencies: ordinary ledger writes and
-      // exclusive entry locks must work before recovering LIVE readiness.
-      await Promise.all([this.pool.query('select 1 as ok'),this.lockPool.query('select 1 as ok')]);
+    const revision=Number(this.dbInterruptionRevision||0);
+    let task;
+    task=Promise.resolve().then(async()=>{
+      const results=await Promise.allSettled([this.pool,this.lockPool].map(pool=>Promise.resolve().then(()=>pool.query({text:'select 1 as ok',query_timeout:5000}))));
+      const failure=results.find(x=>x.status==='rejected');
+      if(failure)throw failure.reason;
+      if(results.some(x=>Number(x.value?.rows?.[0]?.ok)!==1))throw new Error('database_probe_invalid_response');
+      if(Number(this.dbInterruptionRevision||0)!==revision)throw new Error('database_probe_superseded');
       this.markDbRecovered();
       return true;
-    }catch(error){
-      this.dbAvailabilityProbeFailures+=1;
-      this.dbInterrupted=true;
+    }).catch(error=>{
+      this.dbAvailabilityProbeFailures=Number(this.dbAvailabilityProbeFailures||0)+1;
+      this.dbInterrupted=true;this.dbInterruptionRevision=Number(this.dbInterruptionRevision||0)+1;
       this.lastDbError={pool:'availability_probe',code:String(error?.code||'unknown'),atMs:Date.now(),message:String(error?.message||error).slice(0,180)};
       throw error;
-    }
+    }).finally(()=>{if(this.dbAvailabilityProbePromise===task)this.dbAvailabilityProbePromise=null;});
+    this.dbAvailabilityProbePromise=task;
+    return task;
   }
   resourceSnapshot(){
     const snap=(pool,max)=>({max,total:Number(pool?.totalCount||0),idle:Number(pool?.idleCount||0),waiting:Number(pool?.waitingCount||0)});
