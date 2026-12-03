@@ -63,7 +63,10 @@ export function regularWindowDecision(quote, settings, now=Date.now()){
     bounded?state.boundedStartLowerMs:state.actualStartMs);
   if(earliestElapsed< -2000)return {action:'BLOCK',reason:'actual_start_in_future'};
   const minMs=Math.max(0,Number(settings.minGameMinutes||0))*60_000;
-  const maxMin=Math.max(0,Number(settings.maxGameMinutes||0));
+  // A16: optional regular-Saint maximum. 0 means use the shared window.
+  // Athena continues to use maxGameMinutes. Existing installs are unchanged.
+  const saintMax=Number(settings.regularSaintMaxGameMinutes||0);
+  const maxMin=Math.max(0,saintMax>0?saintMax:Number(settings.maxGameMinutes||0));
   if(earliestElapsed+1e-9<minMs)
     return {action:'BLOCK',reason:'minimum_game_time_wait',
       nextEligibleAtMs:clockReference+minMs,...(scheduled?{revisableSchedule:true}:{})};

@@ -331,6 +331,7 @@ const FACTORY_PROFILE_20261130_103805 = Object.freeze({
   "lightningPlasmaStarlightScaleInCents": 1,
   "maxEntriesPerTrade": 1,
   "maxGameMinutes": 90,
+  "regularSaintMaxGameMinutes": 0,
   "maxPositions": 1000000,
   "maxSpreadCents": 3,
   "minGameMinutes": 10,
@@ -443,6 +444,7 @@ const FACTORY_PROFILE_20261130_103805 = Object.freeze({
 const GOLDEN_KEY_FACTORY_V1 = Object.freeze({
   "minGameMinutes": 15,
   "maxGameMinutes": 60,
+  "regularSaintMaxGameMinutes": 0,
   "athenaExclamationEnabled": true,
   "athenaExclamationRealTradeEnabled": false,
   "athenaExclamationMinEntryCents": 30,
@@ -503,7 +505,7 @@ const bool = (name, fallback) => {
 };
 const pem = (v='') => String(v).replace(/\\n/g, '\n').trim();
 
-export const RELEASE = 'SAGITTARIUS-R50-RC5.4-A15-GK1-GOLDEN-KEY-FACTORY-20261203';
+export const RELEASE = 'SAGITTARIUS-R50-RC5.4-A16-R2-STAGE-WINDOW-20261203';
 
 export const env = Object.freeze({
   port: num('PORT', 3000),
@@ -527,6 +529,7 @@ export const CANONICAL_NUMERIC_SETTINGS = Object.freeze([
   'hunterCooldownMinutes',
   'minGameMinutes',
   'maxGameMinutes',
+  'regularSaintMaxGameMinutes',
   'eventCooldownMinutes',
   'maxSpreadCents',
   'startingCapitalCents',

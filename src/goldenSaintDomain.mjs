@@ -223,10 +223,16 @@ export function r17SignalUsingOriginalStarlight({watch,quote,card,now=Date.now()
     return {ok:true,signal:{...signal,releaseAtMs:watch.releaseAtMs,
       ...(signal.qualified&&link?{reason:role==='REGULAR'?'r17_starlight_link_qualified':'r17_recovery_link_qualified'}:{})}};
   const achieved=bid-reference+1e-9>=rise;
+  // A16: observability only. A parent above the Saint band cannot produce a
+  // qualifying child at the current card. This is a settings fact, not a gate.
+  const requiredBid=reference+rise;
+  const bandMax=Number(card.maxEntryCents);
+  const incompatible=rise>0&&Number.isFinite(bandMax)&&requiredBid>bandMax+1e-9;
   return {ok:true,signal:{...signal,qualified:achieved,releaseAtMs:watch.releaseAtMs,
     reason:achieved?(link?'r17_starlight_link_qualified':signal.reason):'r17_parent_original_entry_rise_unmet',
     originalParentEntryPriceCents:reference,parentRiseCents:bid-reference,
-    minimumParentRiseCents:rise}};
+    minimumParentRiseCents:rise,
+    ...(incompatible?{parentChildBandIncompatible:true,requiredBidCents:requiredBid,saintMaxEntryCents:bandMax}:{})}};
 }
 
 /** R47.1: LINK has no trend geometry to preserve. A genuine later quote

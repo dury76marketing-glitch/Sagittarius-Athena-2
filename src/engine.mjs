@@ -5778,6 +5778,13 @@ export class SagittariusEngine {
         this.settings=next;
         if(prior?.liveArmed!==next.liveArmed ||prior?.mode!==next.mode||prior?.engineActive!==next.engineActive)
           this.recordLiveArmTransition('verified_runtime_settings_commit',prior,next);
+        // A16: a window or card change must reconsider waiting candidates now.
+        if(prior?.maxGameMinutes!==next.maxGameMinutes||prior?.minGameMinutes!==next.minGameMinutes
+          ||prior?.regularSaintMaxGameMinutes!==next.regularSaintMaxGameMinutes){
+          this.r17?.clockRefreshMemo?.clear?.();
+          this.r17?.clockWaits?.clear?.();
+          this.r17?.requestTick?.();
+        }
         this.settingsPersistence={version:'APS2-SERIALIZED-RUNTIME-CONTROLS',lastVerifiedAtMs:Date.now(),
           lastRevision:Number(committed?.revision||0),lastCommittedAtMs:Number(committed?.changedAtMs||0),
           lastKeys:[...changedKeys],lastValues:Object.fromEntries(changedKeys.map(k=>[k,next[k]])),lastError:null};
@@ -6003,6 +6010,7 @@ export class SagittariusEngine {
     if(next.minGameMinutes<0||!Number.isInteger(next.minGameMinutes))throw new Error('minGameMinutes must be a non-negative integer');
     if(next.maxGameMinutes<0||!Number.isInteger(next.maxGameMinutes))throw new Error('maxGameMinutes must be a non-negative integer');
     if(next.maxGameMinutes>0&&next.maxGameMinutes<next.minGameMinutes)throw new Error('maxGameMinutes must be zero (disabled) or greater than or equal to minGameMinutes');
+    if(next.regularSaintMaxGameMinutes!=null&&(!Number.isInteger(Number(next.regularSaintMaxGameMinutes))||Number(next.regularSaintMaxGameMinutes)<0))throw new Error('regularSaintMaxGameMinutes must be a non-negative integer or zero');
     if(next.eventCooldownMinutes<0)throw new Error('eventCooldownMinutes cannot be negative');
     if(next.maxSpreadCents<0||next.maxSpreadCents>99)throw new Error('maxSpreadCents must be between 0 and 99');
     if(!Number.isInteger(next.sagittariusArrowMaxSpreadCents)||next.sagittariusArrowMaxSpreadCents<0||next.sagittariusArrowMaxSpreadCents>99)
