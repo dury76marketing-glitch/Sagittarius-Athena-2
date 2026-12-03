@@ -4,6 +4,7 @@ import http from 'node:http';
 import { BUILD_INFO } from './authority.mjs';
 import { fullTradingDiagnosticFiles, FULL_TRADING_DIAGNOSTIC_MAX_BYTES } from './fullTradingDiagnostic.mjs';
 import {collectNativeTradingDiagnostics} from './nativeTradingDiagnostics.mjs';
+import {GOLDEN_KEY_PATH,GOLDEN_KEY_VERSION,parseGoldenKeyRequest,collectGoldenKeyPage,buildGoldenKeyPageArchive,collectGoldenKeyCurrentSummary,goldenKeyScopeUnchanged} from './goldenKeyHistoricalDiagnostic.mjs';
 import { OPERATOR_ACCESS_VERSION } from './operatorAccess.mjs';
 import { FEEDER_CONCEPTS, SHADOW_ATTACK_CONCEPTS, PORTFOLIO_CONCEPTS, isShadowSaintEntry } from './doctrine.mjs';
 import { createHash } from 'node:crypto';
@@ -1050,9 +1051,27 @@ const marksTimer=setInterval(pushMarks,500);
     if(u.pathname==='/api/credentials'&&req.method==='POST')return json(res,403,{error:'q17_credentials_mutation_disabled'});
     if(u.pathname==='/api/test-connection'&&req.method==='POST')return json(res,200,await engine.testConnection({authenticate:true}));
     if(u.pathname==='/api/diagnostics'&&req.method==='GET')return json(res,200,await collectDiagnosticData(engine));
+    if(u.pathname===GOLDEN_KEY_PATH&&req.method==='GET'){
+      try{
+        const request=parseGoldenKeyRequest(engine.settings,u.searchParams);
+        const page=await collectGoldenKeyPage(engine,request);
+        if(!goldenKeyScopeUnchanged(engine.settings,request))return json(res,409,{error:'golden_key_scope_changed_start_new_export'});
+        const {zip,manifest}=buildGoldenKeyPageArchive(request,page,zipStore,BUILD_INFO);
+        const fileName=`sagittarius-golden-key-${request.scope.mode.toLowerCase()}-${request.cutoffMs}-page-${request.page}.zip`;
+        res.writeHead(200,{'content-type':'application/zip','content-disposition':`attachment; filename="${fileName}"`,'content-length':String(zip.length),'cache-control':'no-store',
+          'x-golden-key-version':GOLDEN_KEY_VERSION,'x-golden-key-next-cursor':manifest.nextCursor||'',
+          'x-golden-key-scanned':String(manifest.scannedThrough),'x-golden-key-expected':String(manifest.expectedRecordsAtFirstPage),
+          'x-golden-key-page':String(manifest.page),'x-golden-key-traversal-complete':String(manifest.traversalComplete)});
+        return res.end(zip);
+      }catch(error){
+        const status=[400,409,503].includes(error?.status)?error.status:503;
+        return json(res,status,{version:GOLDEN_KEY_VERSION,error:status===503&&!error?.status?'golden_key_report_unavailable':String(error?.code||'golden_key_report_unavailable').slice(0,100),retryAfterMs:status===503?2500:null});
+      }
+    }
     if(u.pathname==='/api/diagnostics/full-trading/download'&&req.method==='GET'){
       try{
         const nativeFunnel=await collectNativeTradingDiagnostics(engine);
+        const goldenKey=await collectGoldenKeyCurrentSummary(engine);
         const built=fullTradingDiagnosticFiles(engine, Date.now(),nativeFunnel);
         let files=built.files;
         let zip=zipStore(files);
@@ -1065,6 +1084,31 @@ const marksTimer=setInterval(pushMarks,500);
           }
         }
         if(zip.length>FULL_TRADING_DIAGNOSTIC_MAX_BYTES)return json(res,503,{error:'full_trading_diagnostic_size_limit'});
+        // Never evict an existing operational section just to fit new research.
+        // The manifest reports exactly which research payload was included.
+        const packGoldenKey=(value,includeFile=true)=>{
+          const next=files.map(f=>{
+            if(f.name!=='diagnostic-manifest.json')return f;
+            const manifest=JSON.parse(String(f.data));
+            manifest.goldenKeyHistoricalResearch={version:GOLDEN_KEY_VERSION,downloadPath:GOLDEN_KEY_PATH,summaryStatus:value.status,summaryReason:value.reason||null,summaryIncluded:includeFile,summaryFile:includeFile?'golden-key-current-summary.json':null};
+            return {...f,data:JSON.stringify(manifest)};
+          });
+          if(includeFile)next.push({name:'golden-key-current-summary.json',data:JSON.stringify(value)});
+          return zipStore(next);
+        };
+        // Native summary and runtime manifest may have been collected across a
+        // reset or mode change: never attach a mismatched report as current.
+        const summaryScope=goldenKey.scope;
+        const compatible=goldenKey.status!=='AVAILABLE'||(summaryScope?.systemName===engine.settings.systemName&&summaryScope?.ownerId===engine.settings.ownerId&&summaryScope?.mode===engine.settings.mode&&summaryScope?.resetEpoch===Number(engine.settings.resetTimestampMs||0)&&summaryScope?.dashboardStartMs===Number((engine.settings.mode==='LIVE'?engine.settings.liveDashboardStartMs:engine.settings.simulationDashboardStartMs)||0));
+        const safeGoldenKey=compatible?goldenKey:{version:GOLDEN_KEY_VERSION,status:'UNAVAILABLE',reason:'golden_key_scope_changed_start_new_export'};
+        let enriched=packGoldenKey(safeGoldenKey);
+        if(enriched.length>FULL_TRADING_DIAGNOSTIC_MAX_BYTES){
+          const omitted={version:GOLDEN_KEY_VERSION,status:'OMITTED',reason:'full_diagnostic_byte_budget',downloadPath:GOLDEN_KEY_PATH};
+          enriched=packGoldenKey(omitted);
+          if(enriched.length>FULL_TRADING_DIAGNOSTIC_MAX_BYTES)enriched=packGoldenKey(omitted,false);
+        }
+        if(enriched.length>FULL_TRADING_DIAGNOSTIC_MAX_BYTES)return json(res,503,{error:'full_trading_diagnostic_size_limit'});
+        zip=enriched;
         const stamp=new Date().toISOString().replace(/[:.]/g,'-');
         res.writeHead(200,{'content-type':'application/zip','content-disposition':`attachment; filename="sagittarius-full-trading-diagnostic-${stamp}.zip"`,'cache-control':'no-store'});
         res.end(zip);

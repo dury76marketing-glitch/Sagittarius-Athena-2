@@ -448,7 +448,7 @@ const bool = (name, fallback) => {
 };
 const pem = (v='') => String(v).replace(/\\n/g, '\n').trim();
 
-export const RELEASE = 'SAGITTARIUS-R50-RC5.4-A8-RESET-COSMOS-CONTINUITY-CANDIDATE-20261202';
+export const RELEASE = 'SAGITTARIUS-R50-RC5.4-A9-GOLDEN-KEY-HISTORICAL-INTELLIGENCE-CANDIDATE-20261203';
 
 export const env = Object.freeze({
   port: num('PORT', 3000),
