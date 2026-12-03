@@ -46,8 +46,7 @@ export const SHADOW_RUNTIME_LOCK = 'MW-R25-SAVED-RUNTIME-CARD';
 // reset scope, owner, mode or any canonical trading knob still invalidate them.
 const LEGACY_EXECUTION_KEYS=Object.freeze([...new Set([...CANONICAL_NUMERIC_SETTINGS,
   ...CANONICAL_BOOLEAN_SETTINGS,'systemName','ownerId','mode','resetTimestampMs',
-  'andromedaThunderWaveLevel'])].filter(k=>k!=='athenaExclamationRealTradeEnabled'
-    &&k!=='regularSaintMaxGameMinutes').sort());
+  'andromedaThunderWaveLevel'])].filter(k=>k!=='athenaExclamationRealTradeEnabled').sort());
 const EXECUTION_V2_EXCLUDED_REPORTING_KEYS=new Set(['liveDashboardStartMs','simulationDashboardStartMs']);
 const EXECUTION_V2_KEYS=Object.freeze(LEGACY_EXECUTION_KEYS.filter(k=>!EXECUTION_V2_EXCLUDED_REPORTING_KEYS.has(k)));
 // R13: immutable attack-scoped execution contract. A settings PATCH on a
